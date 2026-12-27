@@ -230,6 +230,9 @@ def throttle_wait_s(resp) -> float:
     return float(m.group(1)) if m else 1.0
 
 
+LIST_ADD_BATCH = 500
+
+
 def is_throttled(exc: BaseException) -> bool:
     """Did OnlyFans refuse this call with a 429?"""
     return getattr(getattr(exc, "response", None), "status_code", None) == 429
@@ -2574,6 +2577,20 @@ class OFClient:
         out = self.delete_json(f"{API_BASE}/lists/{list_id}/users/{user_id}",
                                retry_throttled=True)
         relay_cache.bust_for(self, relay_cache.invalidate_lists, user_id)
+        return out
+
+    def add_users_to_list(self, list_id: int, user_ids: list[int]) -> set[int]:
+        """POST /api2/v2/lists/users — bulk add, at most LIST_ADD_BATCH ids. Returns
+        the ids OF confirmed. All-or-nothing: one refused id 400s the whole call."""
+        out = self.post_json(f"{API_BASE}/lists/users",
+                             json_body={str(list_id): list(user_ids)}, retry_throttled=True)
+        relay_cache.bust_for(self, relay_cache.invalidate_lists)
+        return {int(x) for x in out.get(str(list_id)) or []}
+
+    def clear_list(self, list_id: int) -> Any:
+        """DELETE /api2/v2/lists/{list_id}/users — drop every member, keep the list."""
+        out = self.delete_json(f"{API_BASE}/lists/{list_id}/users", retry_throttled=True)
+        relay_cache.bust_for(self, relay_cache.invalidate_lists)
         return out
 
     # ── Labels (fan tags): write ───────────────────────────────

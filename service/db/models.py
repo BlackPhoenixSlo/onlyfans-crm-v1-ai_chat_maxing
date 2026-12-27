@@ -1265,7 +1265,10 @@ class List(Base):
                             OF list id holding (sendable universe − include
                             members), attached to enforce-mode broadcasts via
                             `excludedLists`. Membership lives OF-side; the row
-                            pins the stable id + fence health in sync_meta_json."""
+                            pins the stable id + fence health in sync_meta_json.
+       auto_exclude       — which of the account's two Auto_Exclude OF lists the
+                            last broadcast used (name + of_list_id); the next one
+                            refills the other. Membership lives OF-side."""
     __tablename__ = "lists"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)

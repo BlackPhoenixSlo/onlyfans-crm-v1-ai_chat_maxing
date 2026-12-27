@@ -114,8 +114,6 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     # exclude"); system names like 'fans' are NOT accepted here by OF.
     excluded_lists = [x for x in (cfg.get("excluded_user_lists") or []) if x]
     if len(excluded) > 5000:
-        # That's 5000+ list add/remove calls per tick on the Auto_Exclude sync —
-        # watch this in prod before widening the guard windows on big accounts.
         log.warning("online_blast exclude set is large account=%s ids=%d",
                     account_id, len(excluded))
 

@@ -25,7 +25,7 @@ from db.models import (
     Blacklist, Fan, FunnelResponder, FunnelState, List as ListModel, ListMember,
     MassRun, Message, NudgeState, ScheduledJob,
 )
-from of_client import is_throttled
+from of_client import LIST_ADD_BATCH
 
 log = logging.getLogger("of-relay.audiences")
 
@@ -475,7 +475,10 @@ async def resolve_mass_audience(
     }
 
 
-AUTO_EXCLUDE_LIST_NAME = "Auto_Exclude"
+# Two OF lists used in turn: each broadcast refills the one the previous
+# broadcast did NOT use, so a list a send relies on is never the one being emptied.
+AUTO_EXCLUDE_LIST_NAMES = ("Auto_Exclude", "Auto_Exclude_B")
+AUTO_EXCLUDE_KIND = "auto_exclude"
 
 
 _LIST_PAGE = 100
@@ -597,7 +600,7 @@ def resolve_recipients_blocking(
 
     The remaining over-approximation is a fan on the roster whom OF still skipped
     (blocked, restricted, un-DMable) — the same permanent stragglers
-    `_sync_exclude_list_blocking` above already tolerates, and the reason §7's live
+    `_refill_exclude_list_blocking` below already tolerates, and the reason §7's live
     check compares `len(recipients)` against the `chat_queue_finish.total` frame
     rather than demanding equality."""
     if filters or online_only:
@@ -656,71 +659,58 @@ def resolve_recipients_blocking(
         return None
 
 
-def _sync_exclude_list_blocking(client, ids: set[int]) -> int:
-    """Reconcile the account's Auto_Exclude OF custom list to exactly `ids`.
-    Blocking (sync OF client) — call via asyncio.to_thread. Returns list id."""
+def _refused_ids(e: Exception, list_id: int) -> set[int]:
+    """Fan ids OF named in a refused bulk add: 400 {errors: {list: {fan: [why]}}}."""
+    resp = getattr(e, "response", None)
+    if getattr(resp, "status_code", None) != 400:
+        return set()
+    try:
+        return {int(x) for x in resp.json()["errors"][str(list_id)]}
+    except (ValueError, TypeError, KeyError):
+        return set()
+
+
+def _refill_exclude_list_blocking(client, name: str, ids: set[int]) -> int:
+    """Empty the OF list called `name` and fill it with `ids`. Returns its id.
+    Blocking (sync OF client), call via asyncio.to_thread.
+
+    A bulk add is all-or-nothing: one fan OF will not list (deleted, blocked, the
+    creator herself) refuses the whole chunk, and the 400 names him (verified live
+    2026-12-27). Those are dropped and the chunk resent: ONE such fan must not sink
+    the broadcast. Any other failure raises, as does an empty result, because the
+    broadcast would then go out without its guard."""
     lists = _page_all(lambda off: client.get_lists(limit=_LIST_PAGE, offset=off))
-    list_id = next((it.get("id") for it in lists
-                    if (it.get("name") or "") == AUTO_EXCLUDE_LIST_NAME), None)
+    list_id = next((it.get("id") for it in lists if it.get("name") == name), None)
     if list_id is None:
-        list_id = client.create_list(AUTO_EXCLUDE_LIST_NAME).get("id")
+        list_id = client.create_list(name).get("id")
+    list_id = int(list_id)
+    client.clear_list(list_id)
 
-    member_rows = _page_all(
-        lambda off: client.list_users_in(list_id, limit=_LIST_PAGE, offset=off))
-    members = {int(u["id"]) for u in member_rows if u.get("id") is not None}
-
-    # Stale members are REMOVED, not just superseded — a fan left behind from
-    # a previous tick would be excluded from every future broadcast forever.
-    #
-    # Per-user adds are best-effort: OF 403s "Unable to add user to user list"
-    # for the odd un-listable id (deleted/blocked/restricted account, the creator
-    # herself). ONE such id must not abort the whole exclude build and sink the
-    # broadcast — skip it and carry on. An un-addable id is almost always also
-    # undeliverable, so leaving it off the guard is low-risk. If EVERY add fails
-    # the list is unusable, so re-raise the last error (a systemic auth problem,
-    # not a stray fan).
-    to_add = sorted(ids - members)
-    add_fail = 0
-    last_err: Exception | None = None
-    for uid in to_add:
-        try:
-            client.add_user_to_list(list_id, uid)
-        except Exception as e:  # noqa: BLE001 — per-user tolerance, see above
-            if is_throttled(e):
-                # Still throttled after of_client's own waits. This fan is
-                # listable, so skipping him would let the blast reach him.
-                raise
-            add_fail += 1
-            last_err = e
-    # Judge the guard by its COVERAGE, never by this tick's add success rate.
-    # The old test was `add_fail == len(to_add)` and it sank live broadcasts:
-    # an un-addable id never becomes a member, so it returns in `to_add` on
-    # EVERY later tick. Once the list reaches steady state (all the real fans
-    # already on it) those permanent stragglers are the ONLY entries left to
-    # add — so "every add failed" is the ROUTINE case, not the systemic one it
-    # was meant to catch, and it fail-closed ~40% of ppv_send's broadcasts
-    # (47 of 116 attempts over 45 days, measured from the broadcast:all cell in
-    # automation_runs.stats_json — the run itself still reads 'ok' at the top,
-    # which is why it hid; see the `reason` propagation in ppv_send). Note a
-    # failed sync mints NO mass_runs row at all, so that table cannot be used
-    # to count these. What actually makes the guard unusable is an EMPTY list, so
-    # that is what we test: if not one id we need excluded is on the list, the
-    # next broadcast would blast everyone — fail loudly. If 447 are on it and
-    # one straggler won't add, the guard is intact; honour the docstring above
-    # ("ONE such id must not abort the whole exclude build") and carry on.
-    covered = len(ids & members) + (len(to_add) - add_fail)
-    if ids and covered == 0:
-        raise last_err or RuntimeError(
-            "auto_exclude: no ids could be listed — exclude guard is empty")
-    if add_fail:
-        log.warning("auto_exclude partial account-list=%s added=%d skipped=%d (last=%r)",
-                    list_id, len(to_add) - add_fail, add_fail, last_err)
-    for uid in sorted(members - ids):
-        try:
-            client.remove_user_from_list(list_id, uid)
-        except Exception:  # noqa: BLE001 — a stale member we can't drop is harmless
-            log.warning("auto_exclude remove failed account-list=%s uid=%s", list_id, uid)
-    return int(list_id)
+    todo = sorted(ids)
+    refused: set[int] = set()
+    for i in range(0, len(todo), LIST_ADD_BATCH):
+        chunk = todo[i:i + LIST_ADD_BATCH]
+        while chunk:
+            try:
+                added = client.add_users_to_list(list_id, chunk)
+            except Exception as e:  # noqa: BLE001 — re-raised unless OF named the fans
+                bad = _refused_ids(e, list_id) & set(chunk)
+                if not bad:
+                    raise
+                refused |= bad
+                chunk = [u for u in chunk if u not in bad]
+                continue
+            missing = set(chunk) - added
+            if missing:
+                raise RuntimeError(
+                    f"auto_exclude: OF did not confirm {len(missing)} of {len(chunk)} adds")
+            break
+    if len(refused) == len(ids):
+        raise RuntimeError("auto_exclude: no ids could be listed — exclude guard is empty")
+    if refused:
+        log.warning("auto_exclude partial of-list=%s added=%d refused=%d",
+                    list_id, len(ids) - len(refused), len(refused))
+    return list_id
 
 
 async def ensure_exclude_list(
@@ -729,7 +719,7 @@ async def ensure_exclude_list(
     *,
     client=None,
 ) -> int | None:
-    """Mirror `ids` into the per-account Auto_Exclude OF custom list and return
+    """Put exactly `ids` on the account's spare Auto_Exclude OF list and return
     its id — the ONLY way to exclude individual fans from a `userLists`/online
     broadcast. OF's queue endpoint has no per-user exclusion field (verified
     live 2026-06-12: `excludedUsers` is silently dropped) but DOES honor
@@ -747,7 +737,18 @@ async def ensure_exclude_list(
     if c is None:
         import automation_executor as ax
         c = await asyncio.to_thread(ax._make_client, account_id)
-    list_id = await asyncio.to_thread(_sync_exclude_list_blocking, c, idset)
+    async with get_session() as s:
+        row = (await s.execute(select(ListModel).where(
+            ListModel.account_id == str(account_id),
+            ListModel.kind == AUTO_EXCLUDE_KIND))).scalars().first()
+        first, second = AUTO_EXCLUDE_LIST_NAMES
+        name = first if row is not None and row.name == second else second
+    list_id = await asyncio.to_thread(_refill_exclude_list_blocking, c, name, idset)
+    async with get_session() as s:
+        if row is None:
+            row = ListModel(account_id=str(account_id), kind=AUTO_EXCLUDE_KIND, is_system=True)
+        row.name, row.of_list_id, row.synced_at = name, list_id, datetime.utcnow()
+        await s.merge(row)
     log.info("auto_exclude synced account=%s list=%s ids=%d",
              account_id, list_id, len(idset))
     return list_id
