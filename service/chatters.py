@@ -38,7 +38,7 @@ log = logging.getLogger("of-relay.chatters")
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, select, update
+from sqlalchemy import and_, delete, exists, select, update
 from sqlalchemy.exc import IntegrityError
 
 import account_health
@@ -211,23 +211,6 @@ async def _account_restrictions_for(s, chatter_id: str) -> dict[str, frozenset[s
     return {uid: frozenset(aids) for uid, aids in out.items()}
 
 
-def _filter_owner_accounts(
-    pairs: "list[tuple[str, str]]",
-    restrictions: dict[str, frozenset[str]],
-) -> set[str]:
-    """Apply the per-owner allowlist from `_account_restrictions_for` to a
-    list of (owner_user_id, account_id) candidate pairs, returning the set
-    of account_ids the chatter may see. An owner not in `restrictions`
-    contributes all of its accounts; an owner in it contributes only the
-    intersection with its allowlist."""
-    allowed: set[str] = set()
-    for uid, aid in pairs:
-        limit = restrictions.get(uid)
-        if limit is None or aid in limit:
-            allowed.add(aid)
-    return allowed
-
-
 async def allowed_folder_ids_for_chatter(account_id: str) -> "frozenset[int] | None":
     """Folder-visibility gate for the vault relay (Chatter Access, step 4).
 
@@ -259,53 +242,80 @@ async def allowed_folder_ids_for_chatter(account_id: str) -> "frozenset[int] | N
     return frozenset(r[0] for r in rows)
 
 
-async def _load_identity_from_db(chatter_id: str) -> "ChatterIdentity | None":
-    """Hydrate a ChatterIdentity by joining
-        chatters → chatter_users → user_accounts (+ users for usernames).
+async def _load_identity_and_seen(
+    s, chatter_id: str,
+) -> tuple["ChatterIdentity | None", datetime | None]:
+    """Single-query load of a Chatter + linked owners + allowed accounts.
 
-    Returns None if the chatter row is missing or inactive. Computes
-    `account_ids` as a SET (de-dupes when two owners both granted the same
-    account). One DB roundtrip; cheap enough to do per-request — the
-    middleware caches in the ContextVar so deep code paths don't re-pay.
+    Replaces the 5-query / 2-session sequence previously run on every chatter
+    request while keeping disable/unlink/restriction changes instant.
+    """
+    caa_exists = ChatterAccountAccess.__table__.alias("caa_exists")
+    has_restriction = exists(
+        select(1).where(
+            caa_exists.c.chatter_id == Chatter.id,
+            caa_exists.c.user_id == ChatterUser.user_id,
+        )
+    ).label("has_restriction")
+    rows = (await s.execute(
+        select(
+            Chatter.id,
+            Chatter.username,
+            Chatter.display_name,
+            Chatter.color,
+            Chatter.is_active,
+            Chatter.last_seen_at,
+            ChatterUser.user_id.label("owner_id"),
+            UserAccount.account_id.label("acct_id"),
+            ChatterAccountAccess.account_id.label("restricted_acct_id"),
+            has_restriction,
+        )
+        .outerjoin(ChatterUser, ChatterUser.chatter_id == Chatter.id)
+        .outerjoin(UserAccount, UserAccount.user_id == ChatterUser.user_id)
+        .outerjoin(
+            ChatterAccountAccess,
+            and_(
+                ChatterAccountAccess.chatter_id == Chatter.id,
+                ChatterAccountAccess.user_id == ChatterUser.user_id,
+                ChatterAccountAccess.account_id == UserAccount.account_id,
+            ),
+        )
+        .where(Chatter.id == chatter_id)
+    )).all()
+    if not rows:
+        return None, None
+    first = rows[0]
+    if not first.is_active:
+        return None, first.last_seen_at
 
-    Chatter Access (step 2): per-owner chatter_account_access rows trim each
-    owner's contribution to the union BEFORE the set-union, so the resulting
-    frozenset (and therefore the existing `_resolve_account_id` /
-    `assert_account_owned` gate) only ever sees allowed accounts."""
-    async with get_session() as s:
-        row = (await s.execute(
-            select(Chatter).where(Chatter.id == chatter_id)
-        )).scalar_one_or_none()
-        if row is None or not row.is_active:
-            return None
+    owner_ids: set[str] = set()
+    account_ids: set[str] = set()
+    for r in rows:
+        if r.owner_id is not None:
+            owner_ids.add(r.owner_id)
+            if r.acct_id is not None and (
+                not r.has_restriction or r.restricted_acct_id is not None
+            ):
+                account_ids.add(r.acct_id)
 
-        owner_rows = (await s.execute(
-            select(ChatterUser.user_id).where(ChatterUser.chatter_id == chatter_id)
-        )).all()
-        owner_ids = {r[0] for r in owner_rows}
-
-        if owner_ids:
-            acct_rows = (await s.execute(
-                select(
-                    UserAccount.user_id,
-                    UserAccount.account_id,
-                ).where(UserAccount.user_id.in_(list(owner_ids)))
-            )).all()
-            restrictions = await _account_restrictions_for(s, chatter_id)
-            account_ids: set[str] = _filter_owner_accounts(
-                [(uid, aid) for uid, aid in acct_rows], restrictions
-            )
-        else:
-            account_ids = set()
-
-        return ChatterIdentity(
-            id_=row.id,
-            username=row.username,
-            display_name=row.display_name,
-            color=row.color,
+    return (
+        ChatterIdentity(
+            id_=first.id,
+            username=first.username,
+            display_name=first.display_name,
+            color=first.color,
             owner_user_ids=frozenset(owner_ids),
             account_ids=frozenset(account_ids),
-        )
+        ),
+        first.last_seen_at,
+    )
+
+
+async def _load_identity_from_db(chatter_id: str) -> "ChatterIdentity | None":
+    """Hydrate a ChatterIdentity in one query."""
+    async with get_session() as s:
+        identity, _ = await _load_identity_and_seen(s, chatter_id)
+        return identity
 
 
 # ── Public routes ────────────────────────────────────────────────────
@@ -781,22 +791,24 @@ async def chatter_session_middleware(request: Request, call_next):
         chatter_id = _parse_cookie(cookie)
         if chatter_id:
             async with get_session() as s:
-                row = (await s.execute(
-                    select(Chatter).where(Chatter.id == chatter_id)
-                )).scalar_one_or_none()
-                if row is not None and row.is_active:
-                    now = datetime.utcnow()
-                    age = (now - row.last_seen_at).total_seconds()
-                    if age > SESSION_INACTIVITY_SECONDS:
-                        expired = True
-                    else:
-                        if age > 300:
-                            await s.execute(update(Chatter).where(
-                                Chatter.id == chatter_id,
-                            ).values(last_seen_at=now))
-            if not expired:
-                identity = await _load_identity_from_db(chatter_id)
-                if identity is not None:
+                identity, last_seen_at = await _load_identity_and_seen(s, chatter_id)
+            if identity is None:
+                expired = True
+            else:
+                now = datetime.utcnow()
+                age = (now - last_seen_at).total_seconds() if last_seen_at else 0.0
+                if age > SESSION_INACTIVITY_SECONDS:
+                    expired = True
+                else:
+                    if age > 300:
+                        try:
+                            async with get_session() as s2:
+                                await s2.execute(update(Chatter).where(
+                                    Chatter.id == chatter_id,
+                                ).values(last_seen_at=now))
+                        except Exception:
+                            log.debug("chatter last_seen_at bump skipped "
+                                      "(non-fatal)", exc_info=True)
                     _request_chatter.set(identity)
 
     # Admin gate: chatter-only sessions are 403'd from owner-only
@@ -819,7 +831,10 @@ async def chatter_session_middleware(request: Request, call_next):
             )
 
     response = await call_next(request)
-    if expired:
+    if expired and not any(
+        v.lstrip().startswith(f"{COOKIE_NAME}=")
+        for v in response.headers.getlist("set-cookie")
+    ):
         _clear_session_cookie(response)
     return response
 

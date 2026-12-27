@@ -551,6 +551,8 @@ def _validate_payload(payload: Any) -> dict:
         return {}
     if not isinstance(payload, dict):
         raise HTTPException(422, "payload must be a JSON object")
+    if "instant" in payload:
+        raise HTTPException(422, "instant is set by the relay, not by a payload")
     # Round-trips cleanly (rejects NaN/Infinity and non-serialisable values).
     try:
         json.dumps(payload)

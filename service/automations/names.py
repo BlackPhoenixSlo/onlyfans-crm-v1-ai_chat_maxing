@@ -258,6 +258,14 @@ def resolve_fan_name(f) -> str:
     return next((n for n in candidates if is_greetable_name(n, here=here)), "")
 
 
+def clean_first_name(f) -> str:
+    """His first name when it can be dropped into the middle of a sentence:
+    alphabetic, 2-20 characters. '' otherwise, and the caller uses its lane's
+    own address."""
+    name = resolve_fan_name(f).split("/")[0].strip()
+    return name if name.isalpha() and 1 < len(name) <= 20 else ""
+
+
 # ── Live nickname + note push (V1 build_structured_nickname / apply_nickname) ──
 _NICK_MAX = 70
 # Placeholder for an EMPTY Name slot. Dropping the slot silently slid the location

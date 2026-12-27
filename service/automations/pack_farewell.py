@@ -2,8 +2,8 @@
 
 When the gather finishes with a fan (profile done, or the runaway cutoff), the
 LAST message he gets is a few pictures, priced — instead of the silence that
-used to end the lane. The media comes from ONE operator-picked vault folder and
-the price is a fixed knob, not the ladder: this fires exactly once per fan, at a
+used to end the lane. The media comes from `_vault_pool` (an operator-picked
+folder only switches the lane on) and the price is a fixed knob, not the ladder: this fires exactly once per fan, at a
 moment he never asked for anything, so a negotiated quote has nothing to
 negotiate against. The attribution bucket answers "does the farewell sell" on
 its own row.
@@ -14,7 +14,7 @@ Split out of `pack_sender` on 2026-08-16, when the describe-derived caption
 phrase pushed that file past 1,000 lines. This is the cut that costs a reader
 the least: the farewell is a whole PRODUCT — its own category, its own catalog
 row, its own price rule, its own trigger — and it shares only the spine every
-lane shares (`_available`, `_bought_media`, `_ask_claim`, the audit, the wire).
+lane shares (`_available`, `_ask_claim`, the audit, the wire).
 
 ⚠️ The dependency runs ONE WAY, `pack_farewell` → `pack_sender`, and it must stay
 that way: `pack_sender` re-exporting this would make the pair a cycle. Its callers
@@ -24,7 +24,6 @@ live down here where neither owns it.
 """
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 from dataclasses import replace
@@ -32,15 +31,17 @@ from datetime import datetime, timedelta
 
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
+import ownership
 from db.engine import get_session
 from db.models import CatalogItem, Fan
 
-from . import _vault_pick, content_resolver, upsell
+from . import _vault_pool, content_resolver, upsell
 from .pack_audit import audit_ask
-from .pack_claim import Claim, ask_clause, voice_line_ok
+from .pack_claim import Claim, voice_line_ok
+from .pack_pricing import spend_bounds
 from .pack_sender import (
     PACK_LANGUAGES, REFUSE_AUDIT, REFUSE_LANGUAGE, REFUSE_NO_SHELF,
-    REFUSE_TOO_THIN, Delivery, PackPlan, _ask_claim, _available, _bought_media,
+    REFUSE_TOO_THIN, Delivery, PackPlan, _ask_claim, _available,
     _refusal, _singleton_item, deliver, plan_on_ask,
 )
 
@@ -95,11 +96,11 @@ async def plan_farewell_delivery(account_id: str, fan_id: int,
                                  price_cents: int = 1000, count: int = 3,
                                  cfg: dict | None = None
                                  ) -> tuple[Delivery | None, dict]:
-    """Decide a gather-close send from an operator-picked folder's media.
+    """Decide a gather-close send from `media_pool`.
 
     `(delivery, refusal)` — exactly one is truthy, like `plan_pack_delivery`.
 
-    PHOTOS ONLY (the feature is "a few pictures"), solo-only, un-bought, tier
+    PHOTOS ONLY (the feature is "a few pictures"), solo-only, unseen, tier
     ranked — `_available`, the same house rules as every other source. The price
     is the knob, clamped to OF's wire range; the claim comes from `_ask_claim`,
     which for a subject-free lane means the count AND what she is doing in it,
@@ -122,20 +123,21 @@ async def plan_farewell_delivery(account_id: str, fan_id: int,
     if not media_pool:
         return None, _refusal(replace(empty, refusal=REFUSE_NO_SHELF))
 
-    bought = await _bought_media(account_id, fan_id)
+    seen = await ownership.seen_media(account_id, fan_id)
+    pool = await _vault_pool.load_pool(account_id)
     avail = await _available(account_id, fan_id,
-                             [m for m in media_pool if m not in bought],
-                             company=False, media_kind="photo")
+                             [m for m in media_pool if m not in seen],
+                             pool=pool, company=False, media_kind="photo")
     picked = avail[:max(FAREWELL_MIN_ITEMS, int(count or 0) or 3)]
     if len(picked) < FAREWELL_MIN_ITEMS:
+        _vault_pool.log_dry(account_id, fan_id, FAREWELL_CATEGORY, f"{len(picked)} photos")
         return None, _refusal(replace(empty, refusal=REFUSE_TOO_THIN,
-                                      detail=f"{len(picked)} un-bought photos"))
+                                      detail=f"{len(picked)} unseen photos"))
 
     item = await ensure_farewell_item(account_id)
     px = max(upsell.OF_PRICE_FLOOR_CENTS,
              min(int(price_cents or 0) or 1000, upsell.OF_PRICE_MAX_CENTS))
-    claim = await _ask_claim(account_id, fan_id, picked, subject=None,
-                             substitute=False, clause=ask_clause)
+    claim = await _ask_claim(account_id, fan_id, picked, subject=None)
     bad = await audit_ask(account_id, picked, claim, False)
     if bad:
         log.warning("farewell audit REFUSED account=%s fan=%s: %s",
@@ -145,6 +147,7 @@ async def plan_farewell_delivery(account_id: str, fan_id: int,
                                       detail="; ".join(bad)))
     plan = PackPlan(str(account_id), int(fan_id), FAREWELL_CATEGORY, "",
                     item.id, picked, [], px, claim)
+    _vault_pool.log_fallback(account_id, fan_id, FAREWELL_CATEGORY, picked, pool.sold)
     return Delivery(
         plan,
         lambda: audit_ask(account_id, picked, claim, False),
@@ -197,8 +200,8 @@ async def _stamp_attempt(account_id: str, fan_id: int, f: Fan | None,
 async def send_gather_close(client, cfg: dict, account_id: str, fan_id: int,
                             f: Fan | None, *, answer_to: str = "",
                             dry_run: bool = False) -> bool:
-    """The gather-close PPV: a few pictures from the operator-picked folder,
-    priced, sent to a fan this lane is otherwise done talking to.
+    """The gather-close PPV: a few pictures from `_vault_pool`, priced,
+    sent to a fan this lane is otherwise done talking to.
 
     ONE message, not two. The caption is the audited claim clause — the count
     plus what she is doing in the media, off the vault's own describe pass — and
@@ -208,7 +211,7 @@ async def send_gather_close(client, cfg: dict, account_id: str, fan_id: int,
     The graduation is the second case; ai_chatter's rescue is the first.
 
     True only when the priced send went out (or dry-ran) — every other outcome
-    (no folder configured, clock not up, folder missing, pool too thin, audit
+    (no folder configured, clock not up, pool too thin, audit
     refusal, wire error, unexpected exception) is logged and False. NEVER RAISES,
     so no caller's graduation or sweep can hinge on a send.
 
@@ -224,7 +227,6 @@ async def send_gather_close(client, cfg: dict, account_id: str, fan_id: int,
     """
     if not gather_close_on(cfg):
         return False
-    folder = str(cfg["gather_close_folder"]).strip()
     now = datetime.utcnow()
     if not due_for_gather_close(f, now):
         return False
@@ -268,11 +270,10 @@ async def send_gather_close(client, cfg: dict, account_id: str, fan_id: int,
                      "— falling back to the parting set", account_id, fan_id,
                      refused.get("reason"), refused.get("detail") or "")
             answer_to = answer_to or contract.quote or contract.subject or ""
-        pool = await asyncio.to_thread(_vault_pick.folder_media_pool, client, folder)
-        if pool is None:
-            log.info("gather-close folder not found account=%s name=%r",
-                     account_id, folder)
-            return False
+        # Priced, so the folder is only the lane's switch: the media is `_vault_pool`'s.
+        _cap, max_tier = await spend_bounds(account_id, fan_id)
+        pool = [i.media_id for i in await _vault_pool.paid_pool(
+            account_id, fan_id, max_tier=max_tier)]
         d, refused = await plan_farewell_delivery(
             account_id, fan_id, pool,
             price_cents=int(cfg.get("gather_close_price_cents") or 1000),

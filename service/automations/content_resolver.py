@@ -60,6 +60,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Collection
 
 from sqlalchemy import case, func, literal, or_, select
 
@@ -69,7 +70,7 @@ from db.engine import get_session
 from db.models import Fan, VaultFolder, VaultFolderItem, VaultItem
 from jsonsafe import load_json
 
-from . import vault_meaning
+from . import _vault_pool, vault_meaning
 from ._common import load_voice_blocks, resolve_model
 # Re-exported, not merely used: `content_resolver.Contract` and
 # `content_resolver.NO_MATCH` are what ~80 call sites across pack_sender,
@@ -79,7 +80,7 @@ from .content_contract import (  # noqa: F401
     CUSTOM_REQUEST, EMPTY_SHELF, EXHAUSTED_FOR_FAN, INSUFFICIENT_QUANTITY,
     LLM_UNAVAILABLE, MEDIA_KINDS, NO_ASK, NO_MATCH, NO_MEDIA_OF_KIND,
     NO_SOLO_MEDIA, UNSUPPORTED_SUBJECT, VERIFY_REJECTED, Contract, Resolution,
-    _empty, _STOPWORDS,
+    _empty, _STOPWORDS, tier_bounds,
 )
 from .content_prompts import (  # noqa: F401
     _action_phrase, _answer_line, _match, _nearest, _verify, read_contract,
@@ -89,6 +90,7 @@ log = logging.getLogger("of-relay.automation.content_resolver")
 
 # Prompt-size guardrails, inherited from tip_context (which they served well).
 _CANDIDATES_MAX = 150
+_FIRST_MAX = 100
 _DESC_LEN = 180
 _VERIFY_MAX = 24          # never verify more than this many in one call
 
@@ -152,7 +154,8 @@ async def _curated_pool(account_id: str, category: str, rung: str | None,
 
 async def _described_pool(account_id: str, seen: set[int],
                           media_kind: str | None,
-                          terms: list[str] | None = None) -> list[tuple[int, str]]:
+                          terms: list[str] | None = None,
+                          first: Collection[int] = ()) -> list[tuple[int, str]]:
     """Unseen DESCRIBED vault items matching the contract's TERMS.
 
     🚨 This used to take the newest 150 items and let the matcher hunt. Measured
@@ -169,8 +172,14 @@ async def _described_pool(account_id: str, seen: set[int],
     ⚠️ Still the 22%-precision pool: a description mentioning feet is usually a
     photo that merely HAS feet in it. Retrieval buys RECALL; VERIFY is what buys
     precision. Nothing may ship from here without passing it.
+
+    `first` (media that already sold) is listed ahead of the rest, up to
+    `_FIRST_MAX` so a big sold stock cannot hide the unsold item that fits.
     """
     terms = [t for t in (terms or []) if t]
+    ahead = case((VaultItem.media_id.in_(list(first)), 0), else_=1)
+    # Both sets are filtered in Python below, so the LIMIT has to make room for them.
+    room = len(seen) + len(first)
     async with get_session() as s:
         q = select(VaultItem.media_id, VaultItem.kind, VaultItem.search_text,
                    VaultItem.description, VaultItem.video_description).where(
@@ -205,8 +214,8 @@ async def _described_pool(account_id: str, seen: set[int],
                 literal(0))
             if terms else literal(0))
         rows = (await s.execute(
-            q.order_by(score.desc(), VaultItem.created_at.desc())
-             .limit(_CANDIDATES_MAX * 4)
+            q.order_by(ahead, score.desc(), VaultItem.created_at.desc())
+             .limit(_CANDIDATES_MAX * 4 + room)
         )).all()
         if not rows and terms:
             # The scan found nothing. That is a vocabulary miss, NOT "he has seen
@@ -221,7 +230,8 @@ async def _described_pool(account_id: str, seen: set[int],
             if media_kind in MEDIA_KINDS:
                 broad = broad.where(VaultItem.kind == media_kind)
             rows = (await s.execute(
-                broad.order_by(VaultItem.created_at.desc()).limit(_CANDIDATES_MAX * 2)
+                broad.order_by(ahead, VaultItem.created_at.desc())
+                .limit(_CANDIDATES_MAX * 2 + room)
             )).all()
 
     # 🚨 SQL order is the ONLY order. There used to be a second scoring here — a
@@ -236,8 +246,9 @@ async def _described_pool(account_id: str, seen: set[int],
     # LIMIT. `seen` is still filtered here because it is a per-fan set, not a
     # property of the corpus.
     out: list[tuple[int, str]] = []
+    n_first = 0
     for mid, _kind, search_text, desc, vdesc in rows:
-        if int(mid) in seen:
+        if int(mid) in seen or (int(mid) in first and n_first >= _FIRST_MAX):
             continue
         text = " ".join(str(search_text or desc or vdesc or "").split())
         # 🚨 OF fills `search_text` with the bare KIND WORD for media it has no
@@ -249,6 +260,7 @@ async def _described_pool(account_id: str, seen: set[int],
         if not text or text.lower() == str(_kind or "").lower():
             continue
         out.append((int(mid), text[:_DESC_LEN]))
+        n_first += int(mid) in first
         if len(out) >= _CANDIDATES_MAX:
             break
     return out
@@ -334,7 +346,8 @@ async def profile_terms(account_id: str, fan_id: int) -> list[str]:
 
 
 async def _alternatives(account_id: str, fan_id: int, pool: list[tuple[int, str]],
-                        seen: set[int], count: int) -> list[int]:
+                        seen: set[int], count: int,
+                        first: Collection[int] = ()) -> list[int]:
     """What she CAN show when the answer to his ask is no.
 
     Operator ruling 2026-08-11: on "show me" with nothing that fits, say *"i
@@ -347,13 +360,13 @@ async def _alternatives(account_id: str, fan_id: int, pool: list[tuple[int, str]
     """
     terms = await profile_terms(account_id, fan_id)
     if terms:
-        liked = await _described_pool(account_id, seen, None, terms)
+        liked = await _described_pool(account_id, seen, None, terms, first)
         # A consolation offer is still a send, so the solo rule holds here too.
         solo = await solo_only(account_id, [mid for mid, _ in liked])
         if solo:
             return solo[:count]
     if pool:
-        return [mid for mid, _ in pool[:count]]
+        return sorted((mid for mid, _ in pool), key=lambda m: m not in first)[:count]
     # 🚨 The pool itself is empty — the kind filter or the company rule took it,
     # or it was never built. Returning [] here is how a refusal becomes silence,
     # which is the failure shape this whole function exists to prevent, so draw
@@ -361,12 +374,12 @@ async def _alternatives(account_id: str, fan_id: int, pool: list[tuple[int, str]
     # kind: "i don't have that video, but here are pics" is the answer, and
     # honouring the filter that just emptied the pool would return nothing.
     # SOLO still holds — a consolation offer is a send like any other.
-    broad = await _described_pool(account_id, seen, None, [])
+    broad = await _described_pool(account_id, seen, None, [], first)
     return (await solo_only(account_id, [mid for mid, _ in broad]))[:count]
 
 
 async def last_resort(account_id: str, fan_id: int, *, seen: set[int],
-                      count: int) -> list[int]:
+                      count: int, first: Collection[int] = ()) -> list[int]:
     """SOMETHING from the vault, whatever the ask was. Never raises, never empty
     unless the vault genuinely is.
 
@@ -376,12 +389,13 @@ async def last_resort(account_id: str, fan_id: int, *, seen: set[int],
     no trustworthy pool left to draw from. This is the caller-side floor under all
     of them: his profile terms first, the vault at large after, SOLO throughout.
 
-    It makes NO claim about the subject. Whatever comes back is a substitute and
-    the caption must say so — `pack_claim.substitute_clause` is the only honest
-    frame for it, and `audit_ask(substitute=True)` is what checks the frame held.
+    It makes NO claim about the subject, and neither may the caption. When he asked
+    for something specific the caption also says she does not have it
+    (`pack_claim.substitute_clause`, checked by `audit_ask(substitute=True)`).
     """
     try:
-        return await _alternatives(account_id, fan_id, [], seen, count)
+        seen = seen | await _vault_pool.denied_ids(account_id)
+        return await _alternatives(account_id, fan_id, [], seen, count, first)
     except Exception:
         log.warning("last_resort failed account=%s fan=%s", account_id, fan_id,
                     exc_info=True)
@@ -455,15 +469,16 @@ async def action_phrase(account_id: str, fan_id: int,
                         media_ids: list[int]) -> str:
     """"me riding him on the couch" — the half of a substitute caption that SELLS.
 
-    Operator ruling 2026-08-16. The hedge ("not exactly joi but 🙈") is honest and
-    on its own it is a refusal he has been asked to pay for; this is what he IS
-    getting, named from the vault's own describe pass rather than from his ask.
+    Operator ruling 2026-08-16. The hedge ("wish i had that for u but heres")
+    is honest and on its own it is a refusal he has been asked to pay for; this
+    is what he IS getting, named from the vault's own describe pass rather than
+    from his ask.
 
     NEVER RAISES and never blocks the send. Every failure — no described rows, a
     capped model, a malformed reply — returns "" and `substitute_clause` falls
-    back to the wording that shipped before this existed. The one thing this must
-    not do is turn a lane whose whole purpose is "an ask never ends in silence"
-    into a new way to end in silence.
+    back to a generic phrase. The one thing this must not do is turn a lane
+    whose whole purpose is "an ask never ends in silence" into a new way to end
+    in silence.
     """
     try:
         described = await _descriptions(str(account_id), list(media_ids or []))
@@ -552,18 +567,20 @@ async def _semantic_pool(account_id: str, contract: Contract, seen: set[int],
 
 async def _semantic_alternatives(account_id: str, fan_id: int, contract: Contract,
                                  seen: set[int], cfg: dict | None, count: int,
-                                 *, generic: bool) -> list[int]:
+                                 *, generic: bool,
+                                 first: Collection[int] = ()) -> list[int]:
     alt_pool = (
         [] if generic
         else await _semantic_pool(account_id, contract, seen, cfg,
                                   media_kind=None, min_score=_NEAREST_MIN_SCORE, limit=count)
     )
-    return await _alternatives(account_id, fan_id, alt_pool, seen, count)
+    return await _alternatives(account_id, fan_id, alt_pool, seen, count, first)
 
 
 async def _substitutes(account_id: str, fan_id: int, contract: Contract,
                        pool: list[tuple[int, str]], seen: set[int], count: int,
-                       model: str, *, cfg: dict | None = None) -> list[int]:
+                       model: str, *, cfg: dict | None = None,
+                       first: Collection[int] = ()) -> list[int]:
     """What she can offer instead: the judged answer, then the SQL one.
 
     The LLM half may be capped, erroring or simply unhelpful, and a refusal that
@@ -585,7 +602,7 @@ async def _substitutes(account_id: str, fan_id: int, contract: Contract,
         except Exception:
             log.warning("nearest failed account=%s fan=%s", account_id, fan_id,
                         exc_info=True)
-    return await _alternatives(account_id, fan_id, use_pool, seen, count)
+    return await _alternatives(account_id, fan_id, use_pool, seen, count, first)
 
 
 # ── The resolver ────────────────────────────────────────────────────
@@ -596,7 +613,8 @@ async def resolve(account_id: str, fan_id: int, *, count: int,
                   require_curated: bool = False,
                   verify: bool = True,
                   n_msgs: int = 20,
-                  cfg: dict | None = None) -> Resolution:
+                  cfg: dict | None = None,
+                  first: Collection[int] = ()) -> Resolution:
     """Media for this fan that satisfies what he asked for, or a typed refusal.
 
     `require_curated` — draw ONLY from operator-curated shelves. A priced send
@@ -609,6 +627,9 @@ async def resolve(account_id: str, fan_id: int, *, count: int,
 
     `contract` — pass one to SKIP call 1 (the caller already knows what was
     promised, e.g. `make_right` repairing a specific broken promise).
+
+    `first` — ids to put in front of the matcher ahead of the rest. A priced
+    lane passes what already sold; the caller still orders the picks.
     """
     seen = set(seen or ())
     if count <= 0:
@@ -618,6 +639,8 @@ async def resolve(account_id: str, fan_id: int, *, count: int,
         contract = await read_contract(account_id, fan_id, n_msgs=n_msgs)
     if not contract.asked:
         return _empty(contract, NO_ASK)
+    vault = await _vault_pool.load_pool(account_id)
+    seen |= vault.denied | vault.off_tier(contract.tiers)
     # He asked but named nothing — "come show me", "Show me". Operator ruling
     # 2026-08-11: that IS a PPV ask. There is no subject to search on, so the
     # pool is the vault at large and the matcher picks something worth sending.
@@ -658,7 +681,7 @@ async def resolve(account_id: str, fan_id: int, *, count: int,
         )
         have.update(m for m, _ in semantic)
         found = await _described_pool(account_id, seen | have, contract.media_kind,
-                                      contract.terms)
+                                      contract.terms, first)
         pool = trusted + semantic + found
     trusted_ids = {mid for mid, _ in trusted}
     if not pool:
@@ -672,7 +695,8 @@ async def resolve(account_id: str, fan_id: int, *, count: int,
                       NO_MEDIA_OF_KIND if contract.media_kind in MEDIA_KINDS
                       else EXHAUSTED_FOR_FAN,
                       alternatives=await _semantic_alternatives(
-                          account_id, fan_id, contract, seen, cfg, count, generic=generic))
+                          account_id, fan_id, contract, seen, cfg, count, generic=generic,
+                          first=first))
 
     # Media kind is a promise too: "send me a video" is not satisfied by a photo,
     # and this is why the whole vault is in the pool — the curated feet shelves
@@ -687,7 +711,8 @@ async def resolve(account_id: str, fan_id: int, *, count: int,
         if not pool:
             return _empty(contract, NO_MEDIA_OF_KIND,
                           alternatives=await _semantic_alternatives(
-                              account_id, fan_id, contract, seen, cfg, count, generic=generic))
+                              account_id, fan_id, contract, seen, cfg, count, generic=generic,
+                              first=first))
 
     # SOLO unless he asked otherwise. Applied to the whole pool BEFORE
     # `_CANDIDATES_MAX` truncation — including curated shelves, so a large
@@ -702,7 +727,7 @@ async def resolve(account_id: str, fan_id: int, *, count: int,
             # consolation draw can never leak the company media we just refused.
             return _empty(contract, NO_SOLO_MEDIA,
                           alternatives=await _alternatives(account_id, fan_id, [],
-                                                           seen, count))
+                                                           seen, count, first))
 
     pool = pool[:_CANDIDATES_MAX]
     trusted_ids &= {mid for mid, _ in pool}
@@ -716,14 +741,16 @@ async def resolve(account_id: str, fan_id: int, *, count: int,
         # this" instead of guessing or going quiet.
         return _empty(contract, CUSTOM_REQUEST, considered=considered,
                       alternatives=await _substitutes(account_id, fan_id, contract,
-                                                  pool, seen, count, model, cfg=cfg))
+                                                  pool, seen, count, model, cfg=cfg,
+                                                  first=first))
     try:
         picked = await _match(account_id, fan_id, contract, pool, count, model)
     except Exception:
         log.warning("match failed account=%s fan=%s", account_id, fan_id, exc_info=True)
         return _empty(contract, LLM_UNAVAILABLE, considered=considered)
     if not picked:
-        alts = await _substitutes(account_id, fan_id, contract, pool, seen, count, model, cfg=cfg)
+        alts = await _substitutes(account_id, fan_id, contract, pool, seen, count, model, cfg=cfg,
+                                  first=first)
         # 🚨 A GENERIC ask can never fail to match. Operator ruling 2026-08-11:
         # "show me — always find something." He named nothing, so there is no
         # promise for a pick to break; refusing here is the bug, not the safety.

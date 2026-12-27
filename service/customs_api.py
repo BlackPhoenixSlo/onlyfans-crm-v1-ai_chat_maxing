@@ -133,6 +133,41 @@ def _order_tips_q(*conditions):
             .order_by(Transaction.occurred_at.desc()))
 
 
+_SQL_IN_CHUNK = 400
+_SQL_KEY_MAX_VARS = 800
+
+
+def _chunked(items, size: int = _SQL_IN_CHUNK):
+    seq = list(items)
+    for i in range(0, len(seq), size):
+        yield seq[i:i + size]
+
+
+def _key_batches(keys: set[tuple[str, int]], max_vars: int = _SQL_KEY_MAX_VARS):
+    """Yield `(account_ids, fan_ids)` batches bounded below SQLite's bind-variable
+    limit while avoiding cross-account Cartesian blowup for large accounts."""
+    by_acct: dict[str, list[int]] = {}
+    for aid, fid in keys:
+        by_acct.setdefault(aid, []).append(fid)
+    batch_accts: list[str] = []
+    batch_fids: set[int] = set()
+    for aid, fids in by_acct.items():
+        if len(fids) >= _SQL_IN_CHUNK // 2:
+            for chunk in _chunked(fids, _SQL_IN_CHUNK):
+                yield [aid], chunk
+            continue
+        new_fids = batch_fids | set(fids)
+        if batch_accts and (len(batch_accts) + 1 + len(new_fids)) > max_vars:
+            yield batch_accts, list(batch_fids)
+            batch_accts = [aid]
+            batch_fids = set(fids)
+        else:
+            batch_accts.append(aid)
+            batch_fids = new_fids
+    if batch_accts:
+        yield batch_accts, list(batch_fids)
+
+
 def _chat_href(account_id: str, fan_id: int, msg_id) -> str:
     """The thread, anchored on the tip when we have its message id — landing on
     the message that has to be READ to decide, not merely on the fan."""
@@ -160,10 +195,9 @@ async def list_customs(account_id: str | None = Query(None)) -> dict[str, Any]:
         owed = (await s.execute(q)).all()
 
         if not owed:
-            # STILL report untracked accounts. An empty queue plus a silent
-            # config gap looks exactly like a healthy empty queue, and that is
-            # the state this whole feature exists to make impossible.
-            return {"customs": [], "count": 0,
+            unmarked = await _unmarked(allowed, set())
+            unmarked.sort(key=lambda r: (r["tipped_at"] or "9999"))
+            return {"customs": unmarked, "count": len(unmarked),
                     "untracked": await _untracked(allowed)}
 
         # The orders behind the debt, shown so the operator can see WHAT was paid
@@ -190,11 +224,17 @@ async def list_customs(account_id: str | None = Query(None)) -> dict[str, Any]:
         # `orders_per_fan` collapsed it to one tuple per fan. Counting ALL of a
         # fan's orders makes an unbounded scan both slower and wrong — a whale's
         # entire history would render as outstanding work.
-        tips = (await s.execute(_order_tips_q(
-            Transaction.account_id.in_({k[0] for k in keys}),
-            Transaction.fan_id.in_({k[1] for k in keys}),
-            Transaction.occurred_at >= since,
-        ))).all()
+        tips = []
+        tip_batches = 0
+        for batch_accts, batch_fids in _key_batches(keys):
+            tip_batches += 1
+            tips.extend((await s.execute(_order_tips_q(
+                Transaction.account_id.in_(batch_accts),
+                Transaction.fan_id.in_(batch_fids),
+                Transaction.occurred_at >= since,
+            ))).all())
+        if tip_batches > 1:
+            tips.sort(key=lambda r: r[3] or datetime.min, reverse=True)
         # EVERY unsettled order per fan, not just the newest — see
         # `_customs.bursts_per_fan`. A man who tips $100 on Monday and $100 on
         # Tuesday is owed two voice notes, and the second had no surface at all:
@@ -203,10 +243,13 @@ async def list_customs(account_id: str | None = Query(None)) -> dict[str, Any]:
         all_bursts = {k: v for k, v in _customs.bursts_per_fan(tips).items()
                       if k in keys}
 
-        names = {a: (n or a) for a, n in (await s.execute(
-            select(Account.id, Account.nickname)
-            .where(Account.id.in_({k[0] for k in keys}))
-        )).all()}
+        names: dict[str, str] = {}
+        for acct_chunk in _chunked({k[0] for k in keys}):
+            for a, n in (await s.execute(
+                select(Account.id, Account.nickname)
+                .where(Account.id.in_(acct_chunk))
+            )).all():
+                names[a] = n or a
 
     out = []
     for acct, fid, owed_at, disp, uname, spend in owed:
@@ -284,16 +327,36 @@ async def _unmarked(allowed: list[str] | None,
         if not tips:
             return []
 
-        keys = {(a, int(f)) for a, f, _, _, _ in tips} - already
-        if not keys:
+        bursts_by_key = {
+            k: v for k, v in _customs.bursts_per_fan(tips).items()
+            if k not in already
+        }
+        if not bursts_by_key:
             return []
-        fans = {(f.account_id, int(f.fan_id)): f for f in (await s.execute(
-            select(Fan).where(Fan.account_id.in_({k[0] for k in keys})))
-        ).scalars().all()}
-        names = {a: (n or a) for a, n in (await s.execute(
-            select(Account.id, Account.nickname)
-            .where(Account.id.in_({k[0] for k in keys}))
-        )).all()}
+        keys = set(bursts_by_key)
+        fans: dict[tuple[str, int], Any] = {}
+        for batch_accts, batch_fids in _key_batches(keys):
+            for r in (await s.execute(
+                select(
+                    Fan.account_id,
+                    Fan.fan_id,
+                    Fan.of_display_name,
+                    Fan.of_username,
+                    Fan.lifetime_spend_cents,
+                    Fan.customs_cleared_at,
+                ).where(
+                    Fan.account_id.in_(batch_accts),
+                    Fan.fan_id.in_(batch_fids),
+                )
+            )).all():
+                fans[(r[0], int(r[1]))] = r
+        names: dict[str, str] = {}
+        for acct_chunk in _chunked({k[0] for k in keys}):
+            for a, n in (await s.execute(
+                select(Account.id, Account.nickname)
+                .where(Account.id.in_(acct_chunk))
+            )).all():
+                names[a] = n or a
 
     out = []
     # EVERY order, not just the newest — the same correction the owed list above
@@ -302,31 +365,32 @@ async def _unmarked(allowed: list[str] | None,
     # question, and the older one had no other surface at all: this list is the
     # last one, and the owed list excludes it by construction. Both halves of
     # the queue now count orders the same way (`_customs._walk_bursts`).
-    for key, bursts in _customs.bursts_per_fan(tips).items():
-        if key not in keys:
-            continue
+    for key, bursts in bursts_by_key.items():
         acct, fid = key
         fan = fans.get(key)
+        disp = fan[2] if fan is not None else None
+        uname = fan[3] if fan is not None else None
+        spend = fan[4] if fan is not None else 0
+        cleared_at = fan[5] if fan is not None else None
         for cents, at, msg_id in bursts:
             # Already settled — delivered, or an operator cleared it. Not a
             # question. Per ORDER, so clearing an old one leaves a newer one
             # standing rather than settling the whole fan.
-            if fan is not None and fan.customs_cleared_at and at <= fan.customs_cleared_at:
+            if cleared_at and at <= cleared_at:
                 continue
             out.append({
                 "account_id": acct,
                 "account_name": names.get(acct, acct),
                 "fan_id": int(fid),
                 "marked": False,
-                "display_name": ((fan.of_display_name or fan.of_username) if fan else None)
-                                or f"fan #{fid}",
+                "display_name": (disp or uname) or f"fan #{fid}",
                 # Same contract as the owed rows above — a review row is handed off
                 # by exactly the same copy-paste, so it cannot be the one shape
                 # missing the handle.
-                "of_username": (fan.of_username if fan else None) or None,
+                "of_username": uname or None,
                 "tip_cents": int(cents or 0),
                 "tipped_at": at.isoformat() if at else None,
-                "lifetime_spend_cents": int((fan.lifetime_spend_cents if fan else 0) or 0),
+                "lifetime_spend_cents": int(spend or 0),
                 # Anchor the chat on the tip itself — see the page for why the id
                 # matters more than the fan link alone.
                 "chat_href": _chat_href(acct, fid, msg_id),
@@ -367,17 +431,23 @@ async def _untracked(allowed: list[str] | None) -> list[dict[str, Any]]:
         if not tipped:
             return []
 
-        watching = {a for (a,) in (await s.execute(
-            select(AutomationRule.account_id)
-            .where(AutomationRule.kind == "customs_watch",
-                   AutomationRule.is_enabled.is_(True),
-                   AutomationRule.account_id.in_({t[0] for t in tipped}))
-        )).all()}
+        tipped_accts = {t[0] for t in tipped}
+        watching: set[str] = set()
+        for acct_chunk in _chunked(tipped_accts):
+            watching.update(a for (a,) in (await s.execute(
+                select(AutomationRule.account_id)
+                .where(AutomationRule.kind == "customs_watch",
+                       AutomationRule.is_enabled.is_(True),
+                       AutomationRule.account_id.in_(acct_chunk))
+            )).all())
 
-        names = {a: (n or a) for a, n in (await s.execute(
-            select(Account.id, Account.nickname)
-            .where(Account.id.in_({t[0] for t in tipped}))
-        )).all()}
+        names: dict[str, str] = {}
+        for acct_chunk in _chunked(tipped_accts):
+            for a, n in (await s.execute(
+                select(Account.id, Account.nickname)
+                .where(Account.id.in_(acct_chunk))
+            )).all():
+                names[a] = n or a
 
     return [{"account_id": a, "account_name": names.get(a, a),
              "qualifying_tips": int(n), "biggest_cents": int(mx or 0)}

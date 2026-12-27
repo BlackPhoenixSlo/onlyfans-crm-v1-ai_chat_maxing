@@ -147,6 +147,10 @@ _DEFAULTS: dict = {
     "teaser_convo_rungs": [
         {"folders": [], "price_cents": 0},       # rung 0 — free tease
         {"folders": [], "price_cents": 1000},    # $10
+        # Owner 2026-12-26: $10 straight to $40 never sold after a $10 buy (0 of 4,
+        # 90 d, 5 accounts) while a $12–20 follow-up sold 3 of 6.
+        {"folders": [], "price_cents": 1600},    # $16
+        {"folders": [], "price_cents": 2600},    # $26
         {"folders": [], "price_cents": 4000},    # $40
         {"folders": [], "price_cents": 8000},    # $80
         {"folders": [], "price_cents": 12000},   # $120

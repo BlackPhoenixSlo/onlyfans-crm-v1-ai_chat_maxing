@@ -103,6 +103,7 @@ async def tips_list(
                 Message,
                 and_(
                     Message.account_id == Transaction.account_id,
+                    Message.fan_id == Transaction.fan_id,
                     Message.message_id == Transaction.message_id,
                 ),
             )
@@ -251,13 +252,14 @@ async def top_tippers(
             q = q.where(Transaction.account_id.in_(account_ids))
 
         if emp_filter is not None:
-            # Inner-join messages on (account_id, message_id). Standalone
+            # Inner-join messages on (account_id, fan_id, message_id). Standalone
             # tips (message_id=NULL) drop out automatically — they can't
             # have an employee.
             q = q.join(
                 Message,
                 and_(
                     Message.account_id == Transaction.account_id,
+                    Message.fan_id == Transaction.fan_id,
                     Message.message_id == Transaction.message_id,
                 ),
             ).where(Message.sent_by_employee_id == emp_filter)

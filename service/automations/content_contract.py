@@ -50,6 +50,114 @@ _STOPWORDS = frozenset({
     "her", "his", "him", "she", "from", "out", "off", "any", "all", "new",
 })
 
+# 🚨 Words that name no content. A subject made only of these is "send me
+# something", so there is nothing she can be missing: "not exactly preview but…"
+# went to a man who asked for another preview. The ONE list, for the caption's
+# noun and for the hedge.
+_GENERIC_WORDS = _STOPWORDS | frozenset({
+    "a", "an", "of", "to", "in", "on", "it", "its", "is", "i", "im", "id", "me",
+    "my", "u", "ur", "us", "be", "do", "if", "so", "or", "what", "whatever",
+    "those", "these", "there", "here", "thing", "things", "something",
+    "anything", "everything", "some", "sum", "surprise", "surprises", "preview",
+    "previews", "teaser", "teasers", "post", "posts", "sale", "sales", "deal",
+    "bundle", "bundles", "pack", "packs", "set", "sets", "content", "stuff",
+    "media", "ppv", "ppvs", "message", "messages", "another", "other", "others",
+    "else", "extra", "next", "latest", "exclusive", "special", "solo", "clip",
+    "clips", "picture", "pictures", "image", "images", "good", "nice", "hot",
+    "sexy", "spicy", "naughty", "today", "tonight", "now", "again",
+    "otro", "otra", "mas", "más", "algo", "foto", "fotos", "fotito", "fotitos",
+})
+# A reply made only of these (and the above) takes HER offer. It asks for nothing.
+_ACCEPT_WORDS = frozenset({
+    "yes", "yas", "yass", "yea", "yeah", "yeas", "yep", "yup", "ya", "yh", "ye",
+    "ok", "okay", "okey", "k", "sure", "definitely", "absolutely", "fine", "deal",
+    "course", "ofc", "si", "sí",
+})
+_POLITE_WORDS = frozenset({
+    "pls", "plz", "please", "gimme", "give", "babe", "baby", "babes", "bby",
+    "hun", "honey", "love", "sweetie", "cutie", "sexy", "mommy", "daddy", "papi",
+    "amor", "lol", "haha", "hehe", "omg", "oh", "mm", "mmm", "hmm", "thanks",
+    "thank", "go", "ahead", "then", "very", "much", "too", "let", "lets", "need",
+    "take", "ill", "will", "am", "are", "hell", "fuck", "at", "by", "ready",
+})
+# Glue. Kept out of the lists above: "tell me" and "keep going" are his own asks.
+_TALK_WORDS = frozenset({
+    "about", "actually", "ask", "asked", "back", "because", "been", "before", "but",
+    "cant", "come", "cuz", "day", "days", "did", "didnt", "does", "doing", "dont",
+    "enough", "even", "ever", "every", "everyday", "feel", "find", "first", "forgive",
+    "girl", "going", "gonna", "gotta", "guess", "had", "has", "havent", "hello", "hey",
+    "hope", "how", "into", "ive", "keep", "know", "last", "later", "little",
+    "lil", "long", "look", "looking", "looks", "lot", "make", "making", "man", "maybe",
+    "mind", "mine", "miss", "must", "name", "never", "not", "only",
+    "over", "own", "part", "pay", "right", "said", "say", "saying", "second", "seen",
+    "sent", "should", "since", "sorry", "spend", "still", "talk", "tell", "than",
+    "thats", "their", "think", "thinking", "thought", "time", "told", "try", "turn",
+    "until", "used", "wait", "waiting", "was", "watch", "way", "well", "were", "when",
+    "where", "which", "while", "who", "why", "wish", "without", "wont", "work",
+    "yesterday", "youre", "yours",
+    "con", "de", "el", "en", "eres", "es", "esta", "estas", "hacer", "la", "las", "los",
+    "me", "mi", "muy", "para", "pero", "por", "puedes", "puedo", "que", "quiero", "si",
+    "te", "tengo", "ti", "tiene", "tienes", "tu", "un", "una", "ver", "yo",
+})
+_WORD = re.compile(r"[^\W_]+")
+
+
+def _words(text: str | None) -> list[str]:
+    return _WORD.findall(re.sub(r"['’`]", "", str(text or "").casefold()))
+
+
+def is_generic_subject(subject: str | None) -> bool:
+    """Does this subject name no content at all? True for an empty one."""
+    return all(w in _GENERIC_WORDS for w in _words(subject))
+
+
+_FILLER_WORDS = _GENERIC_WORDS | _ACCEPT_WORDS | _POLITE_WORDS
+_RUN = re.compile(r"(.)\1+")
+
+
+def _spoken(word: str) -> str:
+    """"mmmm" and "yesss" as the word lists spell them."""
+    return next((w for w in (word, _RUN.sub(r"\1\1", word), _RUN.sub(r"\1", word))
+                 if w in _FILLER_WORDS), word)
+
+
+def content_words(text: str | None) -> set[str]:
+    """The words of `text` that name something, for "does this line name it?"."""
+    return {re.sub(r"(?<=[^\W\ds]{2})s$", "", w) for w in map(_spoken, _words(text))
+            if len(w) > 1 and w not in _FILLER_WORDS | _TALK_WORDS}
+
+
+def is_own_ask(quote: str | None, lines: list[str]) -> bool:
+    """Is `quote` the fan's own request, or her offer coming back?
+
+    `lines` are the thread's "FAN: …" / "HER: …" rows. The quote has to be in his
+    rows word for word: the reader has quoted HER upsell line as his ask. And it
+    has to add something to a yes: "yas", "send it", and "yes the hisoka one"
+    after she offered the hisoka one are all her idea.
+    """
+    # The reader joins two of his messages with dots when the ask spans them.
+    parts = re.split(r"\.{2,}|…", str(quote or ""))
+    if len(parts) > 1 and any(is_own_ask(p, lines) for p in parts):
+        return True
+    his: list[str] = []
+    hers: set[str] = set()
+    for line in lines:
+        who, _, body = line.partition(":")
+        if who.startswith("FAN"):
+            his += _words(body)
+        else:
+            hers.update(_words(body))
+    q = _words(quote)
+    # The reader clips at 120 characters, so a long quote can end mid-word.
+    if len(str(quote or "")) >= 120:
+        q = q[:-1]
+    if not q or f" {' '.join(q)} " not in f" {' '.join(his)} ":
+        return False
+    rest = [w for w in q if _spoken(w) not in _FILLER_WORDS]
+    if not _ACCEPT_WORDS.isdisjoint(map(_spoken, q)):
+        rest = [w for w in rest if w not in hers]
+    return bool(rest)
+
 
 @dataclass(frozen=True)
 class Contract:
@@ -81,12 +189,19 @@ class Contract:
     company: bool = False
     strict: bool = False
     quote: str = ""                     # his own words, for the audit trail
+    # He asked for this himself. False when the bot opened the sale or he only
+    # said yes to her offer, and then no caption may tell him what she does NOT
+    # have: he never asked for it.
+    own_ask: bool = True
     exclusions: list[str] = field(default_factory=list)
     # Query terms for RETRIEVAL — his own words plus the LLM's expansion of them.
     # A fan says "feet"; the vault descriptions say "soles", "toes", "barefoot",
     # "arches". A lexical scan on his word alone finds a fraction of the shelf,
     # and the model is far better at producing the vocabulary than a regex is.
     terms: list[str] = field(default_factory=list)
+    # (floor, cap) explicitness tier HE set — see `tier_bounds`. Only the contract
+    # read fills it: a hook's `exclusions` mean "he owns that", not "no nudity".
+    tiers: tuple[str | None, str | None] = (None, None)
 
     @property
     def asked(self) -> bool:
@@ -108,6 +223,57 @@ class Resolution:
     @property
     def ok(self) -> bool:
         return self.refusal is None and bool(self.media_ids)
+
+
+_DRESSED = re.compile(r"non[- ]?nud|non[- ]?explicit|not (?:nude|naked|explicit)"
+                      r"|no nud|\bsfw\b|\bcloth(?:ed|es|ing)\b|\bdressed\b", re.I)
+_OUTFIT = re.compile(r"\boutfits?\b", re.I)
+_NO_CLOTHES = re.compile(
+    r"\b(?:no|without|out of|(?<!show )(?<!showing )off|remov\w+|los(?:e|ing))\b.{0,12}"
+    r"\b(?:cloth|outfit)"
+    r"|\b(?:cloth\w*|outfit)(?:\W+(?!on\b|not\b)\w+){0,3}\W+(?:off|removed)\b"
+    r"|\bundress|\bstrip(?:s|ped|ping|tease)?\b", re.I)
+_STAYS_ON = re.compile(r"\b(?:don'?t|do not|not|never|no|without) (?:\w+ )?"
+                       r"(?:tak(?:e|ing)|remov(?:e|ing)|strip|undress)", re.I)
+_NUDE = re.compile(r"\b(?:nud(?:e|es|ity)|naked|topless|nsfw|explicit|sexual)\b", re.I)
+_HARD = re.compile(r"\b(?:hardcore|porn|penetration|sex)\b", re.I)
+# "no censored nudes" is a man who wants them bare.
+_HIDDEN = re.compile(r"censor|blur|implied|partial|semi|fake", re.I)
+
+
+def tier_bounds(subject: str | None, exclusions: list[str],
+                strict: bool) -> tuple[str | None, str | None]:
+    """The explicitness HE set, as `(floor, cap)` tier names.
+
+    Read off his exclusions and subject only. His quote is not evidence: "there was
+    no nudity" is usually a complaint, the opposite wish.
+    """
+    subject = subject or ""
+    stays_on = bool(_STAYS_ON.search(subject))
+    no_clothes = bool(_NO_CLOTHES.search(subject)) and not stays_on
+    bare = bool(_NUDE.search(subject))
+    dressed = stays_on or not no_clothes and bool(
+        _DRESSED.search(subject)
+        or _OUTFIT.search(subject) and not (bare or _HARD.search(subject)))
+    floor = cap = None
+    for x in exclusions:
+        x = re.sub(r"^\s*(?:no|not)\s+", "", x, flags=re.I)
+        if _NO_CLOTHES.search(x):
+            cap = "suggestive"
+        elif _DRESSED.search(x):
+            floor = "explicit"
+        elif _HIDDEN.search(x):
+            continue
+        elif _NUDE.search(x):
+            cap = "suggestive"
+        elif _HARD.search(x):
+            cap = cap or "explicit"
+    if dressed:
+        cap = "suggestive"
+    elif strict and (no_clothes or bare):
+        floor = "explicit"
+    # Contradictory reads fail towards the milder set.
+    return (None if cap == "suggestive" else floor), cap
 
 
 def _empty(contract: Contract, refusal: str, **kw) -> Resolution:

@@ -96,15 +96,17 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import re
 from datetime import datetime
 from typing import TYPE_CHECKING, Awaitable, Callable
 
 from sqlalchemy import select
 
+import vision
 from db.engine import get_session
 from db.models import Fan, LadderState
 
-from . import _customs, _jev_ask, _language, _sell_signal, upsell
+from . import _customs, _jev_ask, _language, _sell_signal, content_contract, upsell
 
 if TYPE_CHECKING:                    # runtime import is lazy — see `may_sell`
     from . import pack_sender
@@ -136,6 +138,7 @@ R_MAX_OPEN = "max_open_offers"
 R_CAPS = "caps"
 R_TICK_BUDGET = "tick_budget"
 R_CALLER = "caller_brake"
+R_INSTANT = "instant_reply_only"
 # A caller that reads its OWN contract (see `plan(contract=)`) and found nothing
 # to sell on. Not a brake and not a lane refusal: the read ran, the answer was
 # "no reason to sell him anything right now", and that is a good answer.
@@ -304,6 +307,9 @@ class SellResult:
     # had to re-derive it from the offer table. None on every refusal, and on a
     # dry run — nothing was sent, so there is no id to record.
     message_id: int | None = None
+    # Decided, then dropped at the wire: the turn stopped being ours (`last_look`
+    # in `sell`). Nothing was refused and nothing is counted; `reason` says why.
+    moved_on: bool = False
 
     def __bool__(self) -> bool:
         return self.sold
@@ -344,6 +350,79 @@ class SellPlan:
 
     def __bool__(self) -> bool:
         return self.delivery is not None
+
+
+# Rides the USER message of every chat turn, so the cached system prefix stays put.
+# She offered "the hisoka one", he said yes, and the vault had no such thing.
+NO_NAMED_OFFER = (
+    "Never offer him one specific photo, video, voice note or audio (\"wanna see the "
+    "red dress one?\", \"wanna hear me say it?\"). You can't check what you have, so "
+    "tease in general terms. Only something on a listed offer may be named.")
+
+
+_HAS_SOUND = re.compile(r"\d+ (vid|voice)", re.I)
+_HAS_VIDEO = re.compile(r"\d+ vid", re.I)
+_SAYS_PRICE = re.compile(r"[$£€]\s?\d|\d\s?[$£€]|\btip me\b|"
+                         r"\d\s?% ?off\b|\bsale\b", re.I)
+_SAYS_SOUND = re.compile(
+    r"\b(voice ?(notes?|memos?)|audios?|recordings?|moan\w*|scream\w*|whisper\w*|"
+    r"hear me|just listen|listen to|sounds? like|out loud|how loud)\b", re.I)
+_SAYS_VIDEO = re.compile(r"\b(vids?|videos?|clips?)\b", re.I)
+# "merry christmas" answers him, whatever her christmas set turned out to be.
+_GREETS = re.compile(r"\b(?:merry|happy) (?:christmas|xmas|holidays?|new year|birthday)\b", re.I)
+_SAYS_EXACT = re.compile(r"\bexact(ly)?\b|\bjust what (?:yo)?u (?:asked|wanted)\b", re.I)
+
+
+def pack_note(plan: SellPlan) -> str:
+    """What the reply may say about the pack that follows it.
+
+    The bubbles are written by a model that cannot see the pack, and it filled the
+    gap: "its all me moaning" went out above three photos.
+    """
+    if plan.delivery is None:
+        return ""
+    pack = plan.delivery.plan
+    miss = (f"This is NOT in it: \"{pack.missing}\". Never say, hint or joke that he "
+            "is getting that. " if pack.missing else "")
+    if pack.substitute:
+        miss += "The caption already tells him you don't have it. "
+    return ("RIGHT AFTER THIS REPLY a locked message goes out on its own. Its caption: "
+            f"\"{pack.claim.text}\". That is all that is in it. {miss}"
+            "Do not describe it in any other way: no other act, outfit, character, "
+            "sound, format, length or story about making it. Answer his message, and "
+            "tease the set in general terms at most. It is the only thing on sale this "
+            "turn: no price, no tip, no custom, no other offer."
+            + ("" if _HAS_SOUND.search(pack.claim.text) else
+               " It is photos only, so there is nothing to hear or play."))
+
+
+def drop_what_the_pack_is_not(text: str, plan: SellPlan) -> str:
+    """The reply without the lines that sell or name something the pack does not have.
+
+    The note above asks for this and the model still wrote "tip $100 n ill make it
+    just for u" beside a $10 set. When the set is not what he asked for, a line that
+    repeats his words for it goes too. Nothing left is fine: the pack goes out alone.
+    """
+    if not text or plan.delivery is None:
+        return text
+    # A re-draft came back as the model declining the task, in bubbles, to a fan.
+    if vision.declines(text):
+        return ""
+    pack = plan.delivery.plan
+    caption = pack.claim.text
+    absent = (content_contract.content_words(pack.missing)
+              - content_contract.content_words(caption))
+    barred = [_SAYS_PRICE]
+    if pack.missing:
+        barred.append(_SAYS_EXACT)
+    if not _HAS_SOUND.search(caption):
+        barred.append(_SAYS_SOUND)
+    if not _HAS_VIDEO.search(caption):
+        barred.append(_SAYS_VIDEO)
+    return "\n".join(line for line in (text or "").split("\n")
+                     if not any(rx.search(line) for rx in barred)
+                     and absent.isdisjoint(content_contract.content_words(
+                         _GREETS.sub("", line)))).strip()
 
 
 class TickBudget:
@@ -400,7 +479,7 @@ class SellLane:
 
     def __init__(self, account_id: str, engine: str, cfg: dict, *,
                  permission_key: str | None = None,
-                 budget: TickBudget | None = None) -> None:
+                 budget: TickBudget | None = None, instant: bool = False) -> None:
         self.account_id = str(account_id)
         self.engine = str(engine)
         self.cfg = cfg
@@ -411,6 +490,10 @@ class SellLane:
         # counted separately because "nothing to sell him" and "the send 400ed"
         # are opposite events that both land in `_lane_refused`.
         self.delivery_failed = 0
+        # An instant run holds no account lock, so its ask snapshot can be stale
+        # against a run beside it: with account caps on (the gate), it sells nothing
+        # and leaves every priced ask to the locked lane.
+        self.instant_brake = instant and bool(cfg.get("qualification_gate_enabled"))
         self._counters: AskCounters | None = None
         self._by_fan: dict[int, int] = {}
         # The shelf switches are the master; the per-engine permission is the
@@ -476,10 +559,11 @@ class SellLane:
                      blocked: bool = False) -> JevAdvice:
         """Run Jev (`jev-1.14.0`) buy/image-ask check and return a typed advisory.
 
-        Short-circuits when disabled, lane is off, blocked, or cheaper regex /
+        Short-circuits when disabled, lane is off or instant-braked, blocked, or cheaper regex /
         wide_ask detectors already fired.
         """
-        if already_ask or blocked or not (self.on and self.cfg.get("jev_ask_enabled")):
+        if (already_ask or blocked or self.instant_brake
+                or not (self.on and self.cfg.get("jev_ask_enabled"))):
             return NO_ADVICE
         if not (text or "").strip():
             return NO_ADVICE
@@ -534,6 +618,8 @@ class SellLane:
         now = now or datetime.utcnow()
         if not self.on:
             return SellVerdict(False, R_DISABLED)
+        if self.instant_brake:
+            return SellVerdict(False, R_INSTANT)
         if blocked:
             return SellVerdict(False, R_CALLER)
         if not self.budget.available():
@@ -769,6 +855,9 @@ class SellLane:
         if plan.delivery is None:                      # unreachable by `plan()`
             return SellResult.refused(R_DISABLED)
         from . import pack_sender
+        # Written before the pack was planned, so it can promise what the vault
+        # did not have ("i filmed that exact thing for u").
+        voice_line = drop_what_the_pack_is_not(voice_line or "", plan) or None
         res = SellResult.from_pack(await pack_sender.deliver(
             client, plan.delivery, voice_line=voice_line, dry_run=dry_run))
         if res:
@@ -846,7 +935,9 @@ class SellLane:
                    fan: Fan | None = None, blocked: bool = False,
                    counters: AskCounters | None = None,
                    human_ask_at: datetime | None = None,
-                   dry_run: bool = False) -> SellResult:
+                   dry_run: bool = False,
+                   last_look: "Callable[[], Awaitable[str]] | None" = None
+                   ) -> SellResult:
         """He asked for content → sell him that, from the vault. THE entry point.
 
         permission → he asked → brakes → gate → `pack_sender.plan_on_ask` → wire.
@@ -872,18 +963,22 @@ class SellLane:
         sequence here to drift from the two-phase one. A caller that owes him a
         reply first calls the halves itself; one that has nothing to say in
         between (both keep-warm engines sell INSTEAD of replying) calls this.
+
+        `last_look` runs only once a sale is decided, right before the wire; a
+        reason back drops the sale as `moved_on` (an instant run's live read).
         """
-        return await self.deliver(
-            client,
-            await self.plan(fan_id, turn, fan=fan, blocked=blocked,
-                            counters=counters, human_ask_at=human_ask_at),
-            dry_run=dry_run)
+        plan = await self.plan(fan_id, turn, fan=fan, blocked=blocked,
+                               counters=counters, human_ask_at=human_ask_at)
+        if plan and last_look is not None and (why := await last_look()):
+            return SellResult(False, why, moved_on=True)
+        return await self.deliver(client, plan, dry_run=dry_run)
 
 
 async def for_run(account_id: str, *, engine: str,
                   permission_key: str | None = None,
                   cfg: dict | None = None,
-                  budget: TickBudget | None = None) -> SellLane:
+                  budget: TickBudget | None = None,
+                  instant: bool = False) -> SellLane:
     """Build the lane for one engine's run. One config read.
 
     The config is the CLOSER's (`ai_chatter_config_json`) and so is the permission
@@ -901,4 +996,4 @@ async def for_run(account_id: str, *, engine: str,
         from .ai_chatter import _load_config
         cfg = await _load_config(account_id)
     return SellLane(account_id, engine, cfg, permission_key=permission_key,
-                    budget=budget)
+                    budget=budget, instant=instant)

@@ -2,7 +2,7 @@
 
 Split from make_right.py (which owns remediation: the apology/gift exchange
 engine and the two lanes). Detection is self-contained: its only inputs are the
-make_right cfg, the DB, and ownership's paid-predicate; nothing here touches the
+make_right cfg, the DB, ownership's paid-predicate and one Jev verdict; nothing here touches the
 send/ledger machinery, and a new mistake class is one function + one `_DETECTORS`
 row IN THIS FILE, not a rewrite.
 
@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections import OrderedDict
 from datetime import datetime, timedelta
 
 from sqlalchemy import func, select
@@ -21,8 +22,12 @@ from sqlalchemy import func, select
 import ownership
 from db.engine import get_session
 from db.models import (
-    CatalogItem, ContentOffer, LadderQuote, MessageMedia, Transaction, VaultSend,
+    CatalogItem, ContentOffer, LadderQuote, Message, MessageMedia, ResolutionLog,
+    Transaction, VaultItem, VaultSend,
 )
+
+from . import _jev_ask
+from ._vault_pool import TIER_RANK
 
 log = logging.getLogger("of-relay.automation.make_right")
 
@@ -319,12 +324,144 @@ async def _detect_paid_undelivered(account_id: str, cfg: dict, now: datetime,
     return incidents
 
 
+NO_NUDITY = "no_nudity"
+# Past this an extra picture answers a complaint he has forgotten making.
+_NO_NUDITY_HOURS = 48
+# Counted in minutes, not messages: a chatty fan and a busy bot bury a live complaint
+# under the three messages the double-charge gate allows.
+_NO_NUDITY_FRESH = timedelta(minutes=60)
+# Measured on live Jev 2026-12-26 over 26 real after-unlock threads: happy or
+# neutral scored <= 0.12, real complaints 0.54–0.98. The clothed question reads
+# `before_purchase` only: asked about the complaint too, it took "why do I keep
+# getting non nudes" for a clothed ask and vetoed it (0.43).
+_COMPLAINT_BAR = 0.50
+_WANTED_CLOTHED_BAR = 0.40
+_NO_NUDITY_QUESTIONS: dict[str, dict] = {
+    "complains_not_nude": {
+        "type": "noul",
+        "instructions": (
+            "The fan just paid to unlock a set of photos or videos. In "
+            "`after_purchase`, does he complain that what he unlocked was not nude, "
+            "showed too little, or was not what he paid for?"),
+        "criteria": {
+            "true": ("He says there was no nudity, she was still dressed or covered, it "
+                     "was too tame, he expected to see more for his money, he feels "
+                     "ripped off by it, or it was not what he was promised"),
+            "false": ("He is happy, thanks or compliments her, flirts, asks for more or "
+                      "different content without being unhappy with this one, complains "
+                      "about the price before buying, or talks about something else"),
+        },
+    },
+    "wanted_clothed": {
+        "type": "noul",
+        "instructions": ("In `before_purchase`, did the fan ask her for clothed or "
+                         "non-nude content?"),
+        "criteria": {
+            "true": ("Before buying he asked for clothed, lingerie-only, outfit, "
+                     "safe-for-work or non-nude pictures, or said he does not want nudes"),
+            "false": ("He never asked her to stay dressed, he asked for nudes, or he only "
+                      "mentions non-nude content to complain that he got it"),
+        },
+    },
+}
+_no_nudity_verdicts: OrderedDict[tuple[str, int, int], bool] = OrderedDict()
+
+
+async def _complains_not_nude(account_id: str, fan_id: int, before: list[str],
+                              after: list[str], key: tuple[str, int, int]) -> bool:
+    """Jev reads HIS words only. One verdict per newest message: the sweep walks past
+    the same unanswered line every 15 minutes. Errors propagate and are not cached."""
+    if key not in _no_nudity_verdicts:
+        scores, _ms = await _jev_ask._post_system_one(
+            account_id, fan_id, {"before_purchase": before, "after_purchase": after},
+            _NO_NUDITY_QUESTIONS, "make_right_no_nudity")
+        _jev_ask._bounded_set(
+            _no_nudity_verdicts, key,
+            scores["complains_not_nude"] >= _COMPLAINT_BAR
+            and scores["wanted_clothed"] < _WANTED_CLOTHED_BAR, 512)
+    return _no_nudity_verdicts[key]
+
+
+async def _detect_no_nudity(account_id: str, cfg: dict, now: datetime,
+                            only_fan_ids: set[int] | None = None) -> list[dict]:
+    """Mistake class #3: his LATEST unlock was a bot set with nothing explicit in it,
+    and what he wrote in the last hour says so. A fan who already got a make-right
+    after that unlock is not owed a second one."""
+    account_id = str(account_id)
+    since = now - timedelta(hours=_NO_NUDITY_HOURS)
+    async with get_session() as s:
+        q = select(Message.fan_id, Message.message_id, Message.automation_kind,
+                   Message.media_ids, Message.price_cents, Message.purchased_at).where(
+            Message.account_id == account_id, Message.direction == "out",
+            Message.price_cents > 0, Message.is_paid.is_(True),
+            Message.purchased_at >= since)
+        if only_fan_ids:
+            q = q.where(Message.fan_id.in_([int(x) for x in only_fan_ids]))
+        latest = {int(r.fan_id): r for r in
+                  (await s.execute(q.order_by(Message.purchased_at))).all()}
+
+    incidents: list[dict] = []
+    for fid, buy in latest.items():
+        if not buy.automation_kind:
+            continue
+        msg_id = int(buy.message_id)
+        async with get_session() as s:
+            handled = (await s.execute(select(ResolutionLog.id).where(
+                ResolutionLog.account_id == account_id, ResolutionLog.fan_id == fid,
+                ResolutionLog.detected_at >= buy.purchased_at).limit(1))).first()
+            media = _item_media(buy.media_ids)
+            for model in (MessageMedia, VaultSend):
+                media |= {int(m) for m in (await s.execute(select(model.media_id).where(
+                    model.account_id == account_id, model.fan_id == fid,
+                    model.message_id == msg_id))).scalars()}
+            tiers = (await s.execute(select(VaultItem.explicitness_tier).where(
+                VaultItem.account_id == account_id,
+                VaultItem.media_id.in_(media)))).scalars().all()
+            # An item we cannot grade may be the nude: only a fully graded set proves none.
+            if (handled or not media or len(tiers) < len(media) or any(
+                    t not in TIER_RANK or TIER_RANK[t] >= TIER_RANK["explicit"]
+                    for t in tiers)):
+                continue
+            thread = [m for m in (await s.execute(
+                select(Message.message_id, Message.direction, Message.body,
+                       Message.automation_kind, Message.created_at)
+                .where(Message.account_id == account_id, Message.fan_id == fid,
+                       Message.is_unsent.is_(False))
+                .order_by(Message.created_at.desc()).limit(60))).all()][::-1]
+        said = [m for m in thread if m.direction == "in" and _jev_ask._clean(m.body)
+                and m.created_at > max(buy.purchased_at, now - _NO_NUDITY_FRESH)]
+        if not said:
+            continue
+        before = [_jev_ask._clean(m.body) for m in thread
+                  if m.direction == "in" and m.created_at <= buy.purchased_at]
+        try:
+            unhappy = await _complains_not_nude(
+                account_id, fid, [b for b in before if b][-5:],
+                [_jev_ask._clean(m.body) for m in said][-5:],
+                (account_id, msg_id, int(said[-1].message_id)))
+        except Exception:  # noqa: BLE001 — no verdict, no send; the next sweep asks again
+            log.warning("make_right no-nudity judge failed account=%s fan=%s",
+                        account_id, fid, exc_info=True)
+            continue
+        if unhappy:
+            incidents.append({
+                "kind": NO_NUDITY, "fan_id": fid, "incident_key": f"nonude:{msg_id}",
+                "message_ids": [msg_id], "item_ids": [], "overlap_media": [],
+                "wrongful_cents": 0,      # he got what was sent: nothing to refund
+                "last_charge_at": buy.purchased_at,
+                "evidence": {"amount_cents": int(buy.price_cents),
+                             "tiers": sorted({t or "unknown" for t in tiers})},
+            })
+    return incidents
+
+
 # The registry: (name, detector_fn, gate_config_key). A gate of None = always on.
-# Add a mistake class = add one row. dup_charge always runs; the fuzzier classes
-# ship OFF and an operator opts in per-account.
+# Add a mistake class = add one row. dup_charge always runs; the others
+# follow their switch (`detect_undelivered` ships OFF, `detect_no_nudity` ON).
 _DETECTORS = [
     ("dup_charge", _detect_dup_charges, None),
     ("paid_undelivered", _detect_paid_undelivered, "detect_undelivered"),
+    (NO_NUDITY, _detect_no_nudity, "detect_no_nudity"),
     # ("wrong_item", _detect_wrong_item, "detect_wrong_item"),          # slot ready
     # ("price_mismatch", _detect_price_mismatch, "detect_price_mismatch"),
 ]

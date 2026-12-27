@@ -24,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from sqlalchemy import and_, case, func, literal_column, select, table
+from sqlalchemy import and_, case, exists, func, literal, literal_column, select, table, union_all
 
 from auth import clamp_account_filter
 from db.engine import get_session
@@ -69,6 +69,138 @@ router = APIRouter()
 # corrects. `refund_pending` (was cleared, now being returned) is
 # excluded — that money is leaving.
 _TRACKED_STATUSES: tuple[str, ...] = ("cleared", "pending")
+_PPV_KINDS: tuple[str, ...] = ("ppv", "ppv_message", "ppv_post", "ppv_stream")
+_TIP_KINDS: tuple[str, ...] = ("tip", "tip_post", "tip_stream")
+_ATTR_REVENUE_KINDS: tuple[str, ...] = (*_PPV_KINDS, *_TIP_KINDS, "custom")
+
+
+def _tracked_status(account_ids: list[str] | None):
+    """`status IN _TRACKED_STATUSES`. Unary `+` keeps SQLite from seeking on status
+    for 1-2 accounts: it would read every tenant's rows via
+    ix_tx_account_occurred_stats instead of just theirs via ix_tx_account_time.
+    From 3 accounts on, the covering index wins."""
+    if account_ids is not None and len(account_ids) <= 2:
+        return literal_column("+transactions.status").in_(_TRACKED_STATUSES)
+    return Transaction.status.in_(_TRACKED_STATUSES)
+
+
+def _attributed_revenue_cte(
+    account_ids: list[str] | None,
+    start: datetime | None,
+    end: datetime | None,
+    *,
+    include_orphans: bool = True,
+):
+    """Parameterized equivalent of `per_employee_revenue_with_attribution` (rev 0042).
+
+    Pushes account_id and occurred_at filters directly into each UNION ALL branch
+    before the standalone_tips_ranked ROW_NUMBER() window function, which SQLite
+    cannot push down through a SQL VIEW.
+    """
+    tx_filters: list[Any] = [Transaction.status.in_(_TRACKED_STATUSES)]
+    if account_ids is not None:
+        tx_filters.append(Transaction.account_id.in_(account_ids))
+    if start is not None:
+        tx_filters.append(Transaction.occurred_at >= start)
+    if end is not None:
+        tx_filters.append(Transaction.occurred_at <= end)
+
+    b1 = (
+        select(
+            func.coalesce(
+                Transaction.attributed_employee_id, Message.sent_by_employee_id
+            ).label("sent_by_employee_id"),
+            Message.automation_kind.label("automation_kind"),
+            Message.account_id.label("account_id"),
+            Transaction.kind.label("kind"),
+            Transaction.amount_cents.label("amount_cents"),
+            Transaction.occurred_at.label("occurred_at"),
+        )
+        .select_from(Transaction)
+        .join(
+            Message,
+            and_(
+                Message.account_id == Transaction.account_id,
+                Message.fan_id == Transaction.fan_id,
+                Message.message_id == Transaction.message_id,
+            ),
+        )
+        .where(
+            Transaction.message_id.is_not(None),
+            Transaction.kind.in_(_ATTR_REVENUE_KINDS),
+            *tx_filters,
+        )
+    )
+
+    ranked = (
+        select(
+            func.coalesce(
+                Transaction.attributed_employee_id, Message.sent_by_employee_id
+            ).label("sent_by_employee_id"),
+            Message.automation_kind.label("automation_kind"),
+            Transaction.account_id.label("account_id"),
+            Transaction.kind.label("kind"),
+            Transaction.amount_cents.label("amount_cents"),
+            Transaction.occurred_at.label("occurred_at"),
+            func.row_number()
+            .over(partition_by=Transaction.id, order_by=Message.created_at.desc())
+            .label("rn"),
+        )
+        .select_from(Transaction)
+        .outerjoin(
+            Message,
+            and_(
+                Message.account_id == Transaction.account_id,
+                Message.fan_id == Transaction.fan_id,
+                Message.direction == "out",
+                Message.sent_by_employee_id.is_not(None),
+                Message.created_at <= Transaction.occurred_at,
+                Message.created_at > func.datetime(Transaction.occurred_at, "-7 days"),
+            ),
+        )
+        .where(
+            Transaction.kind.in_(_TIP_KINDS),
+            Transaction.message_id.is_(None),
+            *tx_filters,
+        )
+    ).cte("standalone_tips_ranked")
+
+    b2 = select(
+        ranked.c.sent_by_employee_id,
+        ranked.c.automation_kind,
+        ranked.c.account_id,
+        ranked.c.kind,
+        ranked.c.amount_cents,
+        ranked.c.occurred_at,
+    ).where(ranked.c.rn == 1)
+
+    if not include_orphans:
+        return union_all(b1, b2).cte("attributed_revenue")
+
+    b3 = (
+        select(
+            Transaction.attributed_employee_id.label("sent_by_employee_id"),
+            literal(None).label("automation_kind"),
+            Transaction.account_id.label("account_id"),
+            Transaction.kind.label("kind"),
+            Transaction.amount_cents.label("amount_cents"),
+            Transaction.occurred_at.label("occurred_at"),
+        )
+        .select_from(Transaction)
+        .where(
+            Transaction.kind.in_(_ATTR_REVENUE_KINDS),
+            *tx_filters,
+            ~and_(Transaction.kind.in_(_TIP_KINDS), Transaction.message_id.is_(None)),
+            ~exists(
+                select(1).where(
+                    Message.account_id == Transaction.account_id,
+                    Message.fan_id == Transaction.fan_id,
+                    Message.message_id == Transaction.message_id,
+                )
+            ),
+        )
+    )
+    return union_all(b1, b2, b3).cte("attributed_revenue")
 
 
 def _parse_date(
@@ -187,7 +319,7 @@ async def revenue(
             q = q.where(Transaction.occurred_at >= start)
         if end:
             q = q.where(Transaction.occurred_at <= end)
-        return q.where(Transaction.status.in_(_TRACKED_STATUSES))
+        return q.where(_tracked_status(account_ids))
 
     net_cols = [
         func.coalesce(func.sum(Transaction.net_cents), 0).label("net_cents"),
@@ -203,28 +335,9 @@ async def revenue(
         # rest of the relay is too: db/engine.py defaults to SQLite).
         day_expr = func.strftime("%Y-%m-%d", Transaction.occurred_at).label("day")
 
-        if group_by == "day":
-            cols = [day_expr, func.sum(Transaction.amount_cents).label("total_cents"),
-                    func.count(Transaction.id).label("count")]
-            grp = [day_expr]
-            order = [day_expr]
-        else:
-            cols = [Transaction.kind.label("kind"),
-                    func.sum(Transaction.amount_cents).label("total_cents"),
-                    func.count(Transaction.id).label("count")]
-            grp = [Transaction.kind]
-            order = [func.sum(Transaction.amount_cents).desc()]
-
-        if include_net:
-            cols = [*cols, *net_cols]
-
-        q = _scope(select(*cols)).group_by(*grp).order_by(*order)
-        rows = (await s.execute(q)).all()
-
-        kind_rows: list[Any] = []
         if by_kind:
-            # Second pass grouped by (day, kind). Same _scope(), so the children
-            # always sum to their parent day.
+            # Single pass grouped by (day, kind); parent day totals roll up in
+            # Python so we scan transactions once instead of twice.
             kcols = [day_expr, Transaction.kind.label("kind"),
                      func.sum(Transaction.amount_cents).label("total_cents"),
                      func.count(Transaction.id).label("count")]
@@ -236,6 +349,26 @@ async def revenue(
                 .order_by(day_expr, func.sum(Transaction.amount_cents).desc())
             )
             kind_rows = (await s.execute(kq)).all()
+            rows = []
+        else:
+            if group_by == "day":
+                cols = [day_expr, func.sum(Transaction.amount_cents).label("total_cents"),
+                        func.count(Transaction.id).label("count")]
+                grp = [day_expr]
+                order = [day_expr]
+            else:
+                cols = [Transaction.kind.label("kind"),
+                        func.sum(Transaction.amount_cents).label("total_cents"),
+                        func.count(Transaction.id).label("count")]
+                grp = [Transaction.kind]
+                order = [func.sum(Transaction.amount_cents).desc()]
+
+            if include_net:
+                cols = [*cols, *net_cols]
+
+            q = _scope(select(*cols)).group_by(*grp).order_by(*order)
+            rows = (await s.execute(q)).all()
+            kind_rows = []
 
     def _base(r) -> dict[str, Any]:
         d = {"day": r.day if group_by == "day" else None,
@@ -246,19 +379,33 @@ async def revenue(
             d["net_missing_count"] = int(r.net_missing or 0)
         return d
 
-    out = [_base(r) for r in rows]
-
     if by_kind:
-        children: dict[str, list[dict[str, Any]]] = {}
+        by_day: dict[str, dict[str, Any]] = {}
         for r in kind_rows:
-            c = {"kind": r.kind, "total_cents": int(r.total_cents or 0),
-                 "count": int(r.count or 0)}
+            day_row = by_day.get(r.day)
+            if day_row is None:
+                day_row = {"day": r.day, "kind": None, "total_cents": 0, "count": 0}
+                if include_net:
+                    day_row["net_cents"] = 0
+                    day_row["net_missing_count"] = 0
+                day_row["by_kind"] = []
+                by_day[r.day] = day_row
+            tot = int(r.total_cents or 0)
+            cnt = int(r.count or 0)
+            child: dict[str, Any] = {"kind": r.kind, "total_cents": tot, "count": cnt}
+            day_row["total_cents"] += tot
+            day_row["count"] += cnt
             if include_net:
-                c["net_cents"] = int(r.net_cents or 0)
-                c["net_missing_count"] = int(r.net_missing or 0)
-            children.setdefault(r.day, []).append(c)
-        for row in out:
-            row["by_kind"] = children.get(row["day"], [])
+                nc = int(r.net_cents or 0)
+                nm = int(r.net_missing or 0)
+                child["net_cents"] = nc
+                child["net_missing_count"] = nm
+                day_row["net_cents"] += nc
+                day_row["net_missing_count"] += nm
+            day_row["by_kind"].append(child)
+        out = list(by_day.values())
+    else:
+        out = [_base(r) for r in rows]
 
     return {"rows": out}
 
@@ -479,22 +626,16 @@ async def per_automation(
         for r in (await s.execute(mq)).all():
             _bucket(r.kind)["messages_sent"] = int(r.n or 0)
 
-        # ── revenue by automation_kind (from the attribution view) ─────
-        ak_col = _attr_view.c.automation_kind
-        amt_col = _attr_view.c.amount_cents
-        acct_col = _attr_view.c.account_id
-        occ_col = _attr_view.c.occurred_at
+        # ── revenue by automation_kind (parameterized attribution CTE;
+        # orphan_rows always has automation_kind=NULL so skip branch 3) ──
+        attr_cte = _attributed_revenue_cte(account_ids, start, end, include_orphans=False)
+        ak_col = attr_cte.c.automation_kind
+        amt_col = attr_cte.c.amount_cents
         rq = (
             select(ak_col.label("kind"), func.coalesce(func.sum(amt_col), 0).label("rev"))
             .where(ak_col.is_not(None))
+            .group_by(ak_col)
         )
-        if account_ids is not None:
-            rq = rq.where(acct_col.in_(account_ids))
-        if start:
-            rq = rq.where(occ_col >= start)
-        if end:
-            rq = rq.where(occ_col <= end)
-        rq = rq.group_by(ak_col)
         for r in (await s.execute(rq)).all():
             _bucket(r.kind)["revenue_cents"] = int(r.rev or 0)
 
@@ -645,15 +786,14 @@ async def per_employee(
     # don't mix in other friends' chatter activity.
     account_ids = clamp_account_filter(None)
 
-    # ── Q1: messages_sent per employee (still a direct Message scan;
-    # the view only covers revenue rows, not bare message counts). ─────
+    # ── Q1: messages_sent per employee (outbound only, matching per_model). ──
     mq = (
         select(
             Message.sent_by_employee_id.label("employee_id"),
             Message.account_id.label("account_id"),
             func.count().label("messages_sent"),
         )
-        .where(Message.sent_by_employee_id.is_not(None))
+        .where(Message.direction == "out", Message.sent_by_employee_id.is_not(None))
     )
     if account_ids is not None:
         mq = mq.where(Message.account_id.in_(account_ids))
@@ -666,118 +806,53 @@ async def per_employee(
     else:
         mq = mq.group_by(Message.sent_by_employee_id)
 
-    # ── Q2: revenue + ppv conversions from the view ────────────────
+    # ── Q2: combined revenue + ppv_conversions + revenue_by_kind in ONE pass ──
     emp_col = _attr_view.c.sent_by_employee_id
     acct_col = _attr_view.c.account_id
     amt_col = _attr_view.c.amount_cents
     kind_col = _attr_view.c.kind
     occ_col = _attr_view.c.occurred_at
+    ppv_kinds = ("ppv", "ppv_message", "ppv_post", "ppv_stream")
+    tip_kinds = ("tip", "tip_post", "tip_stream")
 
-    tq_cols: list[Any] = [
-        emp_col.label("employee_id"),
-        func.coalesce(func.sum(amt_col), 0).label("revenue_cents"),
-        # Count the whole ppv family, matching the per-model KPI below.
-        # `kind='ppv'` alone is dead in practice — real unlocks arrive from the
-        # payouts ledger as ppv_message/ppv_post (the WS unlock event that
-        # writes bare 'ppv' has never been observed in production), so the old
-        # equality rendered this column ~0 for everyone.
-        func.coalesce(
-            func.sum(case(
-                (
-                    kind_col.in_((
-                        "ppv", "ppv_message", "ppv_post", "ppv_stream",
-                    )),
-                    1,
-                ),
-                else_=0,
-            )), 0
-        ).label("ppv_conversions"),
-    ]
-    tq_group: list[Any] = [emp_col]
-    if by_account:
-        tq_cols.insert(1, acct_col.label("account_id"))
-        tq_group.append(acct_col)
-    tq = select(*tq_cols)
-    if account_ids is not None:
-        tq = tq.where(acct_col.in_(account_ids))
-    if start:
-        tq = tq.where(occ_col >= start)
-    if end:
-        tq = tq.where(occ_col <= end)
-    tq = tq.group_by(*tq_group)
-
-    # ── Q3: revenue_by_kind from the attribution view ───────────────────
-    # Previously a Message⨝Transaction inner join, which silently dropped:
-    #   • standalone tips attributed via the view's 7d lookback (no
-    #     message_id, so no inner-join match) — these show up in the
-    #     view but were missed in Q3, so TIP REV column was blank even
-    #     though TOTAL was correct.
-    #   • orphan tips manually assigned via the /attribute endpoint
-    #     (transactions.attributed_employee_id set, message_id NULL) —
-    #     view COALESCE picks them up; the old Q3 did not.
-    # Reading from the view ensures Q3 matches Q2 exactly for revenue
-    # totals and properly splits PPV vs Tip per the view's attribution.
-    # NULL employee rows are INCLUDED (since view rev 0042 the Unattributed
-    # bucket carries orphan PPV revenue too, not just tips) so the bucket
-    # gets a real {ppv, tip} split instead of {0, 0} placeholders.
-    rev_kind_q = select(
+    rev_q = select(
         emp_col.label("employee_id"),
         acct_col.label("account_id"),
-        func.coalesce(func.sum(case(
-            (
-                kind_col.in_((
-                    "ppv", "ppv_message", "ppv_post", "ppv_stream",
-                )),
-                amt_col,
-            ),
-            else_=0,
-        )), 0).label("ppv_cents"),
-        func.coalesce(func.sum(case(
-            (
-                kind_col.in_(("tip", "tip_post", "tip_stream")),
-                amt_col,
-            ),
-            else_=0,
-        )), 0).label("tip_cents"),
+        func.coalesce(func.sum(amt_col), 0).label("revenue_cents"),
+        func.coalesce(
+            func.sum(case((kind_col.in_(ppv_kinds), 1), else_=0)), 0
+        ).label("ppv_conversions"),
+        func.coalesce(
+            func.sum(case((kind_col.in_(ppv_kinds), amt_col), else_=0)), 0
+        ).label("ppv_cents"),
+        func.coalesce(
+            func.sum(case((kind_col.in_(tip_kinds), amt_col), else_=0)), 0
+        ).label("tip_cents"),
     )
     if account_ids is not None:
-        rev_kind_q = rev_kind_q.where(acct_col.in_(account_ids))
+        rev_q = rev_q.where(acct_col.in_(account_ids))
     if start:
-        rev_kind_q = rev_kind_q.where(occ_col >= start)
+        rev_q = rev_q.where(occ_col >= start)
     if end:
-        rev_kind_q = rev_kind_q.where(occ_col <= end)
-    rev_kind_q = rev_kind_q.group_by(emp_col, acct_col)
+        rev_q = rev_q.where(occ_col <= end)
+    rev_q = rev_q.group_by(emp_col, acct_col)
 
-    # Each task opens its OWN AsyncSession — a single AsyncSession is not
-    # safe for concurrent execute() under asyncio.gather (raises
-    # IllegalStateChangeError); the engine's pool hands one connection
-    # per task and SQLite WAL handles parallel readers fine.
     async def _run(stmt: Any) -> list[Any]:
         async with get_session() as ss:
             return (await ss.execute(stmt)).all()
 
-    # Label lookup only — display_name isn't sensitive and the actual
-    # data isolation already happened via `clamp_account_filter` above
-    # (messages/transactions are scoped to the principal's accounts).
-    # Filtering this lookup by user_id used to surface bare "Employee
-    # #N" labels in the table whenever a message's sent_by_employee_id
-    # pointed at a row outside the principal's roster — typically a
-    # chatter mirror Employee created under a co-owner, or a legacy row
-    # whose owner is no longer the current user. Lookup-everything keeps
-    # the table readable; no rows that weren't already visible become
-    # visible, since the data join is account-scoped.
     emp_lookup_q = select(Employee.id, Employee.display_name)
     if by_account:
         acct_lookup_q = select(Account.id, Account.nickname)
         if account_ids is not None:
             acct_lookup_q = acct_lookup_q.where(Account.id.in_(account_ids))
-        msg_rows, tx_rows, rev_kind_rows, emp_rows, acct_rows = await asyncio.gather(
-            _run(mq), _run(tq), _run(rev_kind_q), _run(emp_lookup_q), _run(acct_lookup_q),
+        msg_rows, rev_rows, emp_rows, acct_rows = await asyncio.gather(
+            _run(mq), _run(rev_q), _run(emp_lookup_q), _run(acct_lookup_q),
         )
         account_labels: dict[str, str | None] = {aid: nick for aid, nick in acct_rows}
     else:
-        msg_rows, tx_rows, rev_kind_rows, emp_rows = await asyncio.gather(
-            _run(mq), _run(tq), _run(rev_kind_q), _run(emp_lookup_q),
+        msg_rows, rev_rows, emp_rows = await asyncio.gather(
+            _run(mq), _run(rev_q), _run(emp_lookup_q),
         )
         account_labels = {}
 
@@ -828,31 +903,21 @@ async def per_employee(
             sub = _acct_sub(emp_row, aid)
             sub["messages_sent"] += int(r.messages_sent or 0)
 
-    for r in tx_rows:
+    for r in rev_rows:
         eid = int(r.employee_id) if r.employee_id is not None else None
         emp_row = _bucket(eid)
-        emp_row["ppv_conversions"] += int(r.ppv_conversions or 0)
-        emp_row["revenue_cents"] += int(r.revenue_cents or 0)
-        if by_account:
-            aid = r.account_id
-            sub = _acct_sub(emp_row, aid)
-            sub["ppv_conversions"] += int(r.ppv_conversions or 0)
-            sub["revenue_cents"] += int(r.revenue_cents or 0)
-
-    # Q3 → revenue_by_kind. Rows here are always grouped (emp, acct);
-    # we sum into the employee top-level always, and into per_account
-    # sub-rows when by_account=true. NULL-employee rows feed the synthetic
-    # "Unattributed" bucket its real ppv/tip split (orphan PPVs + orphan
-    # tips) — the frontend renders those cells like any other row's.
-    for r in rev_kind_rows:
-        eid = int(r.employee_id) if r.employee_id is not None else None
-        emp_row = _bucket(eid)
+        ppv_conv = int(r.ppv_conversions or 0)
+        rev_c = int(r.revenue_cents or 0)
         ppv_c = int(r.ppv_cents or 0)
         tip_c = int(r.tip_cents or 0)
+        emp_row["ppv_conversions"] += ppv_conv
+        emp_row["revenue_cents"] += rev_c
         emp_row["revenue_by_kind"]["ppv"] += ppv_c
         emp_row["revenue_by_kind"]["tip"] += tip_c
         if by_account:
             sub = _acct_sub(emp_row, r.account_id)
+            sub["ppv_conversions"] += ppv_conv
+            sub["revenue_cents"] += rev_c
             sub["revenue_by_kind"]["ppv"] += ppv_c
             sub["revenue_by_kind"]["tip"] += tip_c
 
@@ -1127,6 +1192,7 @@ async def per_model(
     # is a closed 6-key TypeScript interface (app/hooks/useStats.ts) consumed by
     # PerModelKpiGrid / PerEmployeeTable / CompetitorReports, and adding a key to
     # IT would silently reroute revenue into a bucket those surfaces never render.
+    ppv_kinds = ("ppv", "ppv_message", "ppv_post", "ppv_stream")
     revenue_q = select(
         Transaction.account_id.label("account_id"),
         Transaction.kind.label("kind"),
@@ -1135,6 +1201,10 @@ async def per_model(
         func.coalesce(
             func.sum(case((Transaction.net_cents.is_(None), 1), else_=0)), 0
         ).label("net_missing"),
+        func.count().label("row_count"),
+        func.count(
+            func.distinct(case((Transaction.kind == "subscription", Transaction.fan_id)))
+        ).label("new_subs"),
     ).where(
         Transaction.occurred_at >= start,
         Transaction.occurred_at <= end,
@@ -1143,24 +1213,6 @@ async def per_model(
     if account_ids is not None:
         revenue_q = revenue_q.where(Transaction.account_id.in_(account_ids))
     revenue_q = revenue_q.group_by(Transaction.account_id, Transaction.kind)
-
-    # Q2: new subs in window — DISTINCT fan_id with kind='subscription'.
-    # Includes pending so a sub that fires today shows up immediately
-    # instead of waiting ~7d to clear. Chargeback/refund flip the row's
-    # status on next ingest tick and it drops out of the count.
-    new_subs_q = select(
-        Transaction.account_id.label("account_id"),
-        func.count(func.distinct(Transaction.fan_id)).label("new_subs"),
-    ).where(
-        Transaction.kind == "subscription",
-        Transaction.occurred_at >= start,
-        Transaction.occurred_at <= end,
-        Transaction.fan_id.is_not(None),
-        Transaction.status.in_(_TRACKED_STATUSES),
-    )
-    if account_ids is not None:
-        new_subs_q = new_subs_q.where(Transaction.account_id.in_(account_ids))
-    new_subs_q = new_subs_q.group_by(Transaction.account_id)
 
     # Q6: pending revenue — sum of rows whose status hasn't cleared yet.
     # The synthesis §7 hint "max(occurred_at + payout_pending_days)" wants
@@ -1239,31 +1291,6 @@ async def per_model(
         messages_q = messages_q.where(Message.account_id.in_(account_ids))
     messages_q = messages_q.group_by(Message.account_id)
 
-    # PPV conversions ride the view so we use the same attribution
-    # definition the per-employee endpoint uses. (Counts every PPV
-    # row tied to an attributed message in the window — duplicates
-    # are not deduped because a re-purchase is a separate sale.)
-    ppv_q = select(
-        _attr_view.c.account_id.label("account_id"),
-        func.coalesce(
-            func.sum(case(
-                (
-                    _attr_view.c.kind.in_((
-                        "ppv", "ppv_message", "ppv_post", "ppv_stream",
-                    )),
-                    1,
-                ),
-                else_=0,
-            )), 0
-        ).label("ppv_conversions"),
-    ).where(
-        _attr_view.c.occurred_at >= start,
-        _attr_view.c.occurred_at <= end,
-    )
-    if account_ids is not None:
-        ppv_q = ppv_q.where(_attr_view.c.account_id.in_(account_ids))
-    ppv_q = ppv_q.group_by(_attr_view.c.account_id)
-
     # Run the heavy queries concurrently. AsyncSession is NOT safe to
     # share across `await` points (sa.exc.IllegalStateChangeError), so
     # each task opens its OWN session — the engine's connection pool
@@ -1281,15 +1308,15 @@ async def per_model(
             log.warning("per-model pending_q failed; reporting 0 pending", exc_info=True)
             return []
 
-    r_rev, r_new, r_act, r_act_tx, r_msg, r_ppv, r_pending = await asyncio.gather(
+    r_rev, r_act, r_msg, r_pending = await asyncio.gather(
         _run(revenue_q),
-        _run(new_subs_q),
         _run(active_subs_q),
-        _run(tx_active_subs_q),
         _run(messages_q),
-        _run(ppv_q),
         _run_pending(pending_q),
     )
+
+    expires_at_signal = any(int(r.active_subs or 0) > 0 for r in r_act)
+    r_act_tx = [] if expires_at_signal else await _run(tx_active_subs_q)
 
     # Account labels — single query, separate from the heavy aggregates.
     # Clamp by `account_ids` (not the bare query-param `account_id`) so the
@@ -1307,7 +1334,6 @@ async def per_model(
     # 31-day transactions heuristic (Q3b); if neither has any signal we
     # mark the column unavailable so the UI renders "—" instead of a
     # misleading 0.
-    expires_at_signal = any(int(r.active_subs or 0) > 0 for r in r_act)
     tx_signal = any(int(r.active_subs or 0) > 0 for r in r_act_tx)
     if expires_at_signal:
         active_subs_source: str = "subscription_expires_at"
@@ -1375,10 +1401,10 @@ async def per_model(
         row["total_revenue_cents"] += amount
         row["total_net_revenue_cents"] += int(r.net_cents or 0)
         row["net_missing_count"] += int(r.net_missing or 0)
-
-    for r in r_new:
-        row = _ensure(r.account_id)
-        row["new_subs_count"] = int(r.new_subs or 0)
+        if r.kind in ppv_kinds:
+            row["ppv_conversions"] += int(r.row_count or 0)
+        if r.kind == "subscription":
+            row["new_subs_count"] = int(r.new_subs or 0)
 
     if active_subs_source != "unavailable":
         for r in r_act:
@@ -1388,10 +1414,6 @@ async def per_model(
     for r in r_msg:
         row = _ensure(r.account_id)
         row["messages_sent"] = int(r.messages_sent or 0)
-
-    for r in r_ppv:
-        row = _ensure(r.account_id)
-        row["ppv_conversions"] = int(r.ppv_conversions or 0)
 
     # Merge pending revenue + project max clearance date per account.
     # SQLite datetime() needs a literal modifier so we compute the

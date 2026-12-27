@@ -13,7 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent } from "@testing-library/react";
 
 import { renderWithProviders } from "@/test-utils";
-import { MessageList, isPortraitMedia, mediaTileBox } from "@/components/chat/MessageList";
+import { MessageList, mediaTileBox } from "@/components/chat/MessageList";
 import type { OFMedia, OFMessage } from "@/lib/relay";
 
 // jsdom lacks IntersectionObserver (MediaTile's lazy-load path) — no-op stub
@@ -68,25 +68,6 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
-});
-
-describe("isPortraitMedia", () => {
-  it("tall media (≥1.2× as high as wide) is portrait", () => {
-    expect(isPortraitMedia(800, 1200)).toBe(true); // 1.5
-    expect(isPortraitMedia(1000, 1200)).toBe(true); // exactly at the threshold
-  });
-  it("landscape / square / near-square media is not portrait", () => {
-    expect(isPortraitMedia(1200, 800)).toBe(false); // wide
-    expect(isPortraitMedia(1000, 1000)).toBe(false); // square
-    expect(isPortraitMedia(1000, 1100)).toBe(false); // 1.1 < threshold
-  });
-  it("null / zero / negative dims fall back to not-portrait", () => {
-    expect(isPortraitMedia(null, 1200)).toBe(false);
-    expect(isPortraitMedia(800, null)).toBe(false);
-    expect(isPortraitMedia(undefined, undefined)).toBe(false);
-    expect(isPortraitMedia(0, 1200)).toBe(false);
-    expect(isPortraitMedia(-5, 1200)).toBe(false);
-  });
 });
 
 describe("mediaTileBox", () => {

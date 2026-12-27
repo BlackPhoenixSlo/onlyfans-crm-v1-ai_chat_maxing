@@ -27,7 +27,7 @@ import vault_describe_jev
 import vault_scripts
 from db.engine import get_session
 from db.models import VaultFolder, VaultFolderItem, VaultItem
-from jsonsafe import load_json
+from jsonsafe import load_dict, load_json
 
 log = logging.getLogger("of-relay.automation.vault_meaning")
 
@@ -181,21 +181,14 @@ def _text_hash(text: str) -> str:
 
 
 def _solo_flag(ai_fields_json: str | None) -> int:
-    fields = load_json(ai_fields_json, {}) or {}
-    if not isinstance(fields, dict):
-        return 0
+    return solo_flag(load_dict(ai_fields_json))
+
+
+def solo_flag(fields: dict) -> int:
+    """1 alone, -1 with someone, 0 nobody asked."""
     if vault_scripts.is_solo(fields):
         return 1
-    if vault_scripts.solo_known(fields):
-        return -1
-    jev = fields.get("_jev")
-    if isinstance(jev, dict) and jev.get("status") == "ok":
-        pc = str((jev.get("tags") or {}).get("people_count") or "")
-        if pc == "one":
-            return 1
-        if pc == "two_or_more":
-            return -1
-    return 0
+    return -1 if vault_scripts.solo_known(fields) else 0
 
 
 def _is_bulk_folder_name(name: str | None) -> bool:

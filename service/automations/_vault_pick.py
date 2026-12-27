@@ -12,7 +12,7 @@ for the gather-close pool. Its own leaf, with a PUBLIC surface, so a caller that
 has nothing to do with teasers no longer imports one.
 
 Public names are the ones other modules import: `folder_list`, `resolve_folders`,
-`folder_media_pool`, `gather_unseen`, `pull_stages`. The leading underscore
+`gather_unseen`, `pull_stages`. The leading underscore
 belongs to the MODULE (the house mark for a leaf, as in `_clock` / `_slot_cost`),
 so `_folder_media_items` — the (id, type, duration) read nothing outside calls —
 carries one of its own.
@@ -27,6 +27,7 @@ motion and every emitted log record must stay byte-identical, including the
 from __future__ import annotations
 
 import logging
+from collections.abc import Collection
 
 from automations._slot_cost import PER_ITEM, SlotCost
 
@@ -42,14 +43,19 @@ _VAULT_SCAN_LIMIT = 100
 _REWARD_MEDIA_TYPES = ("photo", "video", "gif")
 
 
-def _folder_media_items(client, list_id: int) -> list[tuple[int, str, int]]:
+def _folder_media_items(client, list_id: int,
+                        denied: Collection[int]) -> list[tuple[int, str, int]]:
     """Ordered `(media_id, type, duration_seconds)` in one vault folder
     (recent-first), PHOTOS AND VIDEOS (plus gifs). `type="all"` so a reward can
     hand out a clip as readily as a photo; audio is filtered out. DRM-only videos
     are kept — they can't be previewed but ARE sendable as a vault attachment.
     Type and duration ride along because the OF payload already carries them
     (zero extra calls): the images-only filter and the video slot-coster both
-    read them downstream. Best-effort (empty on error)."""
+    read them downstream. Best-effort (empty on error).
+
+    `denied` (`_vault_pool.denied_ids`) is dropped HERE, at the one folder read,
+    and is required all the way up: the repeat pass forgets `seen` by design, so a
+    ban handed in as `seen` would come straight back as filler."""
     try:
         media = client.vault_media(list_id=int(list_id), type="all",
                                    limit=_VAULT_SCAN_LIMIT)
@@ -60,6 +66,8 @@ def _folder_media_items(client, list_id: int) -> list[tuple[int, str, int]]:
     out: list[tuple[int, str, int]] = []
     for it in (items or []):
         if not isinstance(it, dict) or it.get("id") is None:
+            continue
+        if str(it["id"]).isdigit() and int(it["id"]) in denied:
             continue
         # Tolerate a missing/blank type (older payloads / test fakes) — only an
         # explicit non-reward type (e.g. audio) is skipped.
@@ -133,22 +141,8 @@ def resolve_folders(client) -> dict[str, int]:
     return by_name
 
 
-def folder_media_pool(client, folder_name: str) -> list[int] | None:
-    """PUBLIC seam: one vault folder's media ids, by NAME. None = no such folder.
-
-    The name → list-id → media-ids read every folder-configured lane shares —
-    the tip tiers and hot teaser here, welcome_chatter_for_info's gather-close from outside.
-    Folder NAMES are what the configs store (the UI's VaultFolderPicker shape),
-    so this is the one place the name resolves. Sync client calls — run it via
-    `asyncio.to_thread` off the event loop."""
-    list_id = resolve_folders(client).get(str(folder_name).strip().lower())
-    if list_id is None:
-        return None
-    return [mid for mid, _t, _d in _folder_media_items(client, list_id)]
-
-
 def gather_unseen(client, folders: list[str], by_name: dict[str, int],
-                   seen: set[int], count: int, *,
+                   seen: set[int], count: int, *, denied: Collection[int],
                    cost: SlotCost = PER_ITEM) -> list[int]:
     """Up to `count` SLOTS of unseen media ids, scanning the tier's folders in
     order and de-duplicating across them (an id can live in two folders).
@@ -167,7 +161,7 @@ def gather_unseen(client, folders: list[str], by_name: dict[str, int],
         if list_id is None:
             log.info("tip_reward folder not found name=%r", nm)
             continue
-        for mid, mtype, duration in _folder_media_items(client, list_id):
+        for mid, mtype, duration in _folder_media_items(client, list_id, denied):
             if mid in seen or mid in taken:
                 continue
             c = cost(mid, mtype, duration)
@@ -182,7 +176,7 @@ def gather_unseen(client, folders: list[str], by_name: dict[str, int],
 
 
 def pull_stages(client, stages: list[tuple[list[str], int]],
-                 seen: set[int], *,
+                 seen: set[int], *, denied: Collection[int],
                  repeat_ok: frozenset[int] | set[int] = frozenset(),
                  never_repeat: frozenset[int] | set[int] = frozenset(),
                  cost: SlotCost = PER_ITEM,
@@ -225,7 +219,8 @@ def pull_stages(client, stages: list[tuple[list[str], int]],
     for folders, n in stages:
         ids: list[int] = []
         if n > 0 and folders:
-            ids = gather_unseen(client, folders, by_name, taken, n, cost=cost)
+            ids = gather_unseen(client, folders, by_name, taken, n,
+                                denied=denied, cost=cost)
             taken.update(ids)
             bundle.update(ids)
         picked.append(ids)
@@ -236,7 +231,7 @@ def pull_stages(client, stages: list[tuple[list[str], int]],
         all_folders = [f for folders, _ in stages for f in folders]
         if all_folders:
             extras = gather_unseen(client, all_folders, by_name, taken, short,
-                                    cost=cost)
+                                    denied=denied, cost=cost)
             bundle.update(extras)
     short -= cost.slots_of(extras)
     if short > 0 and repeat_ok:
@@ -252,5 +247,6 @@ def pull_stages(client, stages: list[tuple[list[str], int]],
         if short > 0 and r_folders:
             extras = extras + gather_unseen(
                 client, r_folders, by_name,
-                set(bundle) | set(never_repeat), short, cost=cost)
+                set(bundle) | set(never_repeat), short,
+                denied=denied, cost=cost)
     return picked, extras

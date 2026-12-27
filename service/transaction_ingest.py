@@ -1017,14 +1017,6 @@ async def _scan_state(s, account_id: str) -> TransactionScanHistory:
     return row
 
 
-async def _is_paused(account_id: str) -> bool:
-    async with get_session() as s:
-        row = await s.get(TransactionScanHistory, account_id)
-        if row is None or row.paused_until is None:
-            return False
-        return row.paused_until > datetime.utcnow()
-
-
 async def _decide_mode(account_id: str) -> str:
     async with get_session() as s:
         row = await s.get(TransactionScanHistory, account_id)
@@ -1572,6 +1564,22 @@ async def run_fast_tick(account_id: str) -> dict:
     return {"rows_inserted": inserted, "rows_patched": patched, "error": None}
 
 
+async def _paused_account_ids(account_ids: list[str]) -> set[str]:
+    """Batch pause check across the cycle's accounts."""
+    if not account_ids:
+        return set()
+    now = datetime.utcnow()
+    async with get_session() as s:
+        rows = (await s.execute(
+            select(TransactionScanHistory.account_id).where(
+                TransactionScanHistory.account_id.in_(account_ids),
+                TransactionScanHistory.paused_until.is_not(None),
+                TransactionScanHistory.paused_until > now,
+            )
+        )).all()
+    return {r[0] for r in rows}
+
+
 async def start_fast_poll() -> None:
     """30s freshness loop — see run_fast_tick. Same online-gate and pause
     respect as the main supervisor (idle dashboards ⇒ no proxy burn; an account
@@ -1593,8 +1601,13 @@ async def start_fast_poll() -> None:
             ]
             wanted = await _fast_poll_account_ids()
             account_ids = [aid for aid in account_ids if aid in wanted]
+            paused = await _paused_account_ids(account_ids)
+            paused_at = time.monotonic()
             for aid in account_ids:
-                if await _is_paused(aid):
+                if time.monotonic() - paused_at > 1.0:
+                    paused = await _paused_account_ids(account_ids)
+                    paused_at = time.monotonic()
+                if aid in paused:
                     continue
                 try:
                     await run_fast_tick(aid)
@@ -1664,8 +1677,8 @@ async def _online_account_ids() -> set[str]:
       • ADMINS (users.is_admin + last_seen_at) → EVERY account. An admin sees
         the whole roster in the UI, so scoping their tick to the accounts they
         happen to be listed against in `user_accounts` silently starves the
-        rest. That is not hypothetical: MiraPaid had NO user_accounts row at
-        all and NovaPaid's owner was offline, so neither account's ledger was
+        rest. That is not hypothetical: the graded vault had NO user_accounts row at
+        all and the graded vault's owner was offline, so neither account's ledger was
         ever scanned — no `transactions` rows, an empty PPV chart on every one
         of their fans, and `fans.lifetime_spend_cents` frozen at 0 (which also
         starves the welcome_chatter_for_info "hand payers to humans" gate). Ownership is NOT
@@ -1791,8 +1804,9 @@ async def start_supervisor() -> None:
                 continue
             refresh_aids: list[str] = []
             backfill_aids: list[str] = []
+            paused = await _paused_account_ids(account_ids)
             for aid in account_ids:
-                if await _is_paused(aid):
+                if aid in paused:
                     continue
                 if (await _decide_mode(aid)) == "backfill":
                     backfill_aids.append(aid)

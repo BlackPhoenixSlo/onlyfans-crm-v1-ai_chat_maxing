@@ -311,6 +311,8 @@ def daily_quotas(spend_by_window: dict[int, dict[int, int]],
 # How long a quota window lasts once opened on her first reply — 15h, staggered per
 # fan (no midnight rollover stampede) and with no idle-silence requirement.
 QUOTA_WINDOW = timedelta(hours=15)
+# The after-sale bonus keeps its documented 24h; it shared QUOTA_WINDOW until that went to 15h.
+AFTER_SALE_WINDOW = timedelta(hours=24)
 
 # ±25% on every backoff rung. Enough that no two fans come back on the same schedule
 # and no fan comes back on the same one twice; small enough that a 4h rung stays a
@@ -386,8 +388,18 @@ def quota_used(times, now: datetime, *, window: timedelta = QUOTA_WINDOW) -> int
     return 0 if start is None or now - start >= window else n
 
 
-def quota_recent_buyer(cad: Any, *, has_paid: bool, dry_h: float) -> bool:
-    """Has this fan got money on the board inside `quota_recent_buyer_days`?
+# The buyer tiers, nearest purchase first: (tier, its days knob, its ladder knob,
+# rungs it skips from hours up). ONE table so the gate and the drawer copy cannot
+# disagree about which waits a tier skips.
+_BUYER_TIERS: tuple[tuple[str, str, str, float | None], ...] = (
+    ("recent", "quota_recent_buyer_days", "quota_backoff_hours_recent_buyer", None),
+    ("mid", "quota_mid_buyer_days", "quota_backoff_hours", 24.0),
+    ("past", "quota_past_buyer_days", "quota_backoff_hours", 72.0),
+)
+
+
+def quota_buyer_tier(cad: Any, *, has_paid: bool, dry_h: float) -> tuple[str, int]:
+    """(tier, its days) for a fan: the first tier whose window his last purchase is in.
 
     Needs BOTH facts, which is the whole reason `_Quota` carries `has_paid`: `dry_h`
     alone cannot answer it, since a man first seen two days ago and a man who PAID two
@@ -397,44 +409,29 @@ def quota_recent_buyer(cad: Any, *, has_paid: bool, dry_h: float) -> bool:
     reclassified part-way through a hold he is already serving — the same argument the
     rung and the jitter both already make one layer down.
 
-    0 days retires the split and puts everyone back on the one long ladder, which is
-    the behaviour that shipped before 2026-08-27 and the off switch for this rule."""
-    days = float(cad.get("quota_recent_buyer_days") or 0)
-    return bool(has_paid and days > 0 and dry_h <= days * 24.0)
+    0 days retires a tier; all three at 0 put everyone back on the one long ladder,
+    which is the behaviour that shipped before 2026-08-27."""
+    for tier, knob, _, _ in _BUYER_TIERS:
+        days = float(cad.get(knob) or 0)
+        if has_paid and days > 0 and dry_h <= days * 24.0:
+            return tier, int(days)
+    return "default", 0
 
 
-def quota_mid_buyer(cad: Any, *, has_paid: bool, dry_h: float) -> bool:
-    """Has this fan paid inside `quota_mid_buyer_days` (default 90d / 3 months)?"""
-    days = float(cad.get("quota_mid_buyer_days") or 0)
-    return bool(has_paid and days > 0 and dry_h <= days * 24.0)
+def quota_ladder(cad: Any, tier: str = "default") -> list[float]:
+    """The backoff rungs a tier walks, cleaned of blanks and non-positives.
 
-
-def quota_past_buyer(cad: Any, *, has_paid: bool, dry_h: float) -> bool:
-    """Has this fan paid inside `quota_past_buyer_days` (default 180d / 6 months)?"""
-    days = float(cad.get("quota_past_buyer_days") or 0)
-    return bool(has_paid and days > 0 and dry_h <= days * 24.0)
-
-
-_MID_BUYER_SKIP_HOURS = 24.0
-_PAST_BUYER_SKIP_HOURS = 72.0
-
-
-def quota_ladder(cad: Any, *, recent_buyer: bool = False,
-                 mid_buyer: bool = False,
-                 past_buyer: bool = False) -> list[float]:
-    """The backoff rungs as configured, cleaned of blanks and non-positives.
-
-    - `recent_buyer` (<= 8d): `quota_backoff_hours_recent_buyer` ([4]).
-    - `mid_buyer` (<= 90d): `quota_backoff_hours` with 24h+ skipped ([4, 12]).
-    - `past_buyer` (<= 180d): `quota_backoff_hours` with 72h+ skipped ([4, 12, 24]).
-    - Otherwise: full `quota_backoff_hours` ([4, 12, 24, 72])."""
-    key = "quota_backoff_hours_recent_buyer" if recent_buyer else "quota_backoff_hours"
+    - `recent` (<= 8d): `quota_backoff_hours_recent_buyer` ([4]).
+    - `mid` (<= 90d): `quota_backoff_hours` with 24h+ skipped ([4, 12]).
+    - `past` (<= 180d): `quota_backoff_hours` with 72h+ skipped ([4, 12, 24]).
+    - Otherwise: full `quota_backoff_hours` ([4, 12, 24, 72]).
+    A skip that would leave no rung keeps the first one: a custom ladder that starts
+    at 24h must not turn a paying fan's backoff off altogether."""
+    key, skip = next(((k, sk) for t, _, k, sk in _BUYER_TIERS if t == tier),
+                     ("quota_backoff_hours", None))
     rungs = [float(h) for h in (cad.get(key) or ()) if float(h or 0) > 0]
-    if not recent_buyer:
-        if mid_buyer:
-            rungs = [h for h in rungs if h < _MID_BUYER_SKIP_HOURS]
-        elif past_buyer:
-            rungs = [h for h in rungs if h < _PAST_BUYER_SKIP_HOURS]
+    if skip is not None:
+        rungs = [h for h in rungs if h < skip] or rungs[:1]
     return rungs
 
 
@@ -444,16 +441,8 @@ def quota_buyer_ladder(cad: Any, *, has_paid: bool,
 
     Returns `(ladder, tier, tier_days)` where `tier` is one of
     `'recent' | 'mid' | 'past' | 'default'`."""
-    if quota_recent_buyer(cad, has_paid=has_paid, dry_h=dry_h):
-        return (quota_ladder(cad, recent_buyer=True),
-                "recent", int(cad.get("quota_recent_buyer_days") or 0))
-    if quota_mid_buyer(cad, has_paid=has_paid, dry_h=dry_h):
-        return (quota_ladder(cad, mid_buyer=True),
-                "mid", int(cad.get("quota_mid_buyer_days") or 0))
-    if quota_past_buyer(cad, has_paid=has_paid, dry_h=dry_h):
-        return (quota_ladder(cad, past_buyer=True),
-                "past", int(cad.get("quota_past_buyer_days") or 0))
-    return (quota_ladder(cad), "default", 0)
+    tier, days = quota_buyer_tier(cad, has_paid=has_paid, dry_h=dry_h)
+    return quota_ladder(cad, tier), tier, days
 
 
 def quota_rung(dry_h: float, ladder: list[float]) -> int:
@@ -590,7 +579,7 @@ def _quota_gate(c: LeashCand, *, spend_quota: int | None, money_at: datetime | N
     # the roster is riding a signal lift, and blaming the wrong term would make the
     # shadow numbers unactionable.
     base = int(cad.get("daily_quota_replies") or 0)
-    if money_at is not None and (now - money_at) <= QUOTA_WINDOW:
+    if money_at is not None and (now - money_at) <= AFTER_SALE_WINDOW:
         base += int(cad.get("daily_quota_after_sale") or 0)
     quota, lifted_by = base, QUOTA_UNDER
     if tier in HOT_TIERS:

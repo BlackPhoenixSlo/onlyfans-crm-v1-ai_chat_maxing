@@ -469,6 +469,20 @@ class Fan(Base):
             sqlite_where=text("automation_paused_until IS NOT NULL"),
             postgresql_where=text("automation_paused_until IS NOT NULL"),
         ),
+        Index(
+            "ix_fans_customs_owed",
+            "account_id",
+            "customs_owed_at",
+            sqlite_where=text("customs_owed_at IS NOT NULL"),
+            postgresql_where=text("customs_owed_at IS NOT NULL"),
+        ),
+        Index(
+            "ix_fans_sub_expires",
+            "account_id",
+            "subscription_expires_at",
+            sqlite_where=text("subscription_expires_at IS NOT NULL"),
+            postgresql_where=text("subscription_expires_at IS NOT NULL"),
+        ),
     )
 
 
@@ -530,6 +544,42 @@ class Message(Base):
     __table_args__ = (
         ForeignKeyConstraint(["mass_run_id"], ["mass_runs.id"], ondelete="SET NULL"),
         Index("ix_messages_account_fan_time", "account_id", "fan_id", "created_at"),
+        # Per-fan direction filter (fan_ai_status / _human_money_signals / _paid_cents_7d /
+        # standalone_tips_ranked): without `direction` here, SQLite prefers
+        # ix_messages_dir_created on `fan_id IN (?)` and scans the whole account's
+        # outbound rows for a single fan.
+        Index(
+            "ix_messages_account_fan_dir_created",
+            "account_id",
+            "fan_id",
+            "direction",
+            "created_at",
+            "sent_by_employee_id",
+            "automation_kind",
+        ),
+        # Covering index for outbound stats rollups (per-model, attribution-coverage,
+        # per-automation, per-employee) and audiences.recent_chat_fan_ids(direction=...).
+        # Trailing fan_id makes it covering for recent_chat_fan_ids; staying on it also
+        # needs that query's GROUP BY +fan_id. Tested on SQLite 3.46.1
+        # (python:3.13-slim) and 3.54.1.
+        Index(
+            "ix_messages_dir_created_stats",
+            "account_id",
+            "direction",
+            "created_at",
+            "sent_by_employee_id",
+            "automation_kind",
+            "fan_id",
+        ),
+        # Unattributed outbound messages newest-first (GET /admin/stats/attribution-coverage/recent).
+        Index(
+            "ix_messages_unattributed_dir_created",
+            "direction",
+            "created_at",
+            "account_id",
+            sqlite_where=text("sent_by_employee_id IS NULL"),
+            postgresql_where=text("sent_by_employee_id IS NULL"),
+        ),
         # Backs the All-Messages tab's wider scan (direction-scoped per
         # account, no fan filter) — see 18_stats_per_fan_csv.md §SQL impact
         # and migration 0017_phase_g_messages_dir_index.
@@ -740,6 +790,20 @@ class Transaction(Base):
         # in /admin/stats/per-model filters status != 'cleared' WITHOUT an
         # account_id equality (cross-account aggregate).
         Index("ix_tx_status_occurred", "status", "occurred_at"),
+        # Covering index for revenue / per-model rollups scoped by status + date.
+        # Leading on (status, occurred_at) and omitting fan_id keeps per-fan
+        # lookups (gen_info recent-spend, single-fan money checks) on
+        # ix_tx_fan_time and single-account group_by=kind off an account scan
+        # of ix_tx_kind.
+        Index(
+            "ix_tx_account_occurred_stats",
+            "status",
+            "occurred_at",
+            "account_id",
+            "kind",
+            "amount_cents",
+            "net_cents",
+        ),
         # Phase F (0014): cross-writer dedup target. WS pump and the
         # Phase F PPV writer race for the same (account, fan, message_id)
         # — partial-unique lets ON CONFLICT promote ppv_pending → ppv_message.
@@ -2235,6 +2299,20 @@ class GrokCall(Base):
 
     __table_args__ = (
         Index("ix_grok_purpose_time", "purpose", "called_at"),
+        Index(
+            "ix_grok_account_called_stats",
+            "account_id",
+            "called_at",
+            "status",
+            "purpose",
+            "model",
+            "provider",
+            "tokens_in",
+            "tokens_out",
+            "cache_hit_tokens",
+            "cost_cents",
+            "latency_ms",
+        ),
         Index(
             "ix_grok_fan",
             "account_id",

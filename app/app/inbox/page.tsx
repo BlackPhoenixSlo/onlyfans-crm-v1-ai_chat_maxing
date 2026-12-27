@@ -19,7 +19,7 @@ import { ChatList, type ChatListSelection } from "@/components/chat/ChatList";
 import { ChatSurface } from "@/components/chat/ChatSurface";
 import { AccountRoster } from "@/components/inbox/AccountRoster";
 import { useInboxRealtime } from "@/hooks/useInboxRealtime";
-import { fetchAllVaultLists } from "@/hooks/useVaultMedia";
+import { fetchAllVaultLists, prefetchVaultMediaDefault } from "@/hooks/useVaultMedia";
 import { useActiveAccounts } from "@/hooks/useAccounts";
 import { useScope } from "@/contexts/ScopeContext";
 import { cn } from "@/lib/utils";
@@ -118,16 +118,7 @@ export default function InboxPage() {
           queryFn: () => fetchAllVaultLists({ accountId: aid, ...BG }),
           staleTime: 5 * 60 * 1000,
         }).catch(() => {}),
-        qc.prefetchInfiniteQuery({
-          queryKey: ["vault-media", aid, "all", null],
-          initialPageParam: 0,
-          queryFn: () =>
-            relay.get(
-              "/api/of/v2/vault/media?limit=24&offset=0&type=all",
-              { accountId: aid, ...BG },
-            ),
-          staleTime: 60_000,
-        }).catch(() => {}),
+        prefetchVaultMediaDefault(qc, aid, BG).catch(() => {}),
       ]);
     };
 

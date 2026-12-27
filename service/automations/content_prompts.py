@@ -66,7 +66,9 @@ from ._common import (
 # is where `reply_mass_funnel` and `_funnel_signals` already get this.
 from . import _hook_upsell
 from ._funnel_routing import strip_html
-from .content_contract import MEDIA_KINDS, Contract, _STOPWORDS
+from .content_contract import (
+    MEDIA_KINDS, Contract, _STOPWORDS, is_own_ask, tier_bounds,
+)
 # The ONE place a pack's media is counted and named — the SOLD block below tells
 # him what he bought in the same words the caption above it will use. A second
 # "6 pics + 1 vid" renderer is how the two start disagreeing.
@@ -256,7 +258,7 @@ def _contract_system() -> str:
         'asked to HEAR her — "voice note", "moaning", "say it out loud"),\n'
         ' "strict": true if he used exclusive words like "only"/"just"/"nothing '
         'but", else false,\n'
-        ' "quote": "<his exact words, <=120 chars>",\n'
+        ' "quote": "<his exact words from a FAN line, never hers, <=120 chars>",\n'
         ' "exclusions": ["<things he said he does NOT want>"],\n'
         ' "terms": ["REQUIRED when subject is set: 8-15 SINGLE lowercase words '
         'that would appear in a written description of the media he wants. '
@@ -356,7 +358,9 @@ async def read_contract(account_id: str, fan_id: int, *, n_msgs: int = 20,
         subject=subject, category=category, rung=None, media_kind=kind,
         company=bool(p.get("company")) and is_ask,
         strict=bool(p.get("strict")), quote=str(p.get("quote") or "")[:120],
+        own_ask=is_own_ask(str(p.get("quote") or "")[:120], lines),
         exclusions=excl[:6], terms=terms,
+        tiers=tier_bounds(subject, excl, bool(p.get("strict"))),
     )
 
 
@@ -570,10 +574,10 @@ async def read_hook(account_id: str, fan_id: int, *, voice: str = "her",
     spend cap all come back the same way, each logged at INFO with its reason
     (a silent feature is an unmeasurable one).
 
-    The contract is NOT strict — operator ruling R3-c. The lane's own hedge
-    ("not exactly shower but 🙈 me pulling my top down — 3 pics + 1 vid") is a
-    better answer than silence when the vault has nothing exact, and the hedge is
-    what makes it honest. `company=False` for the same reason every other lane
+    The contract is NOT strict — operator ruling R3-c: something close is a
+    better answer than silence when the vault has nothing exact. `own_ask=False`:
+    the subject is the bot's idea, so the caption says what the set is and never
+    what it is not. `company=False` for the same reason every other lane
     defaults it: company is opt-in, never a bonus.
     """
     def _no(reason: str, **kw) -> None:
@@ -666,7 +670,7 @@ async def read_hook(account_id: str, fan_id: int, *, voice: str = "her",
             is_ask=True, strict=False, subject=subject,
             media_kind=(kind if kind in MEDIA_KINDS else None),
             terms=terms[:15], exclusions=excl[:6], quote=quote[:120],
-            company=False),
+            company=False, own_ask=False),
     )
     log.info("hook read OK account=%s fan=%s source=%s what=%r subject=%r "
              "kind=%s terms=%d effort=%r", account_id, fan_id, hook.source,
@@ -941,8 +945,8 @@ async def _action_phrase(account_id: str, fan_id: int,
     """CALL 5 — what is she DOING in the media he is about to get, in her voice.
 
     Only ever runs on the SUBSTITUTE path, where the caption has no honest noun
-    to name: "not exactly joi but 🙈 …" states what this is not, and without
-    this call the rest of the sentence is "my own take on it" — a refusal
+    to name: the opener states what this is not, and without this call the
+    rest of the sentence is "something i think ull like" — a refusal
     wearing a price. Operator ruling 2026-08-16: the fan is told what he IS
     getting, and the stored describe cannot be that sentence itself. It is
     clinical, third-person and written for a matcher ("A woman in a pink bra is
@@ -958,11 +962,17 @@ async def _action_phrase(account_id: str, fan_id: int,
     """
     system = (
         "You write ONE short phrase for a creator's own paid message, in FIRST "
-        "PERSON, describing what she or he is doing in the media below. "
-        "Rules: at most 8 words, lowercase, no name, no number, no price, no "
-        "words like pic/photo/video/set, no emoji, no full stop. Start with "
-        '"me ". If the media show several things, describe the main one. '
-        'Reply as JSON: {"phrase": "me riding him on the couch"}.'
+        "PERSON, saying what she or he is doing in the media below. Start with "
+        '"me ". Write like a real creator texting on a phone: lowercase, '
+        "casual, sexy and direct, plain dirty words. Use only short, common, "
+        "everyday words, the kind someone who learned English from chatting "
+        "knows; if a simpler word exists, use it. Do not describe clothes, "
+        "fabric, colors or the room; ignore odd background details. You may "
+        "tease, but never promise an act or nudity the media does not show. "
+        "If the media show several things, pick the hottest one. At most 14 "
+        "words, no name, no number, no price, no words like pic/photo/video/"
+        "vid/set, at most one emoji and only at the end, no full stop. "
+        'Reply as JSON: {"phrase": "me ..."}.'
     )
     user = "MEDIA DESCRIPTIONS:\n" + "\n".join(text for _, text in described)
     res = await llm_client.chat(
@@ -971,7 +981,7 @@ async def _action_phrase(account_id: str, fan_id: int,
                   {"role": "user", "content": user}],
         purpose="content_resolver_action",
         account_id=str(account_id), fan_id=int(fan_id),
-        response_format={"type": "json_object"}, temperature=0.4,
+        response_format={"type": "json_object"}, temperature=0.8,
     )
     parsed = res.parsed if isinstance(res.parsed, dict) else {}
     return str(parsed.get("phrase") or "")

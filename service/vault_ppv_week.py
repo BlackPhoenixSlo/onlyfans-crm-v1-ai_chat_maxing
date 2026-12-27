@@ -36,6 +36,7 @@ from urllib.parse import quote
 import account_page
 import vault_ai_brief
 import vault_scripts
+import vision
 from vault_ppv_sets import (
     MAX_MEDIA, MAX_PREVIEWS, PRICE_CEIL_CENTS, PRICE_FLOOR_CENTS, preview_ok,
 )
@@ -309,6 +310,17 @@ def _default_copy(ctx: dict[str, Any]) -> str:
     role = ctx["role"]
     theme = ctx.get("theme") or "me"
     prev = ctx.get("prev_theme") or "last night"
+    from automations._voice import VOICE_HIM, norm_voice
+    if norm_voice(ctx.get("voice")) == VOICE_HIM:
+        return {
+            "opener": f"starting u off.. just {theme} today, wait till u see how filthy this week gets 😈",
+            "build": f"still thinking bout {prev} last night? 😈 tonight it's {theme}.. go unlock it",
+            "reveal": f"done teasing u after {prev} 🥵 tonight u finally see {theme}.. open it rn",
+            "escalate": f"still on {prev}? 🥵 tonight i go even harder — {theme}, unlock it n see",
+            "heat": f"been rock hard all week since {prev}.. tonight no holding back 😈 {theme}, open it",
+            "finish": f"this is the filthy payoff i promised u all week 🥵 {theme}.. after {prev} u earned it, unlock it 😈",
+            "recap": "missed my week? 😈 heres a free taste.. the dirty stuff is waiting in ur dms",
+        }.get(role, theme)
     return {
         "opener": f"starting u off dirty.. just {theme} today, wait till u see how filthy this week gets 😈",
         "build": f"still hard from {prev} last night? 😈 tonight it's {theme}.. pull ur cock out n unlock it",
@@ -387,19 +399,22 @@ def _channels_for(role: str, price_cents: int, theme: str, *, combine: bool = Tr
 # enforces one, and every fake one trains fans to read urgency as noise. The
 # ask requirement is the other half of the same incident: arc days were the
 # source of the 56 saved caption boxes with no unlock ask under them.
+# Voice-neutral on purpose: the heat/POV block is `describe_media.caption_register`,
+# laned by the account's voice — see `mass_caption_brief`.
 MASS_CAPTION_BRIEF = (
     "You are writing ONE dirty, explicit caption for a MASS send / feed post that "
     "sells this locked content to ALL your fans at once — not a 1:1 reply, so never "
-    "answer a specific message. lowercase texting voice ('u'/'ur'/'rn', '..' pauses), "
-    "no quotes, no hashtags. Write like filthy sexting, never tame ad copy: the words "
-    "alone must get him hard (dripping, throbbing, tits, ass, pussy, clit, cock) "
-    "matched strictly to what the facts actually show. Never invent garments, toys, "
-    "penetration, gushing or cumming that the facts do not list. It is one day of a "
+    "answer a specific message. no quotes, no hashtags. It is one day of a "
     "seven-day escalation that gets filthier each day, so call back to yesterday's "
-    "drop and make him NEED to unlock today. Never claim a time, deadline, expiry or "
+    "drop and make them NEED to unlock today. Never claim a time, deadline, expiry or "
     "limited window. Must carry a direct filthy pull to unlock or open it. 1-2 short "
     "lines; punch the feeling, never explain."
 )
+
+
+def mass_caption_brief(voice: str | None = "her") -> str:
+    from automations.describe_media import caption_register
+    return MASS_CAPTION_BRIEF + "\n" + caption_register(voice, "mass")
 
 
 # ── the plan ─────────────────────────────────────────────────────────
@@ -428,7 +443,7 @@ def _day_plan(ch: _Chapter, items: list[dict[str, Any]], *, prev_theme: str,
               prev_price: int, copy_fn: Callable[[dict[str, Any]], str],
               pad_pool: list[dict[str, Any]] | None = None,
               combine: bool = True, reused: bool = False,
-              paid_page: bool = False) -> dict[str, Any]:
+              paid_page: bool = False, voice: str = "her") -> dict[str, Any]:
     items = _dedupe(items)[:MAX_MEDIA]
 
     # Borrow a tame HOOK when a priced day holds nothing it may preview — an
@@ -467,7 +482,7 @@ def _day_plan(ch: _Chapter, items: list[dict[str, Any]], *, prev_theme: str,
     caption = copy_fn({
         "role": ch.role, "weekday": ch.weekday, "theme": theme,
         "prev_theme": prev_theme, "tier": tier, "price_cents": price,
-        "delivery": delivery, "items": items,
+        "delivery": delivery, "items": items, "voice": voice,
     })
 
     kinds: dict[str, int] = {}
@@ -514,7 +529,7 @@ def _day_plan(ch: _Chapter, items: list[dict[str, Any]], *, prev_theme: str,
 
 def plan_week(items: list[dict[str, Any]], *, config: dict[str, Any] | None = None,
               copy_fn: Callable[[dict[str, Any]], str] | None = None,
-              paid_page: bool = False) -> dict[str, Any]:
+              paid_page: bool = False, voice: str = "her") -> dict[str, Any]:
     """A seven-day escalation arc from a pool of described vault items. PURE —
     no DB, no network, no LLM.
 
@@ -595,6 +610,7 @@ def plan_week(items: list[dict[str, Any]], *, config: dict[str, Any] | None = No
     for ch in _SELLING:
         day = _day_plan(ch, alloc[ch.key], prev_theme=prev_theme, bands=bands,
                         bounds=bounds, prev_price=prev_price, copy_fn=copy_fn,
+                        voice=voice,
                         pad_pool=pad_pool, combine=combine, paid_page=paid_page)
         days.append(day)
         if day["theme"]:
@@ -620,6 +636,7 @@ def plan_week(items: list[dict[str, Any]], *, config: dict[str, Any] | None = No
     recap_items = [by_id[m] for m in recap_ids[:_RECAP.want] if m in by_id]
     days.append(_day_plan(_RECAP, recap_items, prev_theme=prev_theme, bands=bands,
                           bounds=bounds, prev_price=0, copy_fn=copy_fn,
+                          voice=voice,
                           combine=combine, reused=True, paid_page=paid_page))
 
     selling = days[:6]
@@ -663,14 +680,16 @@ def plan_week(items: list[dict[str, Any]], *, config: dict[str, Any] | None = No
 # ── the vault loader + review build (read-only) ──────────────────────
 
 async def _load_items(account_id: str) -> list[dict[str, Any]]:
-    """Every described, non-removed vault item for an account, shaped for
+    """Every described, sendable vault item for an account, shaped for
     `plan_week` and carrying `thumb_url`/`description` for the HTML review.
     Read-only."""
     from sqlalchemy import select
 
+    from automations._vault_pool import denied_ids
     from db.engine import get_session
     from db.models import VaultItem
 
+    denied = await denied_ids(account_id)
     async with get_session() as s:
         recs = (await s.execute(
             select(VaultItem.media_id, VaultItem.kind,
@@ -686,7 +705,7 @@ async def _load_items(account_id: str) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     for mid, kind, dur, fj, thumb, desc, vdesc, sid, seq in recs:
         fields = vault_ai_brief.load_fields(fj)
-        if not fields:
+        if not fields or int(mid) in denied:
             continue
         items.append({
             "media_id": int(mid), "account_id": account_id,
@@ -718,8 +737,8 @@ async def _llm_context(account_id: str) -> tuple[str, bool]:
 
 async def _write_captions(days: list[dict[str, Any]], *, account_id: str,
                           model: str, painful: bool, week_index: int = 1,
-                          weeks: int = 1, sem: asyncio.Semaphore | None = None
-                          ) -> None:
+                          weeks: int = 1, sem: asyncio.Semaphore | None = None,
+                          voice: str = "her") -> None:
     """Replace each day's template caption with an LLM line written in the house
     voice — `PAINFUL_TEXTING` (brevity + emotion) over `MASS_CAPTION_BRIEF` (this
     is a broadcast) over `SELLING_BRIEF` (never promise what the facts don't
@@ -727,10 +746,10 @@ async def _write_captions(days: list[dict[str, Any]], *, account_id: str,
     `days` in place; a failed call keeps the deterministic template line."""
     import llm_client  # noqa: E402 — heavy import kept off the pure-planner path
     from vault_ai_brief import SELLING_BRIEF
-    from automations._common import PAINFUL_TEXTING
+    from automations import _voice
 
-    system = (((PAINFUL_TEXTING + "\n\n") if painful else "")
-              + MASS_CAPTION_BRIEF + "\n\n" + SELLING_BRIEF)
+    system = (((_voice.blocks(voice).painful_texting + "\n\n") if painful else "")
+              + mass_caption_brief(voice) + "\n\n" + SELLING_BRIEF)
     sem = sem or asyncio.Semaphore(6)
 
     async def _one(day: dict[str, Any]) -> None:
@@ -753,7 +772,7 @@ async def _write_captions(days: list[dict[str, Any]], *, account_id: str,
                     purpose="vault_ppv_week_caption", account_id=account_id,
                     temperature=0.95)
                 txt = (res.content or "").strip().strip('"').strip()
-                if txt:
+                if txt and not vision.declines(txt):
                     day["caption"] = txt
                     day["caption_source"] = "llm"
             except Exception as exc:  # noqa: BLE001 — keep the template line
@@ -768,13 +787,16 @@ async def build_week(account_id: str, *, config: dict[str, Any] | None = None,
     """Load the vault and plan its week. Read-only, suggest-only. `use_llm` writes
     the connective captions through the house voice (network)."""
     items = await _load_items(account_id)
+    from automations._common import load_voice_blocks
+    voice = (await load_voice_blocks(account_id)).voice
     plan = plan_week(items, config=config, copy_fn=copy_fn,
-                     paid_page=await account_page.is_paid_page(account_id))
+                     paid_page=await account_page.is_paid_page(account_id),
+                     voice=voice)
     plan["account_id"] = account_id
     if use_llm:
         model, painful = await _llm_context(account_id)
         await _write_captions(plan["days"], account_id=account_id, model=model,
-                              painful=painful)
+                              painful=painful, voice=voice)
     log.info("vault_ppv_week planned account=%s items=%d bound=%d thin=%d",
              account_id, plan["coverage"]["items_total"],
              plan["summary"]["media_bound"], plan["summary"]["thin_days"])
@@ -784,14 +806,15 @@ async def build_week(account_id: str, *, config: dict[str, Any] | None = None,
 def plan_month(items: list[dict[str, Any]], *, weeks: int = 4,
                config: dict[str, Any] | None = None,
                copy_fn: Callable[[dict[str, Any]], str] | None = None,
-               paid_page: bool = False) -> dict[str, Any]:
+               paid_page: bool = False, voice: str = "her") -> dict[str, Any]:
     """`weeks` escalation arcs, exclusive ACROSS the month — week 2 never re-sells
     what week 1 already sold. Each week still opens soft and finishes hot; a
     described vault of a few hundred items is deep enough for several waves. Pure."""
     pool = list(items)
     week_plans: list[dict[str, Any]] = []
     for w in range(1, weeks + 1):
-        wp = plan_week(pool, config=config, copy_fn=copy_fn, paid_page=paid_page)
+        wp = plan_week(pool, config=config, copy_fn=copy_fn, paid_page=paid_page,
+                       voice=voice)
         wp["week_index"] = w
         week_plans.append(wp)
         used = {m for d in wp["days"][:6] for m in d["media_ids"]}
@@ -823,8 +846,11 @@ async def build_month(account_id: str, *, weeks: int = 4, use_llm: bool = True,
     """Load the vault and plan a whole month of exclusive weekly arcs. Read-only,
     suggest-only. `use_llm` (default on) writes every day's caption in voice."""
     items = await _load_items(account_id)
+    from automations._common import load_voice_blocks
+    voice = (await load_voice_blocks(account_id)).voice
     plan = plan_month(items, weeks=weeks, config=config,
-                      paid_page=await account_page.is_paid_page(account_id))
+                      paid_page=await account_page.is_paid_page(account_id),
+                      voice=voice)
     plan["account_id"] = account_id
     if use_llm:
         model, painful = await _llm_context(account_id)
@@ -832,7 +858,7 @@ async def build_month(account_id: str, *, weeks: int = 4, use_llm: bool = True,
         for wp in plan["weeks"]:
             await _write_captions(wp["days"], account_id=account_id, model=model,
                                   painful=painful, week_index=wp["week_index"],
-                                  weeks=weeks, sem=sem)
+                                  weeks=weeks, sem=sem, voice=voice)
     log.info("vault_ppv_week month account=%s weeks=%d bound=%d dm=%d feed=%d",
              account_id, weeks, plan["summary"]["media_bound"],
              plan["summary"]["dm_sends"], plan["summary"]["feed_posts"])

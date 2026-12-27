@@ -49,6 +49,7 @@ from datetime import datetime, timedelta
 import automation_executor as ax  # enqueue_job + _make_client
 from automation_registry import register
 from automations._pools import pick_media, pick_text
+from automations._vault_pool import denied_ids
 
 log = logging.getLogger("of-relay.automation.mass_premade")
 
@@ -120,7 +121,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
         await asyncio.to_thread(ax._make_client, account_id)
         if spec.get("media_folder_id") is not None else None
     )
-    media = await asyncio.to_thread(pick_media, spec, client)
+    media = await asyncio.to_thread(
+        pick_media, spec, client, denied=await denied_ids(account_id) if client else ())
 
     from automations.send_mass_message import run as send_mass_run
     send_payload = {k: spec[k] for k in _SEND_KEYS if k in spec}

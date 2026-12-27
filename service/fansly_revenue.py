@@ -12,10 +12,10 @@ so there is no ledger to walk, no fee split to read and no description to parse.
 Fansly exposes exactly ONE creator-visible money signal: a purchase row in
 `GET /notifications`. Confirmed live 2026-09-02 on a real $3 sale:
 
-    {"id": "900442430324908036",          # stable -> our idempotency key
+    {"id": "951442430324908036",          # stable -> our idempotency key
      "type": 2007,                        # media purchase
-     "correlationId": "900440044332167168",     # the accountMedia grant bought
-     "correlationGroupId": "900404711209099264", # the BUYER
+     "correlationId": "951440044332167168",     # the accountMedia grant bought
+     "correlationGroupId": "951404711209099264", # the BUYER
      "createdAt": 1788335912,             # epoch SECONDS
      "metadata": "{\\"accountMediaPrice\\":3000}"}  # 1/1000-dollar units
 
@@ -268,7 +268,7 @@ async def _mark_scanned(account_id: str, *, inserted: int) -> None:
     pause backoff works. An earlier revision also force-cleared
     `paused_until` on every tick, which quietly disabled that backoff
     permanently — a one-off repair of pre-existing stale failures was written
-    as forever behaviour. It is not restored here: `_is_paused` is checked
+    as forever behaviour. It is not restored here: `_paused_account_ids` is checked
     before the tick runs, so this line could never have un-paused an account
     anyway; a genuinely paused account is cleared by its backoff expiring,
     exactly as on OF.

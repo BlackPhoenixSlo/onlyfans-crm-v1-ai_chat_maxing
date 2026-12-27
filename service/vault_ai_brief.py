@@ -109,11 +109,13 @@ FLAG_KEYS: tuple[str, ...] = ("underwear_visible", *VIS_REGIONS)
 
 FLAGS_VERSION = 3
 
-_CLOTHING_FOR = {
+# `clothing_state` values, low → high reveal, keyed (breasts bare?, vulva bare?). vault_ai_fix uses it to
+# PROPOSE a value when the operator says the flags were right; never applied without them choosing it.
+CLOTHING_FOR = {
     (False, False): "lingerie_on",
-    (True, False): "pulled_down",
-    (False, True): "pulled_aside",
-    (True, True): "partially_off",
+    (True, False): "pulled_down",     # topless, still covered below
+    (False, True): "pulled_aside",    # covered above, exposed below
+    (True, True): "partially_off",    # both out, something still on
 }
 
 # What the model NAMED over each region ("white tank top", "her right hand"),
@@ -226,6 +228,11 @@ def flags_known(fields: dict[str, Any] | None) -> bool:
     if not isinstance(fields.get("underwear_visible"), bool):
         return False
     return all(fields.get(r) in _VIS_RANK for r in VIS_REGIONS)
+
+
+def flags_current(fields: dict[str, Any] | None) -> bool:
+    """Known flags stamped by the current flags pass (`FLAGS_VERSION`)."""
+    return flags_known(fields) and int((fields or {}).get("_flags_v") or 0) >= FLAGS_VERSION
 
 
 def vis(fields: dict[str, Any] | None, region: str) -> str:

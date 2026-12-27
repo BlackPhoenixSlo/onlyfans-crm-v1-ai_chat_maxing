@@ -147,7 +147,11 @@ async def _should_describe(account_id: str, fan_id: int, *,
     # predicate (follows us + never paid + no real exchange + actual promo
     # markers), not the bare `creator_we_follow` source that once muted 71 real
     # fans.
-    from automations._common import load_promo_spam_ids  # lazy: avoid cycle
+    from automations._common import load_promo_spam_ids, should_skip_muted_creator  # lazy: avoid cycle
+    async with get_session() as s:
+        fan_row = await s.get(Fan, (str(account_id), int(fan_id)))
+    if fan_row is not None and should_skip_muted_creator(fan_row):
+        return False
     if fan_id in await load_promo_spam_ids(account_id):
         log.debug("describe skipped (promo-spam creator) account=%s fan=%s",
                   account_id, fan_id)
@@ -437,7 +441,7 @@ async def _fan_paused_until(account_id: str, fan_id: int) -> datetime | None:
     return until
 
 
-async def _imminent_pending_job(
+async def imminent_pending_job(
     account_id: str, kind: str, fan_id: int, within_s: float,
     *, instant_only: bool = False
 ) -> tuple[datetime, dict] | None:
@@ -498,10 +502,10 @@ async def _has_imminent_pending_job(
 ) -> bool:
     """Is a reaction already queued for this fan? → skip a second enqueue.
 
-    The predicate form of `_imminent_pending_job`, for the callers that only ask
+    The predicate form of `imminent_pending_job`, for the callers that only ask
     the yes/no question."""
-    return await _imminent_pending_job(account_id, kind, fan_id, within_s,
-                                       instant_only=instant_only) is not None
+    return await imminent_pending_job(account_id, kind, fan_id, within_s,
+                                      instant_only=instant_only) is not None
 
 
 async def _blasted_recently(account_id: str) -> bool:
@@ -524,6 +528,15 @@ async def _blasted_recently(account_id: str) -> bool:
             ).limit(1)
         )).first()
     return hit is not None
+
+
+async def _automuted(account_id: str, fan_id: int, tag: str) -> bool:
+    """True = the sender is a confirmed, muted model: nothing should answer him."""
+    import creator_mute  # lazy: avoid cycle
+    if await creator_mute.maybe_auto_mute_on_inbound(account_id, fan_id):
+        log.info("%s_skip_automuted_model account=%s fan=%s", tag, account_id, fan_id)
+        return True
+    return False
 
 
 async def _scrape_after_blast(account_id: str, fan_id: int) -> None:
@@ -568,6 +581,20 @@ async def _scrape_after_blast(account_id: str, fan_id: int) -> None:
                     account_id, fan_id, exc_info=True)
 
 
+async def _arrived_at(account_id: str, fan_id: int, message_id) -> datetime:
+    """When his message landed: arrival decides instant hours, not when we got to it.
+    A reaction (its id is OUR bubble) or a row not persisted yet reads as now."""
+    try:
+        async with get_session() as s:
+            row = await s.get(Message, (str(account_id), int(fan_id), int(message_id)))
+        if row is not None and row.direction == "in" and row.created_at is not None:
+            return row.created_at
+    except Exception:
+        log.debug("arrived_at failed account=%s fan=%s msg=%s",
+                  account_id, fan_id, message_id, exc_info=True)
+    return datetime.utcnow()
+
+
 async def on_inbound_message(account_id: str, fan_id: int, message_id: int, *,
                              extra_payload: dict | None = None,
                              not_before: datetime | None = None) -> None:
@@ -598,19 +625,15 @@ async def on_inbound_message(account_id: str, fan_id: int, message_id: int, *,
         cfg = await _load_config(account_id)
         # Instant reply hours work on their own switch, with this one off too.
         hours = await _instant_hours.load(account_id)
-        instant = hours is not None and hours.open_at(datetime.utcnow())
+        instant = hours is not None and hours.covers(
+            await _arrived_at(account_id, fan_id, message_id), datetime.utcnow())
         if cfg is None and not instant:
             return
         # Real-time model auto-mute: before dispatching an AI reply to an unchecked
         # $0 sender, verify whether they are a peer creator/model (profile info +
         # page images + messages via Jev) and mute them on OF + skip_list if so.
-        try:
-            import creator_mute
-            if await creator_mute.maybe_auto_mute_on_inbound(account_id, fan_id):
-                log.info("w7_skip_automuted_model account=%s fan=%s", account_id, fan_id)
-                return
-        except Exception:
-            log.debug("w7_automute_check_failed account=%s fan=%s", account_id, fan_id, exc_info=True)
+        if await _automuted(account_id, fan_id, "w7"):
+            return
         kind = await _classify_kind(account_id, fan_id)
         if kind is None:
             # Terminal stage (skip-listed, or a whale over the gate): no automation
@@ -662,7 +685,7 @@ async def on_inbound_message(account_id: str, fan_id: int, message_id: int, *,
         # (the pic lane's hand-off) or a TEXT he sent while it was pending (the
         # transcoder's own call). Read here, on every caller, so no exit path can
         # put words in front of it.
-        pending_pic = await _imminent_pending_job(
+        pending_pic = await imminent_pending_job(
             account_id, "image_reply", fan_id, within_s=_PICBACK_DEDUP_WINDOW_S)
         if pending_pic is not None and (not_before is None or pending_pic[0] > not_before):
             not_before = pending_pic[0]
@@ -894,6 +917,14 @@ async def on_inbound_image(account_id: str, fan_id: int, message_id: int,
                                      extra_payload=extra)
             return
 
+        # Same model auto-mute check as on_inbound_message, but BEFORE the paid
+        # describe and the free vault pic: a peer creator's promo media earns neither.
+        # This return skips the hand-off, so the blast-copy scrape on_inbound_message
+        # runs above all its returns has to run here.
+        if not _global_kill_switch() and await _automuted(account_id, fan_id, "image"):
+            await _scrape_after_blast(account_id, fan_id)
+            return
+
         # Vision-describe the photo FIRST and BLOCK on it (a few seconds, reads as
         # human typing) — the description is cached on messages.image_desc, and the
         # words job we hand off below reads it straight back into its history as
@@ -916,13 +947,13 @@ async def on_inbound_image(account_id: str, fan_id: int, message_id: int,
             # `image_reply_cooldown_hours: 0` (a documented setting) it does not
             # catch it at all. The window spans the longest target we can draw.
             #
-            # ⚠️ The match is (account, kind-family, FAN) — `_imminent_pending_job`
+            # ⚠️ The match is (account, kind-family, FAN) — `imminent_pending_job`
             # never reads `trigger_message_id`, so this suppresses the freebie for a
             # genuinely NEW second photo inside 90s as well as for a replay. That is
             # deliberate: two freebies a minute apart is the failure, and one is the
             # right answer to two photos in one breath. Only the PICTURE is
             # suppressed — the words still reach him, one way or the other.
-            pending = await _imminent_pending_job(
+            pending = await imminent_pending_job(
                 account_id, "image_reply", fan_id,
                 within_s=_PICBACK_DEDUP_WINDOW_S)
             if pending is not None:
@@ -1040,7 +1071,7 @@ async def on_inbound_image(account_id: str, fan_id: int, message_id: int,
         # shielded, because a shielded task we then abandon by re-raising is an
         # orphan the loop complains about and nobody awaits.
         try:
-            pending = await _imminent_pending_job(
+            pending = await imminent_pending_job(
                 account_id, "image_reply", fan_id, within_s=_PICBACK_DEDUP_WINDOW_S)
             from automations.tip_reward import hands_off_words  # lazy: cycle
             if pending is not None and hands_off_words(pending[1]):

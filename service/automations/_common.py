@@ -521,17 +521,117 @@ async def load_promo_spam_ids(account_id) -> set[int]:
     return {int(r[0]) for r in rows}
 
 
-def should_skip_muted_creator(fan) -> bool:
-    """True when this Fan row is a muted creator/model — either OF's
-    creator_we_follow OR confirmed by creator_mute (creator_check_status == 'model')
-    — whose chat is muted. Belt-and-suspenders to skip_list('muted_creator')."""
-    return bool(
-        fan is not None
-        and getattr(fan, "is_muted", False)
-        and (
-            (getattr(fan, "source", "") or "") == "creator_we_follow"
-            or (getattr(fan, "creator_check_status", None) or "") == "model"
+def is_muted_creator(is_muted, source, check_status) -> bool:
+    """THE muted-creator predicate on raw column values: a muted chat whose fan
+    is either OF's creator_we_follow or confirmed by creator_mute
+    (creator_check_status == 'model')."""
+    return bool(is_muted) and (
+        (source or "") == "creator_we_follow" or (check_status or "") == "model"
+    )
+
+
+def of_mute_reading(*, chat_muted, db_is_muted, source, status, check_at, snapshot_at) -> str | None:
+    """How to read an OF chat list's isMutedNotifications against the Fan row:
+    'unmute' = a chat we treat as a muted creator is unmuted on OF (the operator
+    undid it outside the UI); 'remute' = an operator-overridden chat is muted on
+    OF again; 'stale' = the list page was fetched before our last mute-state
+    change (creator_check_at doubles as its time), so the flag is old news.
+    None = nothing to do. snapshot_at None = fetched just now."""
+    if chat_muted is None:
+        return None
+    if chat_muted is False and is_muted_creator(db_is_muted, source, status):
+        news = "unmute"
+    elif chat_muted is True and (status or "") == "unmuted_override" and not db_is_muted:
+        news = "remute"
+    else:
+        return None
+    if snapshot_at is not None and check_at is not None and check_at >= snapshot_at:
+        return "stale"
+    return news
+
+
+def mute_transition(*, muted: bool, status, meta: dict, paid: bool) -> tuple:
+    """THE operator mute/unmute transition (UI toggle, or done directly on OF):
+    (new creator_check_status, new creator_check_json dict or None = unchanged).
+    An unmute saves 'unmuted_override' and remembers the status it replaced
+    (meta.override_of); a re-mute restores it — 'model' only for a non-payer."""
+    if not muted:
+        if status == "unmuted_override":
+            return status, None
+        return "unmuted_override", {**meta, "override_of": status}
+    if status != "unmuted_override":
+        return status, None
+    # Overrides saved before override_of existed were only ever stamped on models.
+    prior = meta.get("override_of", "model")
+    if prior == "model" and paid:
+        prior = "payer"
+    return prior, {k: v for k, v in meta.items() if k != "override_of"}
+
+
+def _check_meta(blob) -> dict:
+    try:
+        meta = json.loads(blob or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return meta if isinstance(meta, dict) else {}
+
+
+async def fan_has_paid(account_id, fan_id, spend_cents) -> bool:
+    """THE payer test for the mute paths: any spend on the row, or a tip / PPV
+    unlock the spend rollup hasn't caught up with."""
+    return int(spend_cents or 0) > 0 or bool(await content_payer_fans(str(account_id), [int(fan_id)]))
+
+
+async def reconcile_muted_creator_skip(s, account_id, fan_id, want: bool, *, now=None) -> None:
+    """Add (want) or remove the 'muted_creator' skip row on the caller's session;
+    removal never touches another reason."""
+    if want:
+        await s.execute(muted_creator_skip_stmt(account_id, fan_id, now=now))
+        return
+    from sqlalchemy import delete as sa_delete
+    await s.execute(
+        sa_delete(SkipList).where(
+            SkipList.account_id == str(account_id),
+            SkipList.fan_id == int(fan_id),
+            SkipList.reason == MUTED_CREATOR_REASON,
         )
+    )
+
+
+async def apply_mute_transition(s, account_id, fan_id, *, muted: bool, now=None):
+    """DB side of an operator (un)mute — the UI toggle, or one seen done directly
+    on OF — on the caller's session: is_muted, mute_transition's status/meta,
+    creator_check_at = now (it doubles as "mute state recorded at" for the
+    stale-snapshot test in of_mute_reading), and the skip row. Returns the new
+    creator_check_status."""
+    aid, fid = str(account_id), int(fan_id)
+    now = now or datetime.utcnow()
+    row = (await s.execute(
+        select(Fan.source, Fan.creator_check_status, Fan.creator_check_json, Fan.lifetime_spend_cents)
+        .where(Fan.account_id == aid, Fan.fan_id == fid)
+    )).first()
+    source, status, blob, spend = row if row is not None else (None, None, None, 0)
+    paid = bool(muted) and status == "unmuted_override" and await fan_has_paid(aid, fid, spend)
+    new_status, new_meta = mute_transition(muted=bool(muted), status=status, meta=_check_meta(blob), paid=paid)
+    vals = {"is_muted": bool(muted), "creator_check_status": new_status, "creator_check_at": now}
+    if new_meta is not None:
+        vals["creator_check_json"] = json.dumps(new_meta, separators=(",", ":"))
+    await s.execute(
+        sqlite_insert(Fan)
+        .values(account_id=aid, fan_id=fid, **vals)
+        .on_conflict_do_update(index_elements=["account_id", "fan_id"], set_={**vals, "updated_at": now})
+    )
+    await reconcile_muted_creator_skip(s, aid, fid, is_muted_creator(muted, source, new_status), now=now)
+    return new_status
+
+
+def should_skip_muted_creator(fan) -> bool:
+    """is_muted_creator() for a Fan row. Belt-and-suspenders to
+    skip_list('muted_creator')."""
+    return fan is not None and is_muted_creator(
+        getattr(fan, "is_muted", False),
+        getattr(fan, "source", None),
+        getattr(fan, "creator_check_status", None),
     )
 
 
@@ -585,26 +685,37 @@ async def _load_skip_ids(account_id, reasons: frozenset) -> set[int]:
     return {int(r[0]) for r in rows}
 
 
-async def mark_muted_creator_skip(account_id, fan_id, *, now=None) -> None:
-    """Durably skip-list a muted creator. Upserts reason='muted_creator' so the
-    block is a HARD stop everywhere (it deliberately wins over a softer existing
-    reason such as 'info', which ai_chatter would otherwise let through) — but
-    never over 'of_restricted': that one is strictly stronger (it also drives
-    the unread-count exclusion) and the scrape must not demote it on the next
-    mute reconcile."""
+# Hard reasons a muted_creator upsert must never overwrite: the unmute path
+# deletes only 'muted_creator' rows, so overwriting one of these would lose an
+# operator stop for good on the next unmute.
+_MUTED_CREATOR_KEEPS = (MUTED_CREATOR_REASON, OF_RESTRICTED_REASON,
+                        MANUAL_RESTRICT_REASON, LADDER_STOP_REASON)
+
+
+def muted_creator_skip_stmt(account_id, fan_id, *, now=None):
+    """The skip_list upsert behind mark_muted_creator_skip, for callers that
+    must commit it on their own session. reason='muted_creator' deliberately
+    wins over a softer existing reason such as 'info' (ai_chatter would
+    otherwise let it through) but never over another hard reason, and is a
+    no-op when the row already says muted_creator."""
     now = now or datetime.utcnow()
-    async with get_session() as s:
-        await s.execute(
-            sqlite_insert(SkipList)
-            .values(account_id=str(account_id), fan_id=int(fan_id),
-                    reason=MUTED_CREATOR_REASON, added_at=now)
-            .on_conflict_do_update(
-                index_elements=["account_id", "fan_id"],
-                set_={"reason": MUTED_CREATOR_REASON, "added_at": now},
-                where=(SkipList.reason.is_(None)
-                       | (SkipList.reason != OF_RESTRICTED_REASON)),
-            )
+    return (
+        sqlite_insert(SkipList)
+        .values(account_id=str(account_id), fan_id=int(fan_id),
+                reason=MUTED_CREATOR_REASON, added_at=now)
+        .on_conflict_do_update(
+            index_elements=["account_id", "fan_id"],
+            set_={"reason": MUTED_CREATOR_REASON, "added_at": now},
+            where=(SkipList.reason.is_(None)
+                   | SkipList.reason.notin_(_MUTED_CREATOR_KEEPS)),
         )
+    )
+
+
+async def mark_muted_creator_skip(account_id, fan_id, *, now=None) -> None:
+    """Durably skip-list a muted creator (see muted_creator_skip_stmt)."""
+    async with get_session() as s:
+        await s.execute(muted_creator_skip_stmt(account_id, fan_id, now=now))
 
 
 async def clear_muted_creator_skip(account_id, fan_id) -> None:
@@ -2247,8 +2358,8 @@ def build_rich_note(bullet_points: str | None, short_bio: str = "",
 # here because nine modules already import it from _common — names.py is the
 # canonical home; this line is the bridge, not an abstraction.
 from .names import (  # noqa: F401  (re-export)
-    SPEND_TIERS, build_structured_nickname, is_greetable_name, is_place_word,
-    name_token, resolve_fan_name,
+    SPEND_TIERS, build_structured_nickname, clean_first_name, is_greetable_name,
+    is_place_word, name_token, resolve_fan_name,
 )
 
 def facts_from_fan(f: Fan) -> dict:

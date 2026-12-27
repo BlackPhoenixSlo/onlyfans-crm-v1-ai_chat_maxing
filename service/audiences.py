@@ -17,7 +17,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Iterable
 
-from sqlalchemy import func, select
+from sqlalchemy import func, literal_column, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from db.engine import get_session
@@ -75,10 +75,14 @@ async def recent_chat_fan_ids(
             select(Message.fan_id)
             .where(Message.account_id == account_id, Message.created_at >= since)
         )
+        group_key = Message.fan_id
         if direction in ("in", "out"):
             q = q.where(Message.direction == direction)
+            # Unary + : SQLite 3.46.1 (prod image) otherwise walks a fan_id-ordered
+            # index over the whole account instead of seeking the time range.
+            group_key = literal_column("+messages.fan_id")
         q = (
-            q.group_by(Message.fan_id)
+            q.group_by(group_key)
             .order_by(func.max(Message.created_at).desc())
         )
         if limit:

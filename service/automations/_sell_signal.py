@@ -82,6 +82,7 @@ import re
 from random import Random
 
 from ._common import norm_text, strip_emojis
+from ._jev_ask import HINT_HEADER, HINT_LINES, HINT_WHY
 from ._language import norm_lang
 from ._markers import protocol_marker_re
 
@@ -103,12 +104,71 @@ TEASE_SELL_RATE = 0.33
 # The colon carries the discrimination, exactly as it does for `STICKER:` — "sell"
 # is an ordinary word in a real body ("i sell customs"), "SELL:" is not.
 _MARKER_RE = protocol_marker_re(r"SELL[ \t]*:")
-_JEV_HINT_ECHO_RE = re.compile(
-    r"(?im)^[^\n]*BUY INTENT HINT\s*\(Jev\)[^\n]*"
-    r"(?:\nA matching vault PPV[^\n]*(?:\nSELL[ \t]*:[^\n]*)?"
-    r"(?:\n\(Never mention prices[^\n]*)?)?"
-    r"(?:\n|$)"
-)
+_ECHO_HEADER_RE = re.compile(r"\s+".join(map(re.escape, HINT_HEADER.split())), re.I)
+_ECHO_TRIM = " \t*_~`\"'()[]"
+
+
+def _squash(text: str) -> str:
+    return " ".join(text.split()).lower()
+
+
+_ECHO_LINES = tuple(_squash(x) for x in (*HINT_LINES, *HINT_WHY))
+# Whole sentences of the hint: one of these inside a longer line is an echo too.
+_ECHO_SENTENCES = tuple(
+    t for x in _ECHO_LINES for t in (p.strip(_ECHO_TRIM) for p in re.split(r"(?<=[.:)])\s+", x))
+    if len(t.split()) >= 4)
+_ECHO_SENTENCE_RES = tuple(re.compile(r"\s+".join(map(re.escape, t.split())), re.I)
+                           for t in _ECHO_SENTENCES)
+_ECHO_MIN_WORDS = 5
+
+
+def _is_whole_echo(line: str) -> bool:
+    core = _squash(line).strip(_ECHO_TRIM + ".:")
+    return len(core.split()) >= _ECHO_MIN_WORDS and any(core in x for x in _ECHO_LINES)
+
+
+def _echo_sentence_at(line: str) -> int | None:
+    """Where the first whole hint sentence inside this line starts, if any."""
+    starts = [m.start() for r in _ECHO_SENTENCE_RES if (m := r.search(line))]
+    return min(starts) if starts else None
+
+
+def _is_echo_line(line: str) -> bool:
+    return _is_whole_echo(line) or _echo_sentence_at(line) is not None
+
+
+def _strip_hint_echo(raw: str) -> tuple[str, bool]:
+    """Drop every line (or inline tail) of an echoed Jev hint, each one on its own:
+    the model may echo any subset, indented, with blank lines in between. A
+    marker line right after the hint's "…with ONLY:" line is the hint's own
+    example, not a decision. Returns (text, echoed)."""
+    out: list[str] = []
+    echoed = example_next = False
+    for line in raw.split("\n"):
+        if example_next and _MARKER_RE.fullmatch(line.strip()):
+            example_next = False
+            continue
+        if line.strip():
+            example_next = False
+        m = _ECHO_HEADER_RE.search(line)
+        if m:
+            echoed = True
+            example_next = line.rstrip(_ECHO_TRIM).endswith(":")
+            line = line[:m.start()].rstrip()
+            if line.strip():
+                out.append(line)
+            continue
+        cut = 0 if _is_whole_echo(line) else _echo_sentence_at(line)
+        if cut is not None:
+            echoed = True
+            example_next = line.rstrip(_ECHO_TRIM).endswith(":")
+            keep = line[:cut].rstrip()
+            if keep.strip(_ECHO_TRIM):
+                out.append(keep)
+            continue
+        out.append(line)
+    return "\n".join(out), echoed
+
 
 # Wrapper punctuation + sentence enders the model dresses a marker in.
 _TAIL_TRIM = "*_~`\"'()[]{}.!, "
@@ -141,10 +201,10 @@ def parse(raw: str) -> tuple[str, bool]:
         return raw or "", False
     # Strip echoed Jev advisory lines BEFORE marker scanning so an echoed
     # example containing `SELL: yes` never creates a false positive either.
-    scrubbed = _JEV_HINT_ECHO_RE.sub("", raw)
+    scrubbed, echoed = _strip_hint_echo(raw)
     hits = list(_MARKER_RE.finditer(scrubbed))
     if not hits:
-        return (scrubbed.strip() if scrubbed != raw else raw), False
+        return (scrubbed.strip() if echoed else raw), False
     clean = _MARKER_RE.sub("", scrubbed)
     # A tail of "yes"/"true" is the protocol; anything else is the model narrating
     # ("SELL: I shouldn't"), which is not a yes. The tail is stripped of the
@@ -153,6 +213,10 @@ def parse(raw: str) -> tuple[str, bool]:
     # shape in production for both existing protocols.
     said_yes = any(h.group(1).strip().lower().strip(_TAIL_TRIM) in ("yes", "true")
                    for h in hits)
+    if said_yes and (_ECHO_HEADER_RE.search(clean)
+                     or any(_is_echo_line(x) for x in clean.split("\n"))):
+        log.warning("sell_signal: advisory text survived the strip, marker ignored")
+        said_yes = False
     return clean.strip(), said_yes
 
 

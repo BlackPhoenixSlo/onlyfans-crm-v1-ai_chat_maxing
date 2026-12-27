@@ -87,6 +87,7 @@ from automations.tip_reward_config import _load_config
 #
 # What the reward pipeline needs is the pull UNDERNEATH the teaser ladder, plus
 # the fan's sent-media set — neither of which is a teaser concept:
+from automations._vault_pool import denied_ids
 from automations._vault_pick import gather_unseen, pull_stages, resolve_folders
 from ownership import seen_media
 # Slot costing (2026-08-19): a clip is billed its rate-card worth in photo slots,
@@ -360,6 +361,7 @@ async def _run_image_reply(account_id: str, payload: dict, cfg: dict, *,
     # with the flag on, one clip is one freebie, as it always was.
     media_ids = await asyncio.to_thread(
         gather_unseen, client, folders, by_name, seen, count,
+        denied=await denied_ids(account_id),
         cost=PER_ITEM if cfg.get("videos_in_rewards") else PHOTOS_ONLY)
     if not media_ids:
         # Fan has seen everything in the tier — nothing fresh to send back. Don't
@@ -518,10 +520,11 @@ async def _compose_reward_bundle(client, account_id: str, fan_id: int, cfg: dict
                if (count >= 2 and tease_folder) else 0)
     normal_n = count - tease_n
 
+    denied = await denied_ids(account_id)
     matched: list[int] = []
     if cfg.get("context_pick_enabled"):
         matched = await pick_context_media(
-            account_id, fan_id, seen=seen,
+            account_id, fan_id, seen=seen | denied,
             limit=min(int(cfg.get("context_pick_max") or 0), normal_n),
             n_msgs=int(cfg.get("context_pick_messages") or 20))
 
@@ -539,7 +542,8 @@ async def _compose_reward_bundle(client, account_id: str, fan_id: int, cfg: dict
         set(seen) | set(matched),
         # Tease warm-up is filler — may repeat, never blocks the bundle; but
         # never re-pick a photo the matcher already reserved for the payoff.
-        repeat_ok={0}, never_repeat=set(matched), cost=cost)
+        repeat_ok={0}, never_repeat=set(matched),
+        denied=denied, cost=cost)
     # Escalating order: tease warm-up → tier shots (+ any backfill) → the
     # matched-to-his-ask photos land last (the payoff).
     media_ids = tease_ids + normal_ids + extras + matched

@@ -95,14 +95,4 @@ describe("vault refreshAll", () => {
     ]);
     for (const k of keys) expect(k[1]).toBe(AID);
   });
-
-  it("proves the OLD refreshAll left the grid stale", () => {
-    const qc = new QueryClient();
-    seedGrid(qc, FANSLY_ALBUM);
-    // The pre-fix body: everything except the grid's own key.
-    qc.invalidateQueries({ queryKey: ["vault-mirror-items", AID] });
-    qc.invalidateQueries({ queryKey: ["vault-lists", AID] });
-    qc.invalidateQueries({ queryKey: ["vault-cache-summary", AID] });
-    expect(isInvalidated(qc, ["vault-media", AID, "all", FANSLY_ALBUM, "newest", ""])).toBe(false);
-  });
 });

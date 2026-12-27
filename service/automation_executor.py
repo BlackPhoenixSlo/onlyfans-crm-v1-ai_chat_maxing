@@ -53,6 +53,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from db.engine import get_session
 from db.models import (
     AccountAiConfig,
+    AccountHealth,
     AutomationRule,
     AutomationRun,
     Chat,
@@ -61,7 +62,6 @@ from db.models import (
     Message,
     ScheduledJob,
     ScrapeHistory,
-    SkipList,
     is_paid_ratchet,
 )
 from of_client import OFAPIError, OFClient
@@ -74,6 +74,8 @@ from automation_registry import (register, get_automation, canonical_kind,
 # docstring and rhythm imports nothing of ours, so this cannot cycle back through
 # the plugins that import THIS module.
 from automations import rhythm
+# Same for the instant lane: it imports this module only inside its functions.
+from automations._instant_hours import INSTANT_LIKE, fan_of_row
 import account_health
 import account_page  # free-vs-paid page (prime the cache off the recovery probe)
 from jsonsafe import dump_capped
@@ -105,7 +107,6 @@ _MAX_CONCURRENT_BULK = lane_config.resolve("AUTOMATION_MAX_CONCURRENT_BULK", 2)
 # never share a fan: the in-flight key, the atomic claim and the fan lease each say so.
 _MAX_CONCURRENT_INSTANT = lane_config.resolve("AUTOMATION_MAX_CONCURRENT_INSTANT", 8)
 _MAX_INSTANT_PER_ACCOUNT = 4
-INSTANT_LIKE = '%"instant": true%'   # matches enqueue_job's json.dumps
 # Fan busy (lease or the short rest after a reply): look again soon, for a minute.
 _INSTANT_RETRY_S = 5
 _INSTANT_MAX_TRIES = 12
@@ -372,6 +373,11 @@ async def _sweep_expired_leases() -> int:
     ix_fan_lease_expiry). Run once per supervisor tick. Returns rows removed."""
     now = datetime.utcnow()
     async with get_session() as s:
+        has_expired = (await s.execute(
+            select(FanLease.account_id).where(FanLease.leased_until < now).limit(1)
+        )).first()
+        if has_expired is None:
+            return 0
         res = await s.execute(
             delete(FanLease).where(FanLease.leased_until < now)
         )
@@ -522,7 +528,7 @@ def _write_gate_lock(account_id: str) -> asyncio.Lock:
     return lock
 
 
-async def of_write_paced(account_id, fn, *, min_gap_s: float = _OF_WRITE_GAP_S,
+async def of_write_paced(account_id, fn, *, min_gap_s: float | None = None,
                          tries: int = 2, pause_s: float = 11.0,
                          send_purpose: str | None = None):
     """SPACE this OF write ≥ `min_gap_s` after the previous one for this account
@@ -537,9 +543,14 @@ async def of_write_paced(account_id, fn, *, min_gap_s: float = _OF_WRITE_GAP_S,
 
     The spacing wait is `asyncio.sleep`: it yields the event loop, so during the
     wait the worker threads and the loop remain available for other work. If the
-    account has been idle longer than the gap, there's no wait at all."""
+    account has been idle longer than the gap, there's no wait at all.
+
+    `min_gap_s=None` reads `_OF_WRITE_GAP_S` at call time so the test harness
+    can zero it for test scripts without keying pacing on `CHATTERLY_TEST_MODE`."""
     import audience_include as _audiences
     _audiences.audit_send_purpose(send_purpose, where="of_write_paced")
+    if min_gap_s is None:
+        min_gap_s = _OF_WRITE_GAP_S
     aid = str(account_id)
     loop = asyncio.get_running_loop()
     async with _write_gate_lock(aid):
@@ -642,11 +653,29 @@ async def _due_instant_jobs() -> list[tuple[int, str, str, int]]:
                    ScheduledJob.payload_json)
             .where(ScheduledJob.status == "pending",
                    ScheduledJob.run_at <= datetime.utcnow(),
-                   ScheduledJob.payload_json.like(INSTANT_LIKE))
+                   ScheduledJob.payload_json.like(INSTANT_LIKE),
+                   # run_once would only skip them, and they would hold every slot.
+                   ScheduledJob.account_id.not_in(
+                       select(AccountHealth.account_id)
+                       .where(AccountHealth.session_dead_at.is_not(None))))
             .order_by(ScheduledJob.run_at, ScheduledJob.id)
         )).all()
-    return [(jid, aid, canonical_kind(kind), int(json.loads(pj)["only_fan_ids"][0]))
-            for jid, aid, kind, pj in rows]
+    due, bad = [], []
+    for jid, aid, kind, pj in rows:
+        fan = fan_of_row(pj)
+        if fan is None:
+            bad.append(jid)
+        else:
+            due.append((jid, aid, canonical_kind(kind), fan))
+    if bad:
+        # Out of the lane for good: the ordinary lane skips it too (NOT LIKE).
+        log.warning("instant_job_malformed ids=%s", bad)
+        async with get_session() as s:
+            await s.execute(
+                update(ScheduledJob)
+                .where(ScheduledJob.id.in_(bad), ScheduledJob.status == "pending")
+                .values(status="error", last_error="malformed instant job payload"))
+    return due
 
 
 async def _mark_job(job_id: int, status: str, last_error: str | None) -> None:
@@ -1076,6 +1105,7 @@ async def _upsert_fan_identity(
     last_in_at: datetime | None,
     last_out_at: datetime | None,
     is_muted: bool | None = None,
+    snapshot_at: datetime | None = None,
 ) -> None:
     """Ensure the fans row exists + carry identity (username/name/avatar). Prefer
     the chat's `withUser`; else lift it from the newest INBOUND message's
@@ -1085,7 +1115,22 @@ async def _upsert_fan_identity(
     `is_muted` is the chat-level `isMutedNotifications` (None = unknown, leave the
     column alone). When it flips we reconcile the durable 'muted_creator' skip so
     muting a peer-creator's chat silences every automation (and un-muting frees
-    them) — see _common.should_skip_muted_creator."""
+    them) — see _common.should_skip_muted_creator. `snapshot_at` is when the chat
+    list carrying `is_muted` was fetched (None = just now)."""
+    reading: str | None = None
+    if is_muted is not None:
+        # An operator (un)mute done directly on OF is the same transition as the UI
+        # toggle; without it the next inbound re-mutes him (or never mutes again).
+        from automations._common import of_mute_reading
+        prior = (await s.execute(
+            select(Fan.is_muted, Fan.source, Fan.creator_check_status, Fan.creator_check_at).where(
+                Fan.account_id == str(account_id), Fan.fan_id == int(fan_id))
+        )).first()
+        reading = None if prior is None else of_mute_reading(
+            chat_muted=is_muted, db_is_muted=prior[0], source=prior[1], status=prior[2],
+            check_at=prior[3], snapshot_at=snapshot_at)
+        if reading == "stale":
+            is_muted = None
     info: dict = {}
     if with_user and with_user.get("id"):
         info = with_user
@@ -1124,7 +1169,6 @@ async def _upsert_fan_identity(
     from automations._common import source_self_heal_set
     update_set.update(source_self_heal_set(
         info.get("subscribedOn"), info.get("subscribedBy")))
-
     stmt = (
         sqlite_insert(Fan)
         .values(
@@ -1151,34 +1195,20 @@ async def _upsert_fan_identity(
     # the PERSISTED source (list_chats strips subscribedBy via skip_users=all, so
     # the live `info` can't classify a creator) — same source the runtime guard
     # reads. Done on THIS session so it commits atomically with the scrape.
-    if is_muted is not None:
-        from automations._common import MUTED_CREATOR_REASON, OF_RESTRICTED_REASON
+    if reading in ("unmute", "remute"):
+        from automations._common import apply_mute_transition
+        await apply_mute_transition(s, account_id, fan_id, muted=reading == "remute")
+    elif is_muted is not None:
+        from automations._common import is_muted_creator, reconcile_muted_creator_skip
         row_meta = (await s.execute(
             select(Fan.source, Fan.creator_check_status).where(
                 Fan.account_id == str(account_id), Fan.fan_id == int(fan_id))
         )).first()
         source = row_meta[0] if row_meta else None
         check_status = row_meta[1] if row_meta else None
-        if is_muted and ((source or "") == "creator_we_follow" or (check_status or "") == "model"):
-            await s.execute(
-                sqlite_insert(SkipList)
-                .values(account_id=str(account_id), fan_id=int(fan_id),
-                        reason=MUTED_CREATOR_REASON, added_at=datetime.utcnow())
-                .on_conflict_do_update(
-                    index_elements=["account_id", "fan_id"],
-                    set_={"reason": MUTED_CREATOR_REASON, "added_at": datetime.utcnow()},
-                    where=(SkipList.reason.is_(None)
-                           | (SkipList.reason != OF_RESTRICTED_REASON)),
-                )
-            )
-        elif not is_muted:
-            await s.execute(
-                delete(SkipList).where(
-                    SkipList.account_id == str(account_id),
-                    SkipList.fan_id == int(fan_id),
-                    SkipList.reason == MUTED_CREATOR_REASON,
-                )
-            )
+        want = is_muted_creator(is_muted, source, check_status)
+        if want or not is_muted:
+            await reconcile_muted_creator_skip(s, account_id, fan_id, want)
 
 
 async def _upsert_chat_and_history(
@@ -1353,6 +1383,7 @@ async def _scrape_one_chat(
     recent_cap: int = _SCRAPE_RECENT_CAP,
     oldest_cap: int = _SCRAPE_OLDEST_CAP,
     is_muted: bool | None = None,
+    snapshot_at: datetime | None = None,
 ) -> tuple[int, int]:
     """Page one chat and write everything in ONE fresh AsyncSession.
 
@@ -1438,7 +1469,7 @@ async def _scrape_one_chat(
         await _upsert_fan_identity(
             s, account_id, fan_id, own_user_id, with_user, collected,
             last_in_at=last_in_at, last_out_at=last_out_at,
-            is_muted=is_muted,
+            is_muted=is_muted, snapshot_at=snapshot_at,
         )
         for m in collected:
             await _upsert_message(s, account_id, fan_id, own_user_id, m)
@@ -1475,12 +1506,13 @@ async def _automation_scrape_chats(
     oldest_cap = int(payload.get("oldest_cap") or _SCRAPE_OLDEST_CAP)
 
     explicit = payload.get("chat_ids") or payload.get("fan_ids")
-    # (chat_id, withUser, is_muted) — is_muted is the chat-level
+    # (chat_id, withUser, is_muted, snapshot_at) — is_muted is the chat-level
     # `isMutedNotifications` (creator-side mute). None when unknown (explicit-id
     # scrapes don't list the chat object) → identity upsert leaves is_muted alone.
-    targets: list[tuple[int, dict | None, bool | None]] = []
+    # snapshot_at = when that list page was fetched (a mute may land after it).
+    targets: list[tuple[int, dict | None, bool | None, datetime | None]] = []
     if explicit:
-        targets = [(int(c), None, None) for c in explicit]
+        targets = [(int(c), None, None, None) for c in explicit]
     else:
         # OF's /chats returns ~10 per page regardless of `limit`, so PAGINATE by
         # offset until we've collected `limit` chats or OF runs dry — a single call
@@ -1493,6 +1525,7 @@ async def _automation_scrape_chats(
         for _ in range(_SCRAPE_MAX_PAGES):
             if len(targets) >= limit:
                 break
+            page_at = datetime.utcnow()
             page = await asyncio.to_thread(
                 client.list_chats, limit=_SCRAPE_PAGE_SIZE, offset=offset,
                 order="recent",
@@ -1510,8 +1543,9 @@ async def _automation_scrape_chats(
                     continue
                 seen_chat_ids.add(int(cid))
                 # `isMutedNotifications` lives on the top-level chat object (NOT
-                # on withUser — confirmed live); coerce to a definite bool.
-                targets.append((int(cid), wu, bool(ch.get("isMutedNotifications"))))
+                # on withUser — confirmed live); a missing key is unknown, not False.
+                muted = ch.get("isMutedNotifications")
+                targets.append((int(cid), wu, None if muted is None else bool(muted), page_at))
             offset += len(rows)
             if page.get("hasMore") is False:
                 break
@@ -1521,13 +1555,13 @@ async def _automation_scrape_chats(
     chats_failed = 0
     messages_inserted = 0
     messages_seen = 0
-    for chat_id, with_user, is_muted in targets:
+    for chat_id, with_user, is_muted, snapshot_at in targets:
         try:
             ins, seen = await _scrape_one_chat(
                 account_id, own_user_id, client, chat_id, with_user,
                 page_size=page_size, max_pages=max_pages,
                 recent_cap=recent_cap, oldest_cap=oldest_cap,
-                is_muted=is_muted,
+                is_muted=is_muted, snapshot_at=snapshot_at,
             )
             messages_inserted += ins
             messages_seen += seen
@@ -1771,21 +1805,33 @@ async def _reconcile_orphans() -> None:
     Idempotent; called once before the supervisor's first tick, so it can never
     touch a legitimately in-flight run (none exist yet at this point)."""
     now = datetime.utcnow()
+    j_count = 0
+    r_count = 0
     async with get_session() as s:
-        jobs = await s.execute(
-            update(ScheduledJob)
-            .where(ScheduledJob.status == "running")
-            .values(status="pending")
-        )
-        runs = await s.execute(
-            update(AutomationRun)
-            .where(AutomationRun.status == "running")
-            .values(status="error", completed_at=now,
-                    error_text="interrupted (relay restart)")
-        )
-    if jobs.rowcount or runs.rowcount:
+        has_job = (await s.execute(
+            select(ScheduledJob.id).where(ScheduledJob.status == "running").limit(1)
+        )).first()
+        has_run = (await s.execute(
+            select(AutomationRun.id).where(AutomationRun.status == "running").limit(1)
+        )).first()
+        if has_job is None and has_run is None:
+            return
+        if has_job is not None:
+            j_count = (await s.execute(
+                update(ScheduledJob)
+                .where(ScheduledJob.status == "running")
+                .values(status="pending")
+            )).rowcount or 0
+        if has_run is not None:
+            r_count = (await s.execute(
+                update(AutomationRun)
+                .where(AutomationRun.status == "running")
+                .values(status="error", completed_at=now,
+                        error_text="interrupted (relay restart)")
+            )).rowcount or 0
+    if j_count or r_count:
         log.info("reconciled_orphans requeued_jobs=%s interrupted_runs=%s",
-                 jobs.rowcount, runs.rowcount)
+                 j_count, r_count)
 
 
 async def _spawn_instant_runs() -> None:
@@ -1825,11 +1871,19 @@ async def _run_instant(job_id: int, key: tuple[str, str, int]) -> None:
 
 
 async def _retry_instant(job_id: int, account_id: str, kind: str) -> None:
+    from automations import _instant_hours
     async with get_session() as s:
-        payload = json.loads((await s.get(ScheduledJob, job_id)).payload_json)
+        job = await s.get(ScheduledJob, job_id)
+    if job is None:
+        return
+    payload = json.loads(job.payload_json or "{}")
     tries = int(payload.get("instant_try") or 0) + 1
     if tries > _INSTANT_MAX_TRIES:
         return  # the sweep still sees him
+    fan = _instant_hours.instant_fan(payload)
+    if fan in await _instant_hours.jobs_by_fan(account_id, kind, ("pending",),
+                                               timedelta(days=1)):
+        return  # a newer instant job already answers him
     await enqueue_job(account_id, kind, payload={**payload, "instant_try": tries},
                       run_at=datetime.utcnow() + timedelta(seconds=_INSTANT_RETRY_S))
     asyncio.get_running_loop().call_later(_INSTANT_RETRY_S, wake_supervisor)

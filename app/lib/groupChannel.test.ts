@@ -44,4 +44,11 @@ describe("parseSlotsParam", () => {
   it("returns nothing for an empty param", () => {
     expect(parseSlotsParam("")).toEqual([]);
   });
+
+  it("preserves a Fansly snowflake id without float64 rounding", () => {
+    const fanId = "951404711209099264";
+    const round = parseSlotsParam(`789937824869654528:${fanId}`);
+    expect(round).toHaveLength(1);
+    expect(String(round[0].fanId)).toBe(fanId);
+  });
 });

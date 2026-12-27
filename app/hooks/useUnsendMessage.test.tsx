@@ -89,4 +89,23 @@ describe("useUnsendMessage", () => {
       .toEqual([MID]);
     expect(seedIds()).toEqual([MID, MID - 1]);
   });
+
+  it("preserves a Fansly snowflake id on the DELETE target", async () => {
+    const snowflake = "951404711209099264";
+    const snowMsg = {
+      id: snowflake, text: "", fromUser: { id: 7 }, createdAt: "2026-08-27T11:03:04.000Z",
+      media: [], price: 0,
+    } as unknown as OFMessage;
+    client.setQueryData(["messages", ACCT, FAN], [snowMsg]);
+    relayDelete.mockResolvedValue({ success: true });
+
+    const { result } = renderHook(() => useUnsendMessage(ACCT, FAN), { wrapper });
+    await act(async () => { await result.current.unsendOne(snowMsg); });
+
+    expect(relayDelete).toHaveBeenCalledWith(
+      `/api/of/v2/messages/${snowflake}`,
+      { accountId: ACCT },
+      { withUserId: FAN },
+    );
+  });
 });

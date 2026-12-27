@@ -60,6 +60,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from automation_registry import register
+from automations._vault_pool import denied_ids
 from db.engine import get_session
 from db.models import (
     AccountAiConfig,
@@ -232,7 +233,8 @@ async def pick_daily_reminder(
         pool = await _internal_folder_media(s, account_id, folder_name)
         used = await _used_media(s, account_id, window_days=window, today=today)
 
-    unseen = [mid for mid in pool if mid not in used]
+    denied = await denied_ids(account_id)
+    unseen = [mid for mid in pool if mid not in used and mid not in denied]
     if not unseen:
         return None
     if len(unseen) < images_per_day and policy == "stop":

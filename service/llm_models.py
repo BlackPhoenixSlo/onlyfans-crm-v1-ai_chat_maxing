@@ -107,6 +107,10 @@ class LLMModel:
     fallback_models: tuple[str, ...] = ()
     timeout_s: float | None = None
     max_attempts: int | None = None
+    # Run `llm_client._clean_chat_text` on plain-mode replies. Per model: the
+    # cleaner breaks `;`/`|` and unescapes entities, which corrupts the JSON
+    # that plain-mode callers ask other models for in the prompt.
+    clean_chat_text: bool = False
 
     def reasoning_keys(self) -> dict[str, Any]:
         """A FRESH copy of the reasoning body fragment, safe to splice into a
@@ -272,8 +276,10 @@ MODELS: dict[str, LLMModel] = {
             repetition_penalty=1.03,
             presence_penalty=0.05,
             max_tokens=140,
-            stop=["</p>", "\n<p>", "\n<br", "\nFAN:"],
+            stop=["</p>", "\n<p>", "\n<br", "\nFAN:", "\nfan:", "\nFan:",
+                  "\nhim:", "\nUSER:", "\nUser:"],
         ),
+        clean_chat_text=True,
         fallback_models=("glm-5.3-flash", "deepseek-v4-flash"),
         timeout_s=25.0,
         max_attempts=1,

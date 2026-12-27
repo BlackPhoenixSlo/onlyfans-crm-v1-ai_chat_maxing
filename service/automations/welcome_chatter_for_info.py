@@ -70,6 +70,7 @@ from sqlalchemy import select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 import automation_executor as ax  # _make_client / _parse_iso / fan-lease seams
+import chat_text
 import llm_client                  # call .chat at runtime so tests can patch it
 from . import _daylog  # what SHE did today — the creator-side twin of recent_events
 from . import _instant_hours
@@ -189,31 +190,20 @@ _EMOJI_RE = re.compile(_EMOJI)
 _TRAIL_EMOJI_RE = re.compile(_EMOJI + r"\s*$")
 _DASH_RE = re.compile(r"\s*[—–]\s*|\s*--\s*|\s+-\s+")  # em/en dash, --, spaced hyphen
 _DASH_CLEAN_RE = re.compile(r"\s*[—–]\s*")     # any residual em/en dash → ", "
-# Hard line-break delimiters that must ALWAYS split bubbles (both style and
-# non-style modes): scraped HTML block tags, bare `<>`/`</> `, pipes, and
-# non-emote semicolons. Preserves `<3`, `;)`, and `>>OFFER`.
-_HARD_BREAK_RE = re.compile(
-    r"</?(?:p|div|br)\b[^>]*>|</?\s*>|[ \t]+\|[ \t]+|;[ \t]+(?![)DPp3(-])",
-    re.IGNORECASE,
-)
-_INLINE_HTML_RE = re.compile(r"</?(?:span|b|i|em|strong|u|a)\b[^>]*>", re.IGNORECASE)
-_LEAD_COMMA_RE = re.compile(r"^[,;]+\s*")
 
 
 def _normalize_hard_breaks(text: str) -> str:
+    """Breaks that ALWAYS split bubbles in both style modes; rules in `chat_text`."""
     if not text:
         return ""
-    if any(ch in text for ch in "<>|;"):
-        text = _HARD_BREAK_RE.sub("\n", text)
-        if "<" in text:
-            text = _INLINE_HTML_RE.sub("", text)
-    return "\n".join(_LEAD_COMMA_RE.sub("", ln.strip()) for ln in text.splitlines()).strip()
+    text = chat_text.break_clauses(chat_text.break_tags(text))
+    return "\n".join(chat_text.LEAD_PUNCT_RE.sub("", ln.strip()) for ln in text.splitlines()).strip()
 
 
 def _strip_dash(s: str) -> str:
     """An em/en dash never belongs in a casual text (it's a dead LLM tell). Any
     that survives a split is replaced with a comma so no bubble ever shows one."""
-    return _LEAD_COMMA_RE.sub("", _DASH_CLEAN_RE.sub(", ", s).strip()).rstrip(",").strip()
+    return chat_text.LEAD_PUNCT_RE.sub("", _DASH_CLEAN_RE.sub(", ", s).strip()).rstrip(",").strip()
 
 
 # Real texters break a thought into separate sends: a leading reaction, then the
@@ -310,9 +300,9 @@ def _casual_join(parts: list[str]) -> str:
     """Glue bubbles back into ONE casual line: a space after terminal punctuation
     (so '...bbq? bold claim' not '...bbq?, bold claim'), a comma between plain
     clauses (so a trailing vocative reads 'how old are you, jack')."""
-    out = _LEAD_COMMA_RE.sub("", (parts[0] or "").strip())
+    out = chat_text.LEAD_PUNCT_RE.sub("", (parts[0] or "").strip())
     for p in parts[1:]:
-        p = _LEAD_COMMA_RE.sub("", (p or "").strip())
+        p = chat_text.LEAD_PUNCT_RE.sub("", (p or "").strip())
         if not p:
             continue
         sep = " " if out.rstrip().endswith(("?", "!", ".", "…")) else ", "
@@ -475,7 +465,7 @@ def split_for_bubbles(text: str, max_bubbles: int = 2, rng=None,
     # and the wall of text that ends it reads as a queue being drained.
     #
     # Deliberately NOT `max_bubbles=1`: that would fall out of style mode into the
-    # non-style path, whose `[:max_bubbles]` TRUNCATES and would drop content. This
+    # non-style path, whose cap only glues overflow lines with a bare space. This
     # merges instead — `_group_to_target(..., 1)` casually joins every unit, so a
     # one-bubble reply says everything the multi-bubble one would have.
     if force_single and text:
@@ -487,7 +477,7 @@ def split_for_bubbles(text: str, max_bubbles: int = 2, rng=None,
         if parts:
             return [_strip_dash(p) for p in parts]
     if "\n" in text:                            # non-style: the model's two-line style
-        parts = [p.strip() for p in text.split("\n") if p.strip()][:max_bubbles]
+        parts = _cap_merge([p.strip() for p in text.split("\n") if p.strip()], max_bubbles)
         return [_strip_dash(p) for p in parts] or [_strip_dash(text)]
     dm = _DASH_RE.search(text)
     if dm:
@@ -620,7 +610,7 @@ async def _load_mid_funnel_fans(account_id: str) -> set[int]:
 
 class _Candidate:
     __slots__ = ("fan_id", "fan_msg_n", "last_dir", "last_body", "messages",
-                 "last_in_at", "last_out_at", "farewell",
+                 "last_in_at", "last_in_mid", "last_out_at", "farewell",
                  "last_in_body", "turn", "instant")
 
     def __init__(self, fan_id: int):
@@ -655,6 +645,7 @@ class _Candidate:
         # `upsell.qualify` does need them: a thread with no inbound TIME is "stale"
         # to the gate, so a Turn built without these silently refuses every sale.
         self.last_in_at: datetime | None = None
+        self.last_in_mid: int | None = None   # the instant last look's tiebreak
         self.last_out_at: datetime | None = None
 
 
@@ -677,11 +668,12 @@ async def _gather(account_id: str,
                    Message.image_desc, Message.created_at,
                    # Read for two things: `out_since_in_all_welcome` (the guard on
                    # the turn handoff) and the turn-neutral rule below.
-                   Message.automation_kind)
+                   Message.automation_kind, Message.message_id)
             .where(*where)
             .order_by(Message.fan_id, Message.created_at, Message.message_id)
         )).all()
-    for fan_id, direction, body, image_desc, created_at, automation_kind in rows:
+    for (fan_id, direction, body, image_desc, created_at, automation_kind,
+         message_id) in rows:
         c = out.get(fan_id)
         if c is None:
             c = out[fan_id] = _Candidate(int(fan_id))
@@ -709,6 +701,7 @@ async def _gather(account_id: str,
         # Rows arrive oldest→newest per fan, so a plain assignment IS the latest.
         if direction == "in":
             c.last_in_at = created_at
+            c.last_in_mid = int(message_id)
             c.last_in_body = text
             # …and the handoff seam. ⚠️ `_strip_html(body)`, NOT `text`: `text`
             # is this lane's HISTORY LINE and carries "[he sent: …]" for any
@@ -1909,15 +1902,12 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             c.last_in_at, now, tried_at=instant_tried.get(fan_id))
         candidates.append(c)
 
-    instant_handed_off = 0
-    if sweep and any(c.instant for c in candidates):
-        instant_handed_off = await _instant_hours.hand_off(
-            account_id, _PURPOSE, [c.fan_id for c in candidates if c.instant], payload)
-        candidates = [c for c in candidates if not c.instant]
+    instant_handed_off, candidates = await _instant_hours.hand_off_owed(
+        account_id, _PURPOSE, candidates, payload, min(limit, max_replies), sweep=sweep)
 
     # Deterministic order; most-recent-talkers first via inbound volume.
     candidates.sort(key=lambda x: (-x.fan_msg_n, x.fan_id))
-    candidates = candidates[:limit]
+    candidates = candidates[:max(0, limit - instant_handed_off)]
 
     # One batch query for the final candidate set's rich profiles. Two consumers with
     # different switches: fact-grounding feeds the bio into the prompt (default ON,
@@ -1942,8 +1932,10 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     # all on one object. Its `cfg` is the CLOSER's, and so is the permission key —
     # the shelf switches, the offer caps and the gate it depends on all live there,
     # and two engines reading two copies of a cap is two caps.
+    lane_instant = _instant_hours.is_instant_run(payload)
     lane = await sell_lane.for_run(account_id, engine=_PURPOSE,
-                                   permission_key="welcome_chatter_for_info_sell_on_ask")
+                                   permission_key="welcome_chatter_for_info_sell_on_ask",
+                                   instant=lane_instant)
 
     async def _close_with_farewell(fan_id: int, f: Fan | None) -> None:
         """The gather-close PPV + its bookkeeping — ONE copy for both graduation
@@ -1964,7 +1956,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             await _mark_reply_sent(account_id, fan_id, now)
 
     for c in candidates:
-        if sent >= max_replies:
+        if sent + instant_handed_off >= max_replies:
             log.info("welcome_chatter_for_info batch capped account=%s cap=%d (rest next tick)",
                      account_id, max_replies)
             break
@@ -1979,7 +1971,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             continue
         sent_ok = False
         look = (_instant_hours.LastLook(
-                    client, account_id, fan_id, c.last_in_at,
+                    client, account_id, fan_id, c.last_in_at, inbound_id=c.last_in_mid,
                     ignore_welcome=(fan_id in turn_handoff_ids))
                 if c.instant else None)
         try:
@@ -1998,7 +1990,12 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             # then the `too_long` row lands exactly as it always has. No fact
             # extract first — the old cut path never spent an LLM call on him,
             # and the graduation's gen_info regen still runs.
+            # A graduation is the sweep's: its farewell PPV has no last look on an
+            # instant run, and the sweep is a minute away (`covers` hands him back).
             if c.farewell:
+                if lane_instant:
+                    stale_drops["graduation_for_sweep"] += 1
+                    continue
                 await _close_with_farewell(fan_id, f)
                 await _skip_and_collect(account_id, fan_id, "too_long")
                 newly_skiplisted += 1
@@ -2053,6 +2050,9 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 # a None here always means the lane is finished and never "come back
                 # tomorrow" — which matters, because None GRADUATES the fan below.
                 opener = _openers.next_for(f, profiles.get(fan_id), one_pass=True)
+                if opener is None and lane_instant:
+                    stale_drops["graduation_for_sweep"] += 1
+                    continue
                 if opener is None:
                     # The lane is finished with him — close with the gather-close
                     # PPV (folder knob set) so the graduation's last message is
@@ -2083,12 +2083,20 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             # `max_replies` bounds, so a sale that skipped it would let a run ship
             # its whole reply budget plus an unbounded number of priced PPVs.
             async def _sell_and_mark(turn: sell_lane.Turn, *, mark_sent: bool) -> bool:
-                nonlocal sent, sent_ok
-                if sent >= max_replies:
+                """True when the turn is over: sold, or it stopped being ours
+                (counted in `stale_drops`). False: no sale, the turn goes on."""
+                nonlocal sent, sent_ok, instant_replies
+                if sent + instant_handed_off >= max_replies:
                     return False
-                if not await lane.sell(client, fan_id, turn, fan=f, dry_run=dry_run):
+                res = await lane.sell(client, fan_id, turn, fan=f, dry_run=dry_run,
+                                      last_look=lambda: _instant_hours.last_look(look))
+                if res.moved_on:
+                    stale_drops[res.reason] += 1
+                    return True
+                if not res:
                     return False
                 sent += 1
+                instant_replies += c.instant
                 sent_ok = True   # a priced send IS a send — lease + state as one
                 if mark_sent and not dry_run:
                     await _mark_reply_sent(account_id, fan_id, now)
@@ -2262,19 +2270,17 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 # Hold each bubble for the time it'd take to TYPE it (~typing_wpm),
                 # showing the live "...is typing" bubble during the wait if enabled.
                 if look is None:
-                    await hold_with_typing(account_id, fan_id,
-                                           typing_delay_seconds(part, typing_wpm),
-                                           typing_indicator=typing_indicator)
+                    quiet_s, typing_s = 0.0, typing_delay_seconds(part, typing_wpm)
                 else:
-                    stopped = await _instant_hours.hold(
-                        account_id, fan_id,
-                        quiet_s=(_instant_hours.quiet_seconds(
-                            c.last_body, c.last_in_at, datetime.utcnow(), random.Random())
-                            if idx == 0 else 0.0),
-                        typing_s=_instant_hours.typing_seconds(part),
-                        typing_indicator=typing_indicator, look=look)
-                    if stopped:
-                        break
+                    quiet_s = (_instant_hours.quiet_seconds(
+                        c.last_body, c.last_in_at, datetime.utcnow(), random.Random())
+                        if idx == 0 else 0.0)
+                    typing_s = _instant_hours.typing_seconds(part)
+                stopped = await _instant_hours.hold(
+                    account_id, fan_id, quiet_s + typing_s, quiet_s=quiet_s,
+                    typing_indicator=typing_indicator, look=look, wait=hold_with_typing)
+                if stopped:
+                    break
                 try:
                     result = await asyncio.to_thread(client.send_message, fan_id, part)
                 except Exception as e:
@@ -2339,40 +2345,47 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                     voice=v.voice)
                 if gid is not None:
                     srng = random.Random(f"sdelay:{fan_id}:{gid}")
-                    await hold_with_typing(account_id, fan_id,
-                                           2.0 + 4.0 * srng.random(),
-                                           typing_indicator=typing_indicator)
-                    try:
-                        result = await asyncio.to_thread(
-                            lambda g=gid: client.send_message(fan_id, "",
-                                                              giphy_id=g))
-                    except Exception:
-                        result = None
-                        log.warning("welcome_chatter_for_info sticker send failed account=%s "
-                                    "fan=%s tag=%s", account_id, fan_id,
-                                    sticker_tag, exc_info=True)
-                    s_msg_id = result.get("id") if isinstance(result, dict) else None
-                    if s_msg_id:
-                        await write_outbound_attribution(
-                            account_id=account_id,
-                            fan_id=int(fan_id),
-                            message_id=int(s_msg_id),
-                            sent_by_employee_id=None,
-                            automation_kind=_PURPOSE,
-                            body=str(result.get("text") or ""),
-                            price_cents=0,
-                            created_at=ax._parse_iso(result.get("createdAt"))
-                            or datetime.utcnow(),
-                            emit_live=True,
-                        )
-                        cat_stickers.mark_sent(account_id, fan_id,
-                                               tag=sticker_tag, gif_id=gid)
-                        sticker_sent = True
-                        sent_ok = True
-                        stickers_sent += 1
-                        log.info("welcome_chatter_for_info sticker sent account=%s fan=%s "
-                                 "tag=%s gif=%s solo=%s", account_id, fan_id,
-                                 sticker_tag, gid, not parts)
+                    gif_stopped = await _instant_hours.hold(
+                        account_id, fan_id, 2.0 + 4.0 * srng.random(), quiet_s=0.0,
+                        typing_indicator=typing_indicator, look=look,
+                        wait=hold_with_typing)
+                    if gif_stopped:
+                        stale_drops[gif_stopped] += 1
+                        if not parts:
+                            continue
+                        stopped = gif_stopped   # no sale rides on a taken-over turn
+                    else:
+                        try:
+                            result = await asyncio.to_thread(
+                                lambda g=gid: client.send_message(fan_id, "",
+                                                                  giphy_id=g))
+                        except Exception:
+                            result = None
+                            log.warning("welcome_chatter_for_info sticker send failed account=%s "
+                                        "fan=%s tag=%s", account_id, fan_id,
+                                        sticker_tag, exc_info=True)
+                        s_msg_id = result.get("id") if isinstance(result, dict) else None
+                        if s_msg_id:
+                            await write_outbound_attribution(
+                                account_id=account_id,
+                                fan_id=int(fan_id),
+                                message_id=int(s_msg_id),
+                                sent_by_employee_id=None,
+                                automation_kind=_PURPOSE,
+                                body=str(result.get("text") or ""),
+                                price_cents=0,
+                                created_at=ax._parse_iso(result.get("createdAt"))
+                                or datetime.utcnow(),
+                                emit_live=True,
+                            )
+                            cat_stickers.mark_sent(account_id, fan_id,
+                                                   tag=sticker_tag, gif_id=gid)
+                            sticker_sent = True
+                            sent_ok = True
+                            stickers_sent += 1
+                            log.info("welcome_chatter_for_info sticker sent account=%s fan=%s "
+                                     "tag=%s gif=%s solo=%s", account_id, fan_id,
+                                     sticker_tag, gid, not parts)
             if not parts and not sticker_sent:
                 errors += 1     # sticker-only reply and the gif never landed
                 continue

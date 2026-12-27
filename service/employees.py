@@ -578,10 +578,12 @@ async def resolve_outbound_employee_id(
         # legitimate — let them attribute a send to ANY existing employee
         # (mirrors the is_admin scoping bypass at employees.py:118/472).
         # A non-admin owner may only attribute to their OWN employees.
-        if owned is not None and (owned.user_id == user.id or user.is_admin):
-            return emp_id
-        # Non-admin owner picking someone else's employee → spoof; drop.
-        return None
+        resolved = emp_id if (owned is not None and (owned.user_id == user.id or user.is_admin)) else None
+        if resolved is not None:
+            _st = getattr(request, "state", None)
+            if _st is not None:
+                _st._nsq_resolved_emp = (account_id, resolved)
+        return resolved
     # Chatter session: ignore the header (defensive), resolve mirror.
     if user is None:
         from chatters import get_request_chatter as _grc
@@ -589,13 +591,18 @@ async def resolve_outbound_employee_id(
         if chatter is not None:
             if emp_id_raw:
                 _warn_chatter_header_ignored_once()
-            return await resolve_chatter_employee_id(
+            resolved = await resolve_chatter_employee_id(
                 chatter_id=chatter.id,
                 owner_user_ids=chatter.owner_user_ids,
                 account_id=account_id,
                 display_name=chatter.display_name or chatter.username,
                 color=chatter.color,
             )
+            if resolved is not None:
+                _st = getattr(request, "state", None)
+                if _st is not None:
+                    _st._nsq_resolved_emp = (account_id, resolved)
+            return resolved
     # Unauthed (internal curl / cron) — caller's Automation fallback wins.
     if emp_id_raw and emp_id_raw.isdigit():
         return int(emp_id_raw)
@@ -840,49 +847,51 @@ async def audit_middleware(request: Request, call_next):
                 request.headers.get("x-account-id")
                 or request.query_params.get("account_id")
             )
-            user = get_request_user()
-            # Chatter principal: the X-Employee-Id header is meaningless
-            # (the chatter doesn't pick from /admin/employees and we want
-            # one canonical per-owner mirror Employee anyway). Drop it
-            # outright, then auto-resolve (chatter, account.owner_id) →
-            # Employee, materialising the row on first hit. The User
-            # cookie takes precedence — if a founder happens to be both
-            # owner-signed-in AND chatter-signed-in (testing on the same
-            # browser), the request still attributes to their User-owned
-            # Employee via the existing spoof guard below.
-            if user is None:
-                # Lazy import: chatters imports employees indirectly via
-                # the audit middleware path, so deferring keeps boot
-                # order one-way (chatters → auth → employees).
-                from chatters import get_request_chatter as _grc
-                chatter = _grc()
-                if chatter is not None:
-                    if emp_id is not None:
-                        _warn_chatter_header_ignored_once()
+            _st = getattr(request, "state", None)
+            _cached_emp = getattr(_st, "_nsq_resolved_emp", None) if _st is not None else None
+            if _cached_emp is not None and _cached_emp[0] == account_id and _cached_emp[1] is not None:
+                emp_id = _cached_emp[1]
+            else:
+                user = get_request_user()
+                # Chatter principal: the X-Employee-Id header is meaningless
+                # (the chatter doesn't pick from /admin/employees and we want
+                # one canonical per-owner mirror Employee anyway). Drop it
+                # outright, then auto-resolve (chatter, account.owner_id) →
+                # Employee, materialising the row on first hit. The User
+                # cookie takes precedence — if a founder happens to be both
+                # owner-signed-in AND chatter-signed-in (testing on the same
+                # browser), the request still attributes to their User-owned
+                # Employee via the existing spoof guard below.
+                if user is None:
+                    from chatters import get_request_chatter as _grc
+                    chatter = _grc()
+                    if chatter is not None:
+                        if emp_id is not None:
+                            _warn_chatter_header_ignored_once()
+                            emp_id = None
+                        emp_id = await resolve_chatter_employee_id(
+                            chatter_id=chatter.id,
+                            owner_user_ids=chatter.owner_user_ids,
+                            account_id=account_id,
+                            display_name=chatter.display_name or chatter.username,
+                            color=chatter.color,
+                        )
+                # Cross-user spoof guard: if a signed-in friend passes an
+                # X-Employee-Id, the chatter MUST belong to them. Otherwise
+                # drop the attribution to NULL (or Automation downstream for
+                # /api/of/* paths). Stops friend A from writing actions under
+                # friend B's chatter.
+                if emp_id is not None and user is not None:
+                    async with get_session() as _vs:
+                        owned = await _vs.get(Employee, emp_id)
+                    # Admins/master may act as ANY existing employee (full-registry
+                    # scope); a non-admin friend may only use their own employees.
+                    if owned is None or (owned.user_id != user.id and not user.is_admin):
+                        log.warning(
+                            "x-employee-id=%s rejected: not owned by user=%s (path=%s)",
+                            emp_id, user.id, path,
+                        )
                         emp_id = None
-                    emp_id = await resolve_chatter_employee_id(
-                        chatter_id=chatter.id,
-                        owner_user_ids=chatter.owner_user_ids,
-                        account_id=account_id,
-                        display_name=chatter.display_name or chatter.username,
-                        color=chatter.color,
-                    )
-            # Cross-user spoof guard: if a signed-in friend passes an
-            # X-Employee-Id, the chatter MUST belong to them. Otherwise
-            # drop the attribution to NULL (or Automation downstream for
-            # /api/of/* paths). Stops friend A from writing actions under
-            # friend B's chatter.
-            if emp_id is not None and user is not None:
-                async with get_session() as _vs:
-                    owned = await _vs.get(Employee, emp_id)
-                # Admins/master may act as ANY existing employee (full-registry
-                # scope); a non-admin friend may only use their own employees.
-                if owned is None or (owned.user_id != user.id and not user.is_admin):
-                    log.warning(
-                        "x-employee-id=%s rejected: not owned by user=%s (path=%s)",
-                        emp_id, user.id, path,
-                    )
-                    emp_id = None
             # Header-less fallback for OF proxy paths only. When no human
             # pressed send (mass-message, scheduled jobs, automation that
             # happens to round-trip through HTTP), we attribute to the

@@ -82,16 +82,6 @@ FIXABLE: tuple[str, ...] = (
 # hand-edited payload cannot write a value the readers do not understand.
 _PENETRATION_STATES = frozenset({"none", "fingers", "toy", "penis", "unclear"})
 
-# `clothing_state` values, low → high reveal. Used to PROPOSE a value when the
-# operator says the flags were right; never applied without them choosing it.
-_CLOTHING_FOR = {
-    # (breasts bare?, vulva bare?) → the state that matches what is on show
-    (False, False): "lingerie_on",
-    (True, False): "pulled_down",     # topless, still covered below
-    (False, True): "pulled_aside",    # covered above, exposed below
-    (True, True): "partially_off",    # both out, something still on
-}
-
 # Same table keyed on whether a real GARMENT is WORN over each region, not on
 # whether the region reads "bare". The two differ exactly when a hand or her
 # hair is the only thing over her — "she is still nude behind her own hand"
@@ -180,14 +170,14 @@ def propose(fields: dict[str, Any], codes: list[str]) -> dict[str, dict[str, Any
         if not (bare_b or bare_v):
             trust_flags["clothing_state"] = "dressed"
         elif vault_ai_brief.wearing_something(fields):
-            trust_flags["clothing_state"] = _CLOTHING_FOR[(bare_b, bare_v)]
+            trust_flags["clothing_state"] = vault_ai_brief.CLOTHING_FOR[(bare_b, bare_v)]
         else:
             trust_flags["clothing_state"] = "fully_nude"
         trust_describe["underwear_visible"] = True
 
     if "dressed_but_bare" in codes or "sfw_but_bare" in codes:
         # Flags right → she is not dressed / not sfw.
-        trust_flags["clothing_state"] = _CLOTHING_FOR[(bare_b, bare_v)]
+        trust_flags["clothing_state"] = vault_ai_brief.CLOTHING_FOR[(bare_b, bare_v)]
         if "sfw_but_bare" in codes:
             trust_flags["explicitness"] = "suggestive"
         # Describe right → nothing is actually bare; it is covered.

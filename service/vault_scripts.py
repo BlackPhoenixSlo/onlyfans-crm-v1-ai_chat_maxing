@@ -43,6 +43,7 @@ from typing import Any, Iterable, Sequence
 from sqlalchemy import select, update
 
 import vault_ai_brief
+import vault_jev_flags
 from db.engine import get_session
 from db.models import VaultFolderItem, VaultItem
 
@@ -944,7 +945,7 @@ def _lane_covered_explicit(why: dict, fields: dict, kind: str) -> bool:
     was framed tightly. Two independent reasons to exclude, so one being wrong
     is not enough to let it through.
     """
-    if not vault_ai_brief.flags_known(fields):
+    if not vault_ai_brief.flags_known(fields) or vault_jev_flags.unresolved(fields):
         return False
     if _has_payoff_act(fields):
         return False

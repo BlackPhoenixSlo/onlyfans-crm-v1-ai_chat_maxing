@@ -609,6 +609,11 @@ _TEXTER_NOUN = {VOICE_HER: "girl", VOICE_HIM: "guy"}
 # where it can read his signals, not in a constant keyed off an empty column.
 _FAN_ADDRESS = {VOICE_HER: "babe", VOICE_HIM: "boy"}
 
+# What a lane rotates through where one fixed word would read as a template.
+# Single words only: `pack_claim.is_substitute_claim` matches one word.
+_PET_NAMES = {VOICE_HER: ("babe", "baby", "hun", "cutie"),
+              VOICE_HIM: ("boy", "stud", "handsome", "champ")}
+
 
 def _humanizer(voice: str) -> str:
     """The "text like a real person" block, built from its varying spans.
@@ -783,6 +788,7 @@ class VoiceBlocks:
     # NOT a rare path: `of_display_name` is empty for ~80% of fans, so on a male
     # account this is the DEFAULT address, not the exception.
     fan_address: str
+    pet_names: tuple[str, ...]
     # Canned, model-free, fired the instant an unlock lands. See UNLOCK_REACTIONS.
     unlock_reactions: tuple[str, ...]
     # Fallback escalation line when the account's pack has no rung (~34% of prod).
@@ -834,6 +840,7 @@ def blocks(voice: object, sell_customs: bool = False) -> VoiceBlocks:
         humanizer=_humanizer(v),
         texter_noun=_TEXTER_NOUN[v],
         fan_address=_FAN_ADDRESS[v],
+        pet_names=_PET_NAMES[v],
         unlock_reactions=UNLOCK_REACTIONS[v],
         unlock_prompt=UNLOCK_PROMPT_FALLBACK[v],
         aftercare=AFTERCARE_FALLBACK[v],

@@ -46,11 +46,25 @@ def lane0(jev: Mapping[str, Any]) -> str:
     return "review" if jev.get("settled") else str(jev.get("lane"))
 
 
+_CHOICES = {q: frozenset(opts) for q, opts in vault_jev_rules.ORDER["1"] if q in FACT_CHOICES}
+_NEEDS = {"toy": ("no_toy", "toy_touching_or_inserted"), "outfit": ("nude",), "people_count": ("one",),
+          "face_visible": ("full_face", "no_face"), "setting": ()}
+
+
+def _num(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _choice_ok(p: Any, q: str) -> bool:
+    return (isinstance(p, dict) and bool(p) and set(p) <= _CHOICES[q]
+            and all(_num(v) for v in p.values()) and all(k in p for k in _NEEDS[q]))
+
+
 def feedable(jev: Any) -> bool:
     return (vault_jev_rules.ai_read({vault_jev_rules.JEV_KEY: jev})
-            and isinstance(jev.get("C"), dict) and all(isinstance(jev["C"].get(q), dict) for q in FACT_CHOICES)
-            and isinstance(jev.get("P"), dict) and isinstance(jev.get("tags"), dict)
-            and jev.get("lane") is not None)
+            and isinstance(jev.get("C"), dict) and all(_choice_ok(jev["C"].get(q), q) for q in FACT_CHOICES)
+            and isinstance(jev.get("P"), dict) and all(_num(v) for v in jev["P"].values())
+            and isinstance(jev.get("tags"), dict) and jev.get("lane") is not None)
 
 
 def review_lane(jev: Mapping[str, Any]) -> bool:
@@ -64,16 +78,11 @@ def _path(kind: str | None, jev: Mapping[str, Any]) -> str:
 def route(*, kind: str | None, fields: Mapping[str, Any] | None) -> tuple[str | None, dict[str, Any] | None]:
     if kind not in vault_jev_rules.JEV_KINDS:
         return V2, None
-    try:
-        jev = (fields or {}).get(vault_jev_rules.JEV_KEY)
-        if (not feedable(jev) or (jev.get("kind") == "video") != (kind == "video")
-                or vault_jev_flags.reading(jev) is None):
-            return None, None
-        path = _path(kind, jev)
-        answer(path, {}, jev)
-        return path, jev
-    except Exception:  # noqa: BLE001
+    jev = (fields or {}).get(vault_jev_rules.JEV_KEY)
+    if (not feedable(jev) or (jev.get("kind") == "video") != (kind == "video")
+            or vault_jev_flags.reading(jev) is None):
         return None, None
+    return _path(kind, jev), jev
 
 
 def meta(path: str, jev: Mapping[str, Any] | None, model: str) -> dict[str, Any]:
@@ -207,25 +216,26 @@ def _top(C: Mapping[str, Any], q: str) -> str:
     return max(p, key=p.get) if p else ""
 
 
+_OWNER = r"(?:his|a\s+man's|man's|male's|partner's|another\s+person's|someone's|someone\s+else's|her\s+(?:partner|boyfriend|girlfriend|husband|wife)'s)"
 _MULTI_PERSON_RE = re.compile(
     r"\b("
     r"(two|three|four|five|multiple|several|other)\s+(women|men|people|individuals|girls|females|males|persons|subjects|figures|bodies|dancers|performers)"
-    r"|a\s+(man|male|guy|partner|second\s+(woman|man|person|individual|girl|figure|female|male))"
+    r"|a\s+(man|guy|partner|boyfriend|girlfriend|second\s+(woman|man|person|individual|girl|figure|female|male))"
+    r"|her\s+(partner|boyfriend|girlfriend|husband|wife|lover)"
     r"|another\s+(woman|man|person|individual|figure|female|male|girl|body|hand)"
     r"|the\s+other\s+(woman|man|person|individual|girl|figure|female|male)"
     r"|second\s+(woman|man|person|individual|girl|figure)"
     r"|a\s+person\b[^.!?]{0,60}\b(holds|holding|grips|gripping|touches|touching|rubs|rubbing|kisses|kissing|behind|beside|next\s+to)\s+her\b"
-    r"|(?:with\s+)?a\s+(?:tattooed\s+|male\s+|man's\s+|second\s+)?hand\s+(?:is|rests|grips|gripping|holds|holding|touches|touching|presses|pressing|positioned|placed|visible|on\s+her)"
-    r"|man's|male's|partner's|someone\s+else|someone's"
-    r"|his\s+(penis|cock|dick|hand|hands|mouth|body|legs|thighs|hips|waist|arm|arms|chest|back|face|fingers)"
-    r"|penis|cock|shaft|scrotum|testicles|balls"
-    r"|oral\s+sex|blowjob|fellatio|handjob|footjob|intercourse|doggy\s*style|cowgirl|missionary|cunnilingus"
+    r"|" + _OWNER + r"\s+(?:\w+\s+)?(penis|cock|dick|hand|hands|mouth|tongue|body|legs|thighs|hips|waist|arm|arms|chest|back|face|fingers|balls|testicles)"
+    r"|someone\s+else"
+    r"|intercourse|cunnilingus"
     r"|each\s+(woman|holding|wearing)|one\s+woman.{0,50}(other|second)\s+woman"
-    r"|couple|threesome|group\s+of|crowd|audience|onlookers|bystanders|patrons|spectators"
+    r"|threesome|group\s+of|crowd|audience|onlookers|bystanders|patrons|spectators"
     r"|collage\s+of"
     r")\b",
     re.I,
 )
+_REFLECTION_RE = re.compile(r"\b(mirror|reflection|reflected|reflects|reflecting)\b", re.I)
 
 
 def desc_multi_person(desc: str | None) -> bool:
@@ -247,19 +257,18 @@ def _parsed_people_count(parsed: Mapping[str, Any] | None) -> int | None:
 
 def _resolve_people(jev: Mapping[str, Any], F: list[Fact],
                     parsed: Mapping[str, Any] | None, desc: str) -> int:
-    # Jev's people_count head regularly reads mirror reflections and stage/beach
-    # backgrounds as two_or_more; trust Qwen's people_count + prose evidence first.
-    if desc_multi_person(desc):
-        pc = _parsed_people_count(parsed)
-        return max(pc, 2) if pc is not None else 2
+    # Positive partner evidence is never downgraded; Jev's two_or_more head misreads mirror
+    # reflections, so it is only overruled by Qwen's own count or an affirmative reflection.
+    pc = _parsed_people_count(parsed)
+    if (pc or 0) >= 2 or desc_multi_person(desc):
+        return max(pc or 0, 2)
     fv = {f: v for f, v, _ in F}
     if fv.get("people") == "one":
         return 1
-    pc = _parsed_people_count(parsed)
     if pc is not None:
         return pc
     jev_n = _PEOPLE.get(_top(jev.get("C") or {}, "people_count"), 1)
-    if jev_n >= 2 and desc.strip():
+    if jev_n >= 2 and (fv.get("mirror") == "y" or _REFLECTION_RE.search(desc or "")):
         return 1
     return jev_n
 
@@ -318,38 +327,6 @@ def prose_fields(jev: Mapping[str, Any], F: list[Fact], q: Mapping[str, Any],
     if fv.get("mirror") == "y":
         out["camera"] = "mirror"
     return out
-
-
-def reconcile_people(fields: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Recompute people_count / partner_visible / primary_folder on an existing
-    PROSE-described item using its stored `_jev` + `description`. Returns a new
-    dict only when something changed, else None."""
-    if not isinstance(fields, Mapping):
-        return None
-    dmeta = fields.get(DESCRIBE_KEY)
-    jev = fields.get(vault_jev_rules.JEV_KEY)
-    if not (isinstance(dmeta, Mapping) and dmeta.get("path") == PROSE and feedable(jev)):
-        return None
-    desc = str(fields.get("description") or "")
-    if not desc.strip():
-        return None
-    F = facts(jev)
-    people = _resolve_people(jev, F, None, desc)
-    partner = people >= 2
-    tags, C = jev.get("tags") or {}, jev.get("C") or {}
-    folder = _primary_folder(
-        tags, str(jev.get("lane")), str(fields.get("penetration") or "none"),
-        _top(C, "outfit"), people,
-    )
-    if (fields.get("people_count") == people
-            and fields.get("partner_visible") is partner
-            and fields.get("primary_folder") == folder):
-        return None
-    updated = dict(fields)
-    updated["people_count"] = people
-    updated["partner_visible"] = partner
-    updated["primary_folder"] = folder
-    return updated
 
 
 NEG = re.compile(r"\b(no|not|n't|never|without|covered|covering|covers|cover|hidden|hides|hiding|obscur\w*|conceal\w*|block\w*|cropped|out of (the )?frame|under(neath)?|beneath|behind|through (the|her|a)|sheer|see-through|outline)\b", re.I)
@@ -451,12 +428,14 @@ def video_answer(parsed: Mapping[str, Any], jev: Mapping[str, Any]) -> dict[str,
     return _enforced(parsed, jev, video_facts(jev))
 
 
-def answered(path: str, parsed: Mapping[str, Any]) -> bool:
+def answered(path: str | None, parsed: Mapping[str, Any]) -> bool:
     if not isinstance(parsed, Mapping):
         return False
-    if path == PROSE:
-        return isinstance(parsed.get("description"), str) and bool(parsed["description"].strip())
-    return bool(parsed.get("description") or parsed.get("tags"))
+    desc = parsed.get("description")
+    if isinstance(desc, str) and desc.strip():
+        return True
+    tags = parsed.get("tags")
+    return path != PROSE and isinstance(tags, list) and any(isinstance(t, str) and t.strip() for t in tags)
 
 
 def garments(raw: Any) -> list[str]:
@@ -465,17 +444,26 @@ def garments(raw: Any) -> list[str]:
     return [s.strip()[:80] for s in raw if isinstance(s, str) and s.strip()][:12]
 
 
+_FINGERS_RE = re.compile(r"\bfinger\w*", re.I)
+
+
+def _partner_pen(q: dict[str, Any], people: int, parsed: Mapping[str, Any] | None, desc: str) -> None:
+    # "fingers" is only the solo default for Jev's implement-less penetration; with a partner it is a guess.
+    if (people >= 2 and q.get("penetration") == "fingers"
+            and str((parsed or {}).get("penetration") or "").strip().lower() != "fingers"
+            and not _FINGERS_RE.search(desc or "")):
+        q["penetration"] = "unclear"
+
+
 def prose_answer(parsed: Mapping[str, Any], jev: Mapping[str, Any]) -> dict[str, Any]:
     F = facts(jev); q = jev_struct(jev, F)
-    desc, _ = scrub(str((parsed or {}).get("description") or ""), q, F)
-    base = prose_fields(jev, F, q, parsed=parsed, desc=desc)
-    out = {**base, **q}
-    out["people_count"] = base["people_count"]
-    out["partner_visible"] = base["partner_visible"]
-    out["primary_folder"] = base["primary_folder"]
-    out["clothing_items"] = garments((parsed or {}).get("clothing_items"))
-    out["description"] = desc
-    return out
+    raw = str((parsed or {}).get("description") or "")
+    _partner_pen(q, _resolve_people(jev, F, parsed, raw), parsed, raw)
+    desc, _ = scrub(raw, q, F)
+    base = prose_fields(jev, F, q, parsed=parsed, desc=raw)
+    people = ("people_count", "partner_visible", "primary_folder")
+    return {**base, **{k: v for k, v in q.items() if k not in people},
+            "clothing_items": garments((parsed or {}).get("clothing_items")), "description": desc}
 
 
 def v6_answer(parsed: Mapping[str, Any], jev: Mapping[str, Any]) -> dict[str, Any]:
@@ -485,7 +473,12 @@ def v6_answer(parsed: Mapping[str, Any], jev: Mapping[str, Any]) -> dict[str, An
 def _enforced(parsed: Mapping[str, Any], jev: Mapping[str, Any], F: list[Fact]) -> dict[str, Any]:
     q = enforce(parsed, F)
     desc = (parsed or {}).get("description", "")
-    q["description"], _ = scrub(desc if isinstance(desc, str) else str(desc or ""), q, F)
+    desc = desc if isinstance(desc, str) else str(desc or "")
+    people = _resolve_people(jev, F, parsed, desc)
+    if people >= 2:
+        q["people_count"], q["partner_visible"] = people, True
+    _partner_pen(q, people, parsed, desc)
+    q["description"], _ = scrub(desc, q, F)
     r = vault_jev_flags.reading(jev)
     q.update({k: r[k] for k in LANE_FIELDS})
     return q

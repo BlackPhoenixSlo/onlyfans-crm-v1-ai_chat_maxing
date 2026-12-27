@@ -44,11 +44,9 @@ This module keeps the product row, the planning, and the wire — decide what to
 send (`plan_*`), then send it (`deliver`). Those halves are apart because the
 closer owes the fan his ANSWER before the priced box that answers it.
 
-⚠️ `avail` is un-BOUGHT, not un-sent (ticket 14). Keying on SENT would let one
-declined $59 offer permanently strip 11 items from the rung — the fan's own
-refusal exhausting his own shelf. And `ownership.owned_or_seen_media` is the
-WRONG reader here: its signal 2 marks a delivered offer's whole `media_ids` as
-owned, which under a whole-shelf item would silently delete the next sale.
+⚠️ `avail` is what he does not already HAVE — `ownership.seen_media`, the rule every
+vault lane shares (owner, 2026-12-26; it was un-BOUGHT until then, and re-offered
+him sets he had already been sent). An offer he declined is spent.
 
 ## Flags
 
@@ -60,20 +58,29 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Awaitable, Callable
+import re
+import zlib
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, replace
 from datetime import datetime
 
 from sqlalchemy import select
 
+import ownership
 import vault_pack_picker
 from db.engine import get_session
-from db.models import CATALOG_IS_SINGLE, CatalogItem, VaultItem, VaultSend
+from db.models import (
+    CATALOG_IS_SINGLE, AccountAiConfig, CatalogItem, Fan, Message, VaultItem, VaultSend,
+)
 
-from . import content_resolver, pack_bundle, pack_pricing
+from . import _vault_pool, content_resolver, pack_bundle, pack_pricing
 # The two outbound guards every OTHER lane already runs. This lane ran neither
 # until 2026-09-08; see the block in `_deliver` for why they belong at the wire.
-from ._common import apply_word_restriction, scan_offplatform
+from ._common import (
+    apply_word_restriction, clean_first_name, load_voice_blocks, scan_offplatform,
+)
+from ._funnel_routing import strip_html
+from .content_contract import is_generic_subject
 # Re-exported on purpose: `audit_pack` / `audit_ask` / `mirror_warning` are part
 # of this module's surface (the operator UI and the pack tests reach them through
 # it), and the import line is where a reader learns the rules moved out.
@@ -81,7 +88,7 @@ from .pack_audit import (  # noqa: F401
     audit_ask, audit_pack, mirror_warning, shelf_media,
 )
 from .pack_claim import (
-    Claim, ask_clause, compose_caption, needs_action,
+    FALLBACK_ACTION, Claim, ask_clause, clean_action, compose_caption, needs_action,
     product_description, render_clause, substitute_clause,
 )
 from .pack_pricing import (
@@ -117,7 +124,7 @@ PACK_LANGUAGES = frozenset({"en"})
 # string would be free to drift from the one the arithmetic actually returns.
 REFUSE_DISABLED = "pack_disabled"
 REFUSE_NO_SHELF = "no_shelf"
-REFUSE_TOO_THIN = pack_pricing.REFUSE_TOO_THIN   # fewer than min_items un-bought
+REFUSE_TOO_THIN = pack_pricing.REFUSE_TOO_THIN   # fewer than min_items he has not had
 REFUSE_AUDIT = "audit_failed"
 REFUSE_LANGUAGE = "unsupported_language"
 REFUSE_NO_PRICE = pack_pricing.REFUSE_NO_PRICE
@@ -155,6 +162,8 @@ class PackPlan:
     # This send is NOT what he asked for. The claim frames it as her own version
     # instead of promising his noun, and `audit_ask` gets a fourth rule.
     substitute: bool = False
+    # The thing asked for or talked about that is NOT in here, for the chat beside it.
+    missing: str = ""
 
     @property
     def ok(self) -> bool:
@@ -385,7 +394,8 @@ async def _price_and_compose(account_id: str, fan_id: int, avail_ids: list[int],
                              item: CatalogItem, cfg: dict,
                              empty: PackPlan, *,
                              min_items: int = MIN_ITEMS,
-                             desired_count: int | None = None) -> _Priced:
+                             desired_count: int | None = None,
+                             first: Collection[int] = ()) -> _Priced:
     """Quote the fan, then fill the quote with content. Identical for every source.
 
     🚨 This is the half `plan_ask` used to COPY from `plan_pack`. Ten of the two
@@ -401,7 +411,8 @@ async def _price_and_compose(account_id: str, fan_id: int, avail_ids: list[int],
     returns.
     """
     pack = await negotiate_pack(account_id, fan_id, item, avail_ids, cfg,
-                                min_items=min_items, desired_count=desired_count)
+                                min_items=min_items, desired_count=desired_count,
+                                first=first)
     if pack.refusal == REFUSE_NO_PRICE:
         return _Priced([], 0, 0, item.id,
                        replace(empty, item_id=item.id, refusal=REFUSE_NO_PRICE))
@@ -413,7 +424,8 @@ async def _price_and_compose(account_id: str, fan_id: int, avail_ids: list[int],
 
 
 async def _available(account_id: str, fan_id: int, media_ids: list[int], *,
-                     company: bool, media_kind: str | None = None) -> list[int]:
+                     pool: _vault_pool.VaultPool, company: bool,
+                     media_kind: str | None = None) -> list[int]:
     """The house rules every source obeys, in the order they must run.
 
     LIVENESS and KIND come off the same mirror row and are read together, first:
@@ -421,11 +433,15 @@ async def _available(account_id: str, fan_id: int, media_ids: list[int], *,
     dropped here rather than left to veto the whole send (`_live_of_kind`). SOLO
     is applied even to a curated shelf, because an operator who filed a photo
     under `feet` said nothing about who else was in it. TIER is last because it
-    ORDERS rather than excludes — see `rank_by_tier`.
+    ORDERS rather than excludes — see `rank_by_tier`. `_vault_pool` holds what a
+    price may carry at all, and what already sold leads inside each tier half.
     """
     media_ids = await _live_of_kind(account_id, media_ids, media_kind)
     if not company:
         media_ids = await content_resolver.solo_only(account_id, media_ids)
+    ok = {i.media_id for i in pool.sellable(company=company)}
+    sold = pool.sold
+    media_ids = sorted((m for m in media_ids if m in ok), key=lambda m: m not in sold)
     _cap, max_tier = await spend_bounds(account_id, fan_id)
     return await rank_by_tier(account_id, media_ids, max_tier)
 
@@ -433,7 +449,8 @@ async def _available(account_id: str, fan_id: int, media_ids: list[int], *,
 async def plan_pack(account_id: str, fan_id: int, category: str, rung: str, *,
                     cfg: dict | None = None,
                     media_kind: str | None = None,
-                    company: bool = False) -> PackPlan:
+                    company: bool = False,
+                    tiers: _vault_pool.Tiers = (None, None)) -> PackPlan:
     """Everything a send needs, or a typed refusal. Sends nothing.
 
     Deliberately separable from `send_pack` so the operator can dry-run the whole
@@ -454,24 +471,33 @@ async def plan_pack(account_id: str, fan_id: int, category: str, rung: str, *,
     shelf = await shelf_media(account_id, category, rung)
     if not shelf:
         return replace(empty, refusal=REFUSE_NO_SHELF)
-    bought = await _bought_media(account_id, fan_id)
+    seen = await ownership.seen_media(account_id, fan_id)
+    pool = await _vault_pool.load_pool(account_id)
+    unsellable = pool.unsellable(company=company, tiers=tiers)
     avail_ids = await _available(account_id, fan_id,
-                                 [m for m in shelf if m not in bought],
-                                 company=company, media_kind=media_kind)
+                                 [m for m in shelf if m not in seen | unsellable],
+                                 pool=pool, company=company, media_kind=media_kind)
     if len(avail_ids) < MIN_ITEMS:
+        _vault_pool.log_dry(account_id, fan_id, "pack", f"{len(avail_ids)} on shelf")
         return replace(empty, refusal=REFUSE_TOO_THIN,
-                       detail=f"{len(avail_ids)} un-bought")
+                       detail=f"{len(avail_ids)} unseen")
 
     item = await ensure_pack_item(account_id, category, rung)
-    priced = await _price_and_compose(account_id, fan_id, avail_ids, item, cfg, empty)
+    priced = await _price_and_compose(account_id, fan_id, avail_ids, item, cfg, empty,
+                                      first=pool.sold)
     if priced.refusal is not None:
         return priced.refusal
 
     tease = await shelf_media(account_id, category, "tease")
-    previews = [m for m in tease if m not in priced.media][:PREVIEW_MAX]
-    # Previews ride FREE inside the send and are never stamped owned, so they may
-    # repeat across sends. `previews ⊆ media` is what the audit's rule 1 wants, so
-    # they join the attached set while staying out of the paid count.
+    _cap, max_tier = await spend_bounds(account_id, fan_id)
+    # A floor he set ("nudes only") is about what he PAYS for; a tease sits under it.
+    free = {i.media_id for i in await _vault_pool.paid_pool(
+        account_id, fan_id, max_tier=max_tier, seen=seen, company=company)
+        } - pool.off_tier((None, tiers[1]))
+    previews = [m for m in tease if m in free and m not in priced.media][:PREVIEW_MAX]
+    # Previews ride FREE inside the send and are never stamped owned. `previews ⊆
+    # media` is what the audit's rule 1 wants, so they join the attached set while
+    # staying out of the paid count.
     claim = render_clause(category, rung,
                           await _kind_list(account_id, priced.media))
     warn = await mirror_warning(account_id)
@@ -484,6 +510,7 @@ async def plan_pack(account_id: str, fan_id: int, category: str, rung: str, *,
                     account_id, fan_id, category, rung, "; ".join(bad))
         return replace(empty, item_id=item.id, price_cents=priced.price_cents,
                        claim=claim, refusal=REFUSE_AUDIT, detail="; ".join(bad))
+    _vault_pool.log_fallback(account_id, fan_id, "pack", priced.media, pool.sold)
     return PackPlan(str(account_id), int(fan_id), category, rung, item.id,
                     priced.media, previews, priced.price_cents, claim,
                     value_cents=priced.value_cents)
@@ -563,48 +590,11 @@ async def ensure_ask_item(account_id: str, *,
         return row
 
 
-@dataclass(frozen=True)
-class _AskEnding:
-    """The two ways an ask ends, and everything that differs between them.
-
-    🚨 These three facts ALWAYS move together — a substitute needs a lower floor
-    (the closest thing she owns is often a single clip), a framing clause, and
-    the audit rule that checks the frame survived. Carrying them as three
-    separate arguments is how `plan_ask` came to be a copy of `plan_pack` with
-    ten of fourteen steps byte-identical; carrying them as one value is why
-    there is now a single planner instead of two.
-
-    There is deliberately no "may describe the media" field: both clauses take
-    the phrase and `pack_claim.needs_action` decides from the SUBJECT whether
-    one is worth fetching, so a fourth flag here would have been `True` in both
-    endings — a constant wearing the costume of a choice.
-    """
-    min_items: int
-    clause: Callable[[list[str], str | None, str], Claim]
-    caption_as_substitute: bool
-    keep_subject: bool
-
-    @property
-    def is_substitute(self) -> bool:
-        return self.min_items == 1
-
-
 # `MIN_ITEMS` (3) exists to stop a lot of money buying few items — the shape
 # that got an account deleted — and it still binds a real ask. A substitute is
 # not a pack, though: it is the one honest clip she has, and refusing to send it
 # under a pack's floor is how this lane goes quiet again.
-_FITS = _AskEnding(
-    min_items=MIN_ITEMS, clause=ask_clause,
-    caption_as_substitute=False, keep_subject=True,
-)
-_SUBSTITUTE = _AskEnding(
-    min_items=1, clause=substitute_clause,
-    caption_as_substitute=True, keep_subject=True,
-)
-_SUBSTITUTE_PLAIN = _AskEnding(
-    min_items=1, clause=ask_clause,
-    caption_as_substitute=False, keep_subject=False,
-)
+SUBSTITUTE_MIN_ITEMS = 1
 
 
 async def _kind_list(account_id: str, media: list[int]) -> list[str]:
@@ -619,8 +609,7 @@ async def _kind_list(account_id: str, media: list[int]) -> list[str]:
 
 
 async def _ask_claim(account_id: str, fan_id: int, media: list[int], *,
-                     subject: str | None, substitute: bool,
-                     clause: Callable[[list[str], str | None, str], Claim]) -> Claim:
+                     subject: str | None, substitute: bool = False) -> Claim:
     """The caption for a DECIDED slice — and the one place a model-written
     phrase is allowed into one.
 
@@ -638,67 +627,132 @@ async def _ask_claim(account_id: str, fan_id: int, media: list[int], *,
     """
     action = ""
     if needs_action(subject, substitute):
-        action = await content_resolver.action_phrase(account_id, fan_id, media)
-    return clause(await _kind_list(account_id, media), subject, action)
+        # A bare "3 pics" sells nothing and says nothing.
+        action = clean_action(await content_resolver.action_phrase(
+            account_id, fan_id, media)) or FALLBACK_ACTION
+    kinds = await _kind_list(account_id, media)
+    if substitute:
+        return substitute_clause(kinds, subject, action,
+                                 await _address(account_id, fan_id, media))
+    return ask_clause(kinds, subject, action)
+
+
+async def _address(account_id: str, fan_id: int, media: list[int]) -> str:
+    """What a substitute's opener calls him: his name in 2 of 6, a pet name in 3,
+    nothing in 1. Drawn from (fan, media), so a preview and its send agree, and
+    never a word his last pack caption already used. "papi" joins the pet names
+    only where her own persona says it."""
+    async with get_session() as s:
+        fan = await s.get(Fan, (str(account_id), int(fan_id)))
+        ai = await s.get(AccountAiConfig, str(account_id))
+        last = (await s.execute(
+            select(Message.body).where(
+                Message.account_id == str(account_id), Message.fan_id == int(fan_id),
+                Message.automation_kind == PACK_ATTR_KIND)
+            .order_by(Message.created_at.desc()).limit(1))).scalar()
+    used = set(re.findall(r"[^\W\d_]+", strip_html(str(last or "")).lower()))
+    draw = zlib.crc32(f"{fan_id}:{sorted(media)}".encode())
+    slot, turn = draw % 6, draw // 6
+    name = clean_first_name(fan)
+    # A handle is one lowercase or camel-cased run; a name is typed like a name.
+    if slot < 2 and name == name.capitalize() and name.lower() not in used | {""}:
+        return name.lower()
+    if slot == 5:
+        return ""
+    pets = list((await load_voice_blocks(account_id)).pet_names)
+    if re.search(r"\bpapi\b", (ai.persona if ai else "") or "", re.I):
+        pets.append("papi")
+    pets = [p for p in pets if p not in used]
+    return pets[turn % len(pets)] if pets else ""
+
+
+def _owes_a_hedge(contract: content_resolver.Contract, kinds: list[str]) -> bool:
+    """Did he ask for something specific that this set is missing?
+
+    A kind counts: "send me a video" names no content, and photos are still not
+    what he asked for.
+    """
+    if not contract.own_ask:
+        return False
+    want = contract.media_kind
+    return (contract.custom_request or not is_generic_subject(contract.subject)
+            or bool(want) and want not in kinds)
 
 
 async def _plan_ask_from(account_id: str, fan_id: int,
                          contract: content_resolver.Contract,
                          media_ids: list[int], cfg: dict, empty: PackPlan,
-                         ending: _AskEnding, *,
+                         *, fits: bool,
+                         pool: _vault_pool.VaultPool,
                          item_tag: str = ASK_ITEM_TAG,
-                         bought: set[int] | None = None,
+                         seen: set[int],
                          rejected_ids: tuple[int, ...] = ()) -> PackPlan:
     """Price and caption resolved ids. The one spine both endings ride.
 
     `media_kind` is not passed to `_available`: the resolver has already
     enforced it as part of the contract.
 
+    `fits` is False when these are the nearest thing rather than the thing. That
+    lowers the floor and takes his noun out of the caption, and the caption says
+    "i dont have that" only when he is owed it (`_owes_a_hedge`).
+
     `item_tag` only picks WHICH catalog row carries the attribution — see
     `ensure_ask_item`. Nothing else about the plan differs by lane, which is
     exactly why it is one parameter and not a second planner.
     """
-    avail_ids = await _available(account_id, fan_id, media_ids,
-                                 company=contract.company)
-    bought_set = bought if bought is not None else await _bought_media(account_id, fan_id)
+    barred = pool.unsellable(company=contract.company, tiers=contract.tiers)
+    avail_ids = await _available(account_id, fan_id,
+                                 [m for m in media_ids if m not in seen | barred],
+                                 pool=pool, company=contract.company)
     avail_ids, desired_count, eff_min = await pack_bundle.compose_bundle(
-        account_id, fan_id, contract, avail_ids, bought_set, cfg,
-        base_min_items=ending.min_items,
-        is_substitute=ending.is_substitute,
-        rejected_ids=rejected_ids,
+        account_id, contract, avail_ids, seen, cfg,
+        base_min_items=MIN_ITEMS if fits else SUBSTITUTE_MIN_ITEMS,
+        is_substitute=not fits,
+        rejected_ids=barred.union(rejected_ids),
+        first=pool.sold,
     )
     if len(avail_ids) < eff_min:
+        _vault_pool.log_dry(account_id, fan_id, item_tag, f"{len(avail_ids)} matched")
         return replace(empty, refusal=REFUSE_TOO_THIN,
-                       detail=f"{len(avail_ids)} un-bought")
+                       detail=f"{len(avail_ids)} unseen")
 
     item = await ensure_ask_item(account_id, tag=item_tag)
     priced = await _price_and_compose(account_id, fan_id, avail_ids, item, cfg,
                                       empty, min_items=eff_min,
-                                      desired_count=desired_count)
+                                      desired_count=desired_count,
+                                      first=pool.sold)
     if priced.refusal is not None:
         return priced.refusal
 
-    claim_subject = contract.subject if ending.keep_subject else None
+    hedge = (not fits and _nearest_mode(cfg) == "note"
+             and _owes_a_hedge(contract, await _kind_list(account_id, priced.media)))
     claim = await _ask_claim(account_id, fan_id, priced.media,
-                             subject=claim_subject,
-                             substitute=ending.caption_as_substitute,
-                             clause=ending.clause)
+                             subject=contract.subject if fits else None,
+                             substitute=hedge)
     # ⚠️ No previews. `plan_pack` draws them from the `tease` rung, and a
     # vault-wide ask has no rung to draw from. Attaching an arbitrary vault item
     # as a free preview would give away payoff — audit rule 3, in spirit. The
     # cost is that he sees OF's own blur instead of a chosen frame, which is
     # worth revisiting once there is a tease shelf per subject.
     bad = await audit_ask(account_id, priced.media, claim, contract.company,
-                          substitute=ending.caption_as_substitute)
+                          substitute=hedge)
     if bad:
         log.warning("ask audit REFUSED account=%s fan=%s substitute=%s: %s",
-                    account_id, fan_id, ending.caption_as_substitute, "; ".join(bad))
+                    account_id, fan_id, hedge, "; ".join(bad))
         return replace(empty, item_id=item.id, price_cents=priced.price_cents,
                        claim=claim, refusal=REFUSE_AUDIT, detail="; ".join(bad))
+    _vault_pool.log_fallback(account_id, fan_id, item_tag, priced.media, pool.sold)
     return PackPlan(str(account_id), int(fan_id), ASK_CATEGORY, "", item.id,
                     priced.media, [], priced.price_cents, claim,
                     value_cents=priced.value_cents,
-                    substitute=ending.caption_as_substitute)
+                    substitute=hedge,
+                    missing="" if fits else
+                    str((contract.own_ask and contract.quote) or contract.subject or "")[:120])
+
+
+def _nearest_mode(cfg: dict) -> str:
+    mode = str(cfg.get("sell_nearest") or "note").strip().lower()
+    return mode if mode in SELL_NEAREST_MODES else "note"
 
 
 async def plan_ask(account_id: str, fan_id: int,
@@ -713,7 +767,7 @@ async def plan_ask(account_id: str, fan_id: int,
     made.
 
     Two endings, one spine. Either the resolver found what he asked for, or it
-    found the nearest thing and the caption says so.
+    found the nearest thing and the caption never claims otherwise.
     """
     cfg = cfg or {}
     empty = PackPlan(str(account_id), int(fan_id), ASK_CATEGORY, "", None,
@@ -722,16 +776,18 @@ async def plan_ask(account_id: str, fan_id: int,
     if stop is not None:
         return stop
 
-    bought = await _bought_media(account_id, fan_id)
+    seen = await ownership.seen_media(account_id, fan_id)
+    pool = await _vault_pool.load_pool(account_id)
+    out = seen | pool.unsellable(company=contract.company, tiers=contract.tiers)
     # MAX_ITEMS wide: the resolver ranks, and composition decides how much of
     # that ranking the price actually buys.
     res = await content_resolver.resolve(
-        str(account_id), int(fan_id), count=MAX_ITEMS, seen=bought,
-        contract=contract, require_curated=False, cfg=cfg)
+        str(account_id), int(fan_id), count=MAX_ITEMS, seen=out,
+        contract=contract, require_curated=False, cfg=cfg, first=pool.sold)
     if res.ok:
         return await _plan_ask_from(account_id, fan_id, contract,
-                                    res.media_ids, cfg, empty, _FITS,
-                                    item_tag=item_tag, bought=bought,
+                                    res.media_ids, cfg, empty, fits=True,
+                                    pool=pool, item_tag=item_tag, seen=seen,
                                     rejected_ids=res.rejected_ids)
 
     # 🚨 "i don't have that, but this is close" — the 2026-08-11 operator ruling,
@@ -756,22 +812,22 @@ async def plan_ask(account_id: str, fan_id: int,
     # his OnlyFans account, and wrote "Goodbye, you stupid liar." For an exclusive
     # promise a substitute is not a recovery, it is a second deception, so a strict
     # ask still fails closed and the caller says something instead of sending it.
-    nearest_mode = str(cfg.get("sell_nearest") or "note").strip().lower()
-    if nearest_mode not in SELL_NEAREST_MODES:
-        nearest_mode = "note"
+    nearest_mode = _nearest_mode(cfg)
     if contract.strict or nearest_mode == "off":
         return replace(empty, refusal=REFUSE_RESOLVER, detail=res.refusal or "")
     alts = res.alternatives or await content_resolver.last_resort(
-        str(account_id), int(fan_id), seen=bought, count=MAX_ITEMS)
+        str(account_id), int(fan_id), seen=out, count=MAX_ITEMS, first=pool.sold)
     if not alts:
+        _vault_pool.log_dry(account_id, fan_id, item_tag, res.refusal or "")
         return replace(empty, refusal=REFUSE_RESOLVER, detail=res.refusal or "")
-    sub_ending = _SUBSTITUTE_PLAIN if nearest_mode == "plain" else _SUBSTITUTE
-    log.info("substitute for %r account=%s fan=%s mode=%s (%s, %s from last_resort)",
-             contract.subject, account_id, fan_id, nearest_mode, res.refusal,
+    log.info("substitute for %r account=%s fan=%s mode=%s own_ask=%s "
+             "(%s, %s from last_resort)",
+             contract.subject, account_id, fan_id, nearest_mode, contract.own_ask,
+             res.refusal,
              "0" if res.alternatives else len(alts))
     return await _plan_ask_from(account_id, fan_id, contract,
-                                alts, cfg, empty, sub_ending,
-                                item_tag=item_tag, bought=bought,
+                                alts, cfg, empty, fits=False,
+                                pool=pool, item_tag=item_tag, seen=seen,
                                 rejected_ids=res.rejected_ids)
 
 
@@ -829,12 +885,13 @@ async def deliver(client, d: Delivery, *, voice_line: str | None = None,
 async def plan_pack_delivery(account_id: str, fan_id: int, category: str,
                              rung: str, *, cfg: dict | None = None,
                              company: bool = False,
-                             media_kind: str | None = None
+                             media_kind: str | None = None,
+                             tiers: _vault_pool.Tiers = (None, None)
                              ) -> tuple[Delivery | None, dict]:
     """Decide a curated-rung pack. `(delivery, refusal)` — exactly one is truthy."""
     cfg = cfg or {}
     plan = await plan_pack(account_id, fan_id, category, rung, cfg=cfg,
-                           company=company, media_kind=media_kind)
+                           company=company, media_kind=media_kind, tiers=tiers)
     if not plan.ok:
         log.info("pack refused account=%s fan=%s %s-%s: %s %s",
                  account_id, fan_id, category, rung, plan.refusal, plan.detail)
@@ -1123,7 +1180,8 @@ async def plan_on_ask(account_id: str, fan_id: int, *,
 
     d, refused = await plan_pack_delivery(account_id, fan_id, category, rung,
                                           cfg=cfg, company=contract.company,
-                                          media_kind=contract.media_kind)
+                                          media_kind=contract.media_kind,
+                                          tiers=contract.tiers)
     # He asked for the product rung and it is spent — try the ladder rung, but
     # only if he has already bought from this category.
     if (d is None and refused.get("reason") == REFUSE_TOO_THIN
@@ -1131,7 +1189,8 @@ async def plan_on_ask(account_id: str, fan_id: int, *,
             and await _has_bought_from(account_id, fan_id, category)):
         d, refused = await plan_pack_delivery(
             account_id, fan_id, category, LADDER_RUNG, cfg=cfg,
-            company=contract.company, media_kind=contract.media_kind)
+            company=contract.company, media_kind=contract.media_kind,
+            tiers=contract.tiers)
     # The shelf cannot serve him, but he still asked: go to the whole vault,
     # same as a subject no category maps. Brakes never fall through.
     if d is None and refused.get("reason") in _SHELF_CANNOT_SERVE:

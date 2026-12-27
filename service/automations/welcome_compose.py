@@ -29,7 +29,7 @@ import json
 import logging
 import re
 from datetime import datetime, timedelta
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 
 from sqlalchemy import select
 
@@ -38,6 +38,7 @@ from . import rhythm  # tz_hours_for — THE clock (fixed offset first, zone as 
 from ._common import (apply_word_restriction, bool_knob, load_voice_blocks,
                       load_strip_emojis, name_token, resolve_fan_name,
                       resolve_model, strip_emojis)
+from ._pools import int_list
 from .pacing import (ROLE_GAP as _ROLE_GAP, ROLE_OPENER as _ROLE_OPENER,
                      ROLE_TAIL as _ROLE_TAIL)
 from db.engine import get_session
@@ -333,7 +334,7 @@ def _greet_token(sub: dict, voice: str = "her") -> str:
     🚨 A bare id used to mint 'fan #4471223' here, and the caller is
     `_local_greeting`, which alliterates whatever it is handed AS A NAME. The
     first thing 59 real subscribers ever read — the most recent on 2026-08-21 —
-    was "Hey F-F-F-Flirty fan #521599677 ! !!". The docstring's own rule ("a bare
+    was "Hey F-F-F-Flirty fan #FAN_ID ! !!". The docstring's own rule ("a bare
     id is an id, not a name") was right and the branch contradicted it: an id is
     not a word, so it belongs on the nameless path with every other handle we
     cannot say out loud, not in a template built to say a name.
@@ -507,7 +508,7 @@ async def _restyle_activity(
 _IMAGE_FOLDER_NAMES = ("bot", "welcome script", "welcome")
 
 
-def _bot_folder_media_id(client, hour: int) -> int | None:
+def _bot_folder_media_id(client, hour: int, denied: Collection[int]) -> int | None:
     """Pick a time-of-day vault photo (id at _photo_index(hour), clamped) from the
     first folder in `_IMAGE_FOLDER_NAMES` that exists and has photos. Best-effort:
     any failure / no named folder with photos → None (send text). Shared rule with
@@ -535,14 +536,10 @@ def _bot_folder_media_id(client, hour: int) -> int | None:
             log.debug("send_welcome vault_media failed folder=%s", folder_id, exc_info=True)
             continue
         items = media.get("list") if isinstance(media, dict) else media
-        items = [it for it in (items or []) if isinstance(it, dict) and it.get("id")]
-        if not items:
-            continue
-        idx = min(_photo_index(hour), len(items) - 1)
-        try:
-            return int(items[idx]["id"])
-        except (TypeError, ValueError, KeyError):
-            continue
+        ids = [i for i in int_list([it.get("id") for it in (items or [])
+                                    if isinstance(it, dict)]) if i and i not in denied]
+        if ids:
+            return ids[min(_photo_index(hour), len(ids) - 1)]
     return None
 
 

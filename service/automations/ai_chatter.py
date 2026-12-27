@@ -89,7 +89,7 @@ from db.models import (
 )
 from llm_client import LLMCapExceeded
 from . import _daylog  # what SHE did today — the creator-side twin of recent_events
-from . import (_ghost, _instant_hours, _stepout, cat_stickers, pacing, rhythm,
+from . import (_ghost, _instant_hours, _reaction, _stepout, cat_stickers, pacing, rhythm,
                script_packs, upsell)
 # The reply-volume leash — both gates, the spend rules that lift them, and the
 # verdict ledger. Re-exported under these names because `fans.py` (the status
@@ -125,7 +125,7 @@ from . import _ppv_caption  # the PPV caption prompt, over the media AND the man
 from . import sell_lane  # THE gate every priced send passes through (all engines)
 from . import _jev_ask
 from . import _sell_signal  # the model's own "he asked to buy" line (shadow)
-from . import pack_bundle
+from . import _vault_pool, pack_bundle
 from . import vault_meaning
 # ppv_send owns the ONE price authority (`price_bounds`); ownership.py owns
 # the ONE ownership check (`owned_or_seen_media`, keyed on MEDIA — a fan who
@@ -1313,7 +1313,7 @@ class _Cand:
         "last_in_mid", "turn", "pic_back_at", "last_bcast_idx", "splices",
         "answered_after_in",
         # ── decisions this sweep made ───────────────────────────────────
-        "reply_start", "instant",
+        "reply_start", "instant", "reaction",
     )
 
     def __init__(self, fan_id: int):
@@ -1392,6 +1392,8 @@ class _Cand:
         # Its own field because a "bound" turn can be instant too: the picture still
         # was bubble 0, and the words after it still follow at once.
         self.instant = False
+        # The `_reaction` label when this turn is his reaction, not his words.
+        self.reaction: str | None = None
         # HIS first message on this thread — the warm-up clock. Deliberately not
         # `first_at` (the oldest row of ANY direction): that is our own welcome, and
         # the conversation does not start until he answers it.
@@ -2721,10 +2723,13 @@ async def _offerable_for_fan(account_id: str, fan_id: int,
         return {}
     seen = await _owned_or_seen_media(account_id, fan_id)
     hero = await _hero_media_map(account_id, items)
+    pool = await _vault_pool.load_pool(account_id)
+    unsellable = pool.unsellable()
 
     out: dict[int, CatalogItem] = {}
     for it in items:
-        if any(m in seen for m in hero[int(it.id)]):
+        banned = pool.denied if it.is_free_teaser else unsellable
+        if any(m in seen for m in hero[int(it.id)]) or not banned.isdisjoint(_item_media(it)):
             continue
         out[int(it.id)] = it
     return out
@@ -3562,13 +3567,19 @@ async def _deliver_unlocked(client, account_id: str, offer: ContentOffer,
 
 async def _send_free_bubble(client, account_id: str, fan_id: int, line: str,
                             *, typing_wpm: float, typing_indicator, now: datetime,
-                            hold: bool = True) -> int | None:
+                            hold: bool = True,
+                            look: "_instant_hours.LastLook | None" = None) -> int | None:
     """Send ONE free (unpriced) bubble with full attribution + reply bookkeeping,
     the way every deterministic-line path (soft-broke ack, companion ack, aftercare,
     post-buy bridge) must. Returns the OF message id, or None on any failure. Keeps
     those paths from diverging on attribution/typing/emit_live details."""
     line = apply_word_restriction(line)[:_REPLY_MAX_CHARS]
-    if hold:
+    if look is not None:
+        if await _instant_hours.hold(
+                account_id, fan_id, _instant_hours.typing_seconds(line), quiet_s=0.0,
+                typing_indicator=typing_indicator, look=look, wait=hold_with_typing):
+            return None
+    elif hold:
         await hold_with_typing(account_id, fan_id,
                                typing_delay_seconds(line, typing_wpm),
                                typing_indicator=typing_indicator)
@@ -3849,6 +3860,8 @@ async def _maybe_discount_resend(client, account_id: str, cfg: dict,
     seen_cents = int(offer.price_cents or 0)
     if seen_cents <= upsell.OF_PRICE_FLOOR_CENTS:
         return False                       # nothing left to discount into
+    if not (await _vault_pool.load_pool(account_id)).unsellable().isdisjoint(media):
+        return False
 
     if not await ax.acquire_fan_lease(account_id, fan_id, _PURPOSE):
         return False                       # someone else owns the fan this cycle
@@ -4054,18 +4067,19 @@ _offers_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
 
 async def _resolve_open_offers(account_id: str, client, cfg: dict,
-                               *, dry_run: bool,
+                               *, dry_run: bool, allow_resend: bool,
                                only_fan_ids: set[int] | None = None) -> dict:
     """`_resolve_open_offers_locked`, one run at a time per account. An instant
     reply may overlap the sweep, and two watchers reading the same paid offer
     would deliver it twice."""
     async with _offers_locks[str(account_id)]:
         return await _resolve_open_offers_locked(
-            account_id, client, cfg, dry_run=dry_run, only_fan_ids=only_fan_ids)
+            account_id, client, cfg, dry_run=dry_run, only_fan_ids=only_fan_ids,
+            allow_resend=allow_resend)
 
 
 async def _resolve_open_offers_locked(account_id: str, client, cfg: dict,
-                                      *, dry_run: bool,
+                                      *, dry_run: bool, allow_resend: bool,
                                       only_fan_ids: set[int] | None = None) -> dict:
     """The unlock watcher — runs every tick BEFORE candidate filtering (a fan
     doesn't have to speak to unlock). Three signals, in cost order: tips since
@@ -4140,7 +4154,7 @@ async def _resolve_open_offers_locked(account_id: str, client, cfg: dict,
         if paid_by is None:
             # Still unpaid. Past RESEND_AFTER_M that earns ONE discounted resend —
             # unsend-first, then the ladder taps out (see _maybe_discount_resend).
-            if gate_on and not dry_run:
+            if gate_on and allow_resend and not dry_run:
                 try:
                     if await _maybe_discount_resend(client, account_id, cfg, offer, now):
                         stats["discount_resends"] += 1
@@ -4832,11 +4846,12 @@ async def _run_aftercare(account_id: str, payload: dict, cfg: dict) -> dict:
                 and await _session_paid_rungs(account_id, fan_id, now) >= 2):
             seen = await _seen_media(account_id, fan_id)
             owned = await _owned_or_seen_media(account_id, fan_id)
+            denied = await _vault_pool.denied_ids(account_id)
             items = await _load_catalog(account_id)
             for it in items:
                 media = _item_media(it)
                 if (media and not any(m in seen for m in media)
-                        and not (owned & set(media))):
+                        and not (owned & set(media)) and denied.isdisjoint(media)):
                     gift_media = media
                     break
         if gift_media:
@@ -6072,6 +6087,7 @@ def _build_messages(persona: str, f: Fan, c: _Cand, asked: set[str],
                     canon: Literal["keep", "hide", "show"] = "keep",
                     sell_signal: bool = False,
                     jev_hint: str = "",
+                    no_named_offer: bool = False,
                     style_on: bool = False,
                     nonnative_on: bool = False,
                     sell: _SellSurface = _NO_SELL,
@@ -6672,6 +6688,7 @@ def _build_messages(persona: str, f: Fan, c: _Cand, asked: set[str],
         + quote.tail
         + (f"\n\n{life_tip.strip()}" if life_tip else "")
         + (f"\n\n{jev_hint}" if jev_hint else "")
+        + (f"\n\n{sell_lane.NO_NAMED_OFFER}" if no_named_offer else "")
     )
     # Arm G. Every transform is off by default and each is a no-op when off, so this
     # call is byte-transparent until an account opts in. Applied HERE, on the
@@ -6823,6 +6840,34 @@ _NOTES_SPEAK_RE = re.compile(
     r"physique|build|torso|girth|grip|veins|shaft)\b", re.I)
 
 
+def _words_only(content: str | None) -> str:
+    """A re-draft may only rewrite WORDS: every protocol line is dropped."""
+    text, _ = _parse_offer_marker((content or "").strip())
+    text, _ = cat_stickers.parse_marker(text)
+    text, _ = _sell_signal.parse(text)
+    return text
+
+
+def _with_pack_note(msgs: list[dict], plan: "sell_lane.SellPlan") -> list[dict]:
+    """The same prompt, with the pack described at the end of the USER message."""
+    last = msgs[-1]
+    return msgs[:-1] + [
+        {**last, "content": f"{last['content']}\n\n{sell_lane.pack_note(plan)}"}]
+
+
+async def _redraft_beside_pack(msgs: list[dict], plan: "sell_lane.SellPlan", *,
+                               model: str, account_id: str, fan_id: int) -> str:
+    """Write the reply again, this time knowing what is sent with it.
+
+    A pack on HIS ask is only planned after the draft, because the draft carries the
+    model's own `SELL:` read that the lane needs. So a pack turn pays one more call;
+    a turn with no pack pays nothing. Raises what `llm_client.chat` raises."""
+    res = await llm_client.chat(
+        model=model, messages=_with_pack_note(msgs, plan), purpose=_PURPOSE,
+        account_id=account_id, fan_id=fan_id, temperature=_REPLY_TEMPERATURE)
+    return _words_only(res.content)
+
+
 async def _scored_or_re_asked(raw: str, msgs: list[dict], *, model: str,
                               account_id: str, fan_id: int) -> tuple[str, bool, bool]:
     """(the reply to send, a re-ask was PAID FOR, the re-ask RESCUED it).
@@ -6879,9 +6924,7 @@ async def _scored_or_re_asked(raw: str, msgs: list[dict], *, model: str,
         fan_id=fan_id,
         temperature=_REPLY_TEMPERATURE,
     )
-    retry, _ = _parse_offer_marker((res.content or "").strip())
-    retry, _ = cat_stickers.parse_marker(retry)
-    retry, _ = _sell_signal.parse(retry)
+    retry = _words_only(res.content)
     if _RATING_SCORE_RE.search(retry) and not (scored and _NOTES_SPEAK_RE.search(retry)):
         return retry, True, True
     return raw, True, False
@@ -6935,20 +6978,9 @@ async def _bot_dare_mark(account_id: str, fan_id: int) -> None:
                         {"at": datetime.utcnow().isoformat()})
 
 
-_MSG_REACTION_KEY = "_msg_reaction"
-_REACTION_MAX_AGE = timedelta(hours=48)
-_REACTION_LABELS: dict[str, str] = {
-    "like": "[he liked your last message ❤️]",
-    "heart_eyes": "[he reacted 😍 to your last message]",
-    "thumb_up": "[he reacted 👍 to your last message]",
-    "tongue": "[he reacted 😛 to your last message]",
-    "wow": "[he reacted 😮 to your last message]",
-}
-
-
 def _pending_reaction(f: Fan | None, c: _Cand,
                       now: datetime) -> tuple[datetime, str] | None:
-    st = fan_state(f, _MSG_REACTION_KEY)
+    st = _reaction.read(f)
     msg_id = st.get("msg_id")
     raw_at = st.get("at")
     reactions = st.get("reactions")
@@ -6959,15 +6991,17 @@ def _pending_reaction(f: Fan | None, c: _Cand,
         after_out_id = int(st.get("after_out_id") or msg_id)
     except (TypeError, ValueError):
         return None
-    if now - react_at > _REACTION_MAX_AGE:
+    if now - react_at > _reaction.MAX_AGE:
         return None
+    if st.get("attempted_at"):
+        return None   # one paid draft per reaction, sent or dropped; a new one rewrites the row
     if any(d == "out" and mid > after_out_id for (d, _), mid in zip(c.messages, c.msg_ids)):
         return None
     if c.last_out_at is not None and c.last_out_at >= react_at:
         return None
     if c.last_in_at is not None and c.last_in_at >= react_at:
         return None
-    label = _REACTION_LABELS.get(str(reactions[0]).strip().lower())
+    label = _reaction.LABELS.get(str(reactions[0]).strip().lower())
     return (react_at, label) if label else None
 
 
@@ -7026,6 +7060,8 @@ class _SelectionInputs:
     sla_s: int
     stepout: "_stepout.Config"
     takeover: bool
+    # A gather-close PPV is the sweep's: an instant run has no last look for it.
+    instant_run: bool
     # ── instant reply hours: None when the account has none ─────────────
     hours: "_instant_hours.InstantHours | None" = None
     instant_tried: "dict[int, datetime]" = dataclasses.field(default_factory=dict)
@@ -7124,8 +7160,31 @@ async def _select_candidates(inp: _SelectionInputs) -> "tuple[list[_Cand], Count
         # in the send loop as the LAST fan's answer). Every site that used to
         # re-derive "rhythm on, not a resume, not bound" reads the one name.
         bound = c.pic_back_at is not None and now - c.pic_back_at <= _BUBBLE_WINDOW
-        c.instant = (inp.hours is not None
-                     and (c.last_dir == "in" or fan_id in turn_handoff_ids)
+        # send_welcome's handoff (§C3): when its own welcome bubble is WHY we
+        # spoke last, the candidate is REWRITTEN to the truth the job asserts —
+        # he spoke last, and these are his WORDS. Asked regardless of
+        # `last_dir`: a newer wordless row (an undescribed photo) already makes
+        # it his turn, but `last_body` is then `''` or our own `[he sent: …]`,
+        # and every intent detector downstream would parse that instead of the
+        # words he was talked over on. A fan a human or another automation
+        # answered in the meantime is not admitted (`TurnHandoff.admit`).
+        # Settled BEFORE the instant verdict and the rhythm gate: both read the
+        # turn this rewrite decides. Counted (or skipped) further down.
+        f = fans.get(fan_id)
+        his_words = c.turn.admit(fan_id, turn_handoff_ids)
+        rx = (_pending_reaction(f, c, now)
+              if his_words is None and c.last_dir != "in" else None)
+        if his_words is not None:
+            c.last_dir, c.last_body = "in", his_words
+        elif rx is not None:
+            react_at, c.reaction = rx
+            c.last_dir = "in"
+            c.last_in_at = react_at
+            c.last_body = c.reaction
+            c.last_in_text = ""
+            c.add_message("in", c.reaction, 0, react_at)
+            c.answered_after_in.clear()
+        c.instant = (inp.hours is not None and c.last_dir == "in"
                      and inp.hours.covers(c.last_in_at, now,
                                           grace_s=sla_s if mode == "backup" else 0,
                                           tried_at=inp.instant_tried.get(fan_id)))
@@ -7197,33 +7256,13 @@ async def _select_candidates(inp: _SelectionInputs) -> "tuple[list[_Cand], Count
                     _rs.wake_at = None
                     if fresh_inbound:
                         _rs.deferrals = 0
-        # send_welcome's handoff (§C3): when its own welcome bubble is WHY we
-        # spoke last, the candidate is REWRITTEN to the truth the job asserts —
-        # he spoke last, and these are his WORDS. Asked regardless of
-        # `last_dir`: a newer wordless row (an undescribed photo) already makes
-        # it his turn, but `last_body` is then `''` or our own `[he sent: …]`,
-        # and every intent detector downstream would parse that instead of the
-        # words he was talked over on. A fan a human or another automation
-        # answered in the meantime is not admitted (`TurnHandoff.admit`).
-        f = fans.get(fan_id)
-        his_words = c.turn.admit(fan_id, turn_handoff_ids)
         if his_words is not None:
-            c.last_dir, c.last_body = "in", his_words
             sel["turn_handoffs"] += 1
+        elif rx is not None:
+            sel["reaction_turns"] += 1
         elif c.last_dir != "in":
-            rx = _pending_reaction(f, c, now)
-            if rx is not None:
-                react_at, react_line = rx
-                c.last_dir = "in"
-                c.last_in_at = react_at
-                c.last_body = react_line
-                c.last_in_text = ""
-                c.add_message("in", react_line, 0, react_at)
-                c.answered_after_in.clear()
-                sel["reaction_turns"] += 1
-            else:
-                sel["skipped_not_turn"] += 1
-                continue
+            sel["skipped_not_turn"] += 1
+            continue
         # THE LAST LOOK, ASKED HERE WHERE IT COSTS NOTHING. `_thread_moved_on`
         # asks this again at the wire and is still the authority — it sees rows
         # that land while we draft, which this snapshot cannot. What it must not
@@ -7263,7 +7302,7 @@ async def _select_candidates(inp: _SelectionInputs) -> "tuple[list[_Cand], Count
             # bought content, so he is welcome_chatter_for_info's to work and profile until he does.
             if fan_id not in seller_fans:
                 sel["skipped_not_payer"] += 1
-                if await _rescue_gather_close(
+                if not inp.instant_run and await _rescue_gather_close(
                         client, cfg, account_id, fan_id, f,
                         skip_reasons.get(fan_id), c.last_body or "", now,
                         dry_run=dry_run):
@@ -7336,6 +7375,15 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                                               _HISTORY_TAIL)
 
     cfg = await _load_config(account_id)
+    instant_run = _instant_hours.is_instant_run(payload)
+    # The vault sell lane — the ONE gate every priced pack passes, closer included.
+    # Built off the config this run already loaded (no second read), and it carries
+    # the tally that used to be two locals. `permission_key` is None because the
+    # closer's permission to sell IS `pack_on_ask_enabled`; the per-engine keys
+    # exist only for the engines that were never sellers. Built this early because
+    # `instant_brake` also closes the priced paths that run before the sweep.
+    lane = await sell_lane.for_run(account_id, engine=_PURPOSE, cfg=cfg,
+                                   instant=instant_run)
     # Item 18 — a scheduled re-engage nudge rides the same job kind; handle it and
     # return before the normal sweep machinery (its own gating lives in _run_nudge).
     if payload.get("nudge_fan_ids"):
@@ -7355,6 +7403,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             client = await asyncio.to_thread(ax._make_client, account_id)
             offer_stats = await _resolve_open_offers(
                 account_id, client, cfg, dry_run=dry_run,
+                allow_resend=not lane.instant_brake,
                 only_fan_ids=only_fan_ids or None)
             return {"status": "skipped", "reason": "disabled", **offer_stats}
         return {"status": "skipped", "reason": "disabled"}
@@ -7391,7 +7440,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     # The closer answers in ONE call; the extract narrows to her own claims.
     extract_claims_only = bool(cfg.get("closer_extract_claims_only", True))
     bio_gate_on = bool(cfg.get("persona_facts_on_ask_only", True))
-    prompt_sells = bool(cfg.get("prompt_sell_catalog", False))
+    prompt_sells = (not lane.instant_brake
+                    and bool(cfg.get("prompt_sell_catalog", False)))
     banned_words, banned_words_mode = await load_banned_words(account_id)  # compliance word filter (default: none)
     stickers_on = await load_cat_stickers_flag(account_id)    # cat reaction gifs (default ON)
     sticker_skip_w, sticker_solo_w, sticker_gap_min = \
@@ -7627,6 +7677,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     catalog_items = await _load_catalog(account_id) if prompt_sells else []
     offer_stats = await _resolve_open_offers(account_id, client, cfg,
                                              dry_run=dry_run,
+                                             allow_resend=not lane.instant_brake,
                                              only_fan_ids=only_fan_ids or None)
     open_by_fan = {int(o.fan_id): o for o in await _open_offers(account_id)}
     # Recent payers (tip/PPV unlock in the last RECENT_PAYER_HOURS) are a live
@@ -7688,12 +7739,6 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     profiles = await _load_profiles(account_id, by_fan.keys())
     asks_by_fan, acct_hour_asks, acct_day_asks = (
         await _ask_counters(account_id, datetime.utcnow()) if gate_on else ({}, 0, 0))
-    # The vault sell lane — the ONE gate every priced pack passes, closer included.
-    # Built off the config this run already loaded (no second read), and it carries
-    # the tally that used to be two locals. `permission_key` is None because the
-    # closer's permission to sell IS `pack_on_ask_enabled`; the per-engine keys
-    # exist only for the engines that were never sellers.
-    lane = await sell_lane.for_run(account_id, engine=_PURPOSE, cfg=cfg)
     # ── The hook upsell's OWN lane instance (plans/hook-upsell §2.3, operator
     # ruling R2-a: "these are additional offers, not counting to those caps").
     #
@@ -7712,7 +7757,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     hook_lane = sell_lane.SellLane(
         account_id, _PURPOSE,
         {**cfg, "max_offers_per_fan_per_day": 0, "min_fan_msgs_between_offers": 0},
-        budget=lane.budget)
+        budget=lane.budget, instant=instant_run)
     # 🔔 …and `lane.on`, because the signal's ONLY consumer is that lane. With the
     # shelf or the ask-trigger off, every sale refuses `R_DISABLED` before it reads a
     # word he wrote — so asking the model would buy a prompt block and a protocol line
@@ -7765,15 +7810,14 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
         engage_old=engage_old, gate_cents=gate_cents, ghost_on=ghost_on,
         ghost_cycle=ghost_cycle, promo_spam=promo_spam, resume_h=resume_h,
         rhythm_on=rhythm_on, rhythm_resume=rhythm_resume, sla_s=sla_s,
-        stepout=stepout, takeover=takeover, hours=hours,
+        stepout=stepout, takeover=takeover,
+        instant_run=_instant_hours.is_instant_run(payload),
+        hours=hours,
         instant_tried=(await _instant_hours.tried(account_id, _PURPOSE)
                        if hours is not None and sweep else {}),
     ))
-    instant_handed_off = 0
-    if sweep and any(c.instant for c in candidates):
-        instant_handed_off = await _instant_hours.hand_off(
-            account_id, _PURPOSE, [c.fan_id for c in candidates if c.instant], payload)
-        candidates = [c for c in candidates if not c.instant]
+    instant_handed_off, candidates = await _instant_hours.hand_off_owed(
+        account_id, _PURPOSE, candidates, payload, max_replies, sweep=sweep)
 
     # Longest-waiting fan first — backup mode is an SLA queue, not a popularity
     # contest (welcome_chatter_for_info sorts by volume; here fairness wins).
@@ -7888,7 +7932,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     cap_hit = False
 
     for c in candidates:
-        if sent >= max_replies:
+        if sent + instant_handed_off >= max_replies:
             log.info("ai_chatter batch capped account=%s cap=%d (rest next tick)",
                      account_id, max_replies)
             break
@@ -7936,6 +7980,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
         sent_ok = False
         look = (_instant_hours.LastLook(
                     client, account_id, fan_id, c.last_in_at,
+                    inbound_id=None if c.reaction else c.last_in_mid,
                     ignore_welcome=(fan_id in turn_handoff_ids))
                 if c.instant else None)
         try:
@@ -8113,9 +8158,10 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 ack = _pack_line("soft_broke_ack", cfg, fan_id, name=name)
                 if ack and not dry_run and await _send_free_bubble(
                         client, account_id, fan_id, ack, typing_wpm=typing_wpm,
-                        typing_indicator=typing_indicator, now=now):
+                        typing_indicator=typing_indicator, now=now, look=look):
                     sent_ok = True
                     sent += 1
+                    instant_replies += c.instant
                 soft_acks += 1
                 spend_regret_stops += 1
                 continue
@@ -8128,9 +8174,10 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 ack = _pack_line("companion_ack", cfg, fan_id, name=name)
                 if ack and not dry_run and await _send_free_bubble(
                         client, account_id, fan_id, ack, typing_wpm=typing_wpm,
-                        typing_indicator=typing_indicator, now=now):
+                        typing_indicator=typing_indicator, now=now, look=look):
                     sent_ok = True
                     sent += 1
+                    instant_replies += c.instant
                 companion_routed += 1
                 continue
 
@@ -8150,9 +8197,10 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                     ack = _pack_line("soft_broke_ack", cfg, fan_id, name=name)
                     if ack and not dry_run and await _send_free_bubble(
                             client, account_id, fan_id, ack, typing_wpm=typing_wpm,
-                            typing_indicator=typing_indicator, now=now):
+                            typing_indicator=typing_indicator, now=now, look=look):
                         sent_ok = True
                         sent += 1
+                        instant_replies += c.instant
                     soft_acks += 1
                     continue
                 # bare "no" → the LADDER taps out, the CONVERSATION does not. Fall
@@ -8828,7 +8876,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             _hs: dict = {}            # this purchase's slot
             _hook_n = 0               # HIS messages since the purchase — unlock or tip
             _hook_w: int | None = None
-            if (hook_on and kind == "" and lane.on
+            if (hook_on and kind == "" and lane.on and not lane.instant_brake
                     # R3-b: a content ask INSIDE a window is a hook turn — the read
                     # gets a SOLD block and can aim one step past what he already
                     # has, which the ordinary ask lane cannot do. If it declines,
@@ -9144,7 +9192,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             # no-sale beats never pay for Jev or receive selling hints.
             _jev_text = (
                 c.last_in_text
-                or (c.last_body if c.last_body in _REACTION_LABELS.values() else "")
+                or (c.reaction or "")
             )
             _jev_adv = await lane.advise(
                 fan_id, _jev_text, c.messages, at=c.last_in_at,
@@ -9188,7 +9236,10 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                                               day=day,
                                               sell_signal=signal_on,
                                               jev_hint=_jev_adv.hint,
+                                              no_named_offer=True,
                                               v=v)
+            if _hook_plan:
+                msgs = _with_pack_note(msgs, _hook_plan)
             try:
                 res = await llm_client.chat(
                     model=model,
@@ -9442,6 +9493,21 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                                  offer_item.id)
                         offer_item = None
                         offer_id = None
+                    # The draft above was written before the pack existed. On any
+                    # failure the pack goes out alone (`_pack_only`): its caption is
+                    # true, and the first draft may not be.
+                    try:
+                        raw = await _redraft_beside_pack(
+                            msgs, _pack_plan, model=model, account_id=account_id,
+                            fan_id=fan_id)
+                    except LLMCapExceeded:
+                        raw, cap_hit = "", True
+                        log.warning("ai_chatter cap reached on pack re-draft account=%s",
+                                    account_id)
+                    except Exception:
+                        raw = ""
+                        log.warning("ai_chatter pack re-draft failed account=%s fan=%s",
+                                    account_id, fan_id, exc_info=True)
 
             if (_trigger and (gate_ok or (_trigger == "ask" and ask_override))
                     and not seller_off
@@ -9457,6 +9523,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                     log.info("ai_chatter FORCED ask (%s; model wrote no marker) "
                              "account=%s fan=%s item=%s",
                              _trigger, account_id, fan_id, offer_item.id)
+            if _pack_plan:
+                raw = sell_lane.drop_what_the_pack_is_not(raw, _pack_plan)
             # The shared send chokepoint — off-platform guard, then PHASE 2. See
             # _outbound for why the sequence lives there and not inline. ai_chatter
             # matters most for PHASE 2: it has NO turn cap, so the 383- and
@@ -9536,7 +9604,9 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 _rung_prices = {int(r.get("price_cents") or 0)
                                 for r in (convo_teaser_cfg or {}).get("rungs", [])}
                 if (_prev and not _paused2
-                        and _prev["price_cents"] in _rung_prices):
+                        and _prev["price_cents"] in _rung_prices
+                        and (await _vault_pool.load_pool(account_id)).unsellable()
+                        .isdisjoint(_prev["media_ids"])):
                     _dp = int(round(_prev["price_cents"] * (1.0 - teaser_disc_pct)))
                     _dp = max(upsell.OF_PRICE_FLOOR_CENTS,
                               min(_dp, _prev["price_cents"] - 1))
@@ -9638,12 +9708,14 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             # and a $15 hot teaser and an $8 haggle resend both went out on a dare. One
             # rule, one site, after all three, is what "said ONCE" has to mean.
             if teaser is not None and teaser["price_cents"] > 0 \
-                    and kind in _TURNS_NOT_SELLING:
+                    and (lane.instant_brake or kind in _TURNS_NOT_SELLING):
                 log.info("ai_chatter priced teaser dropped on a no-sale beat "
                          "account=%s fan=%s kind=%s", account_id, fan_id, kind)
                 teaser = None
             if not dry_run:
                 await _bump_attempt(account_id, fan_id, now)
+                if c.reaction is not None:
+                    await _reaction.mark_attempted(account_id, fan_id, f, datetime.utcnow())
             # SHE WAS GONE A WHILE ⇒ ONE BUBBLE. Measured against these accounts' own
             # human chatters, a human returns single-bubble ~64% of the time at every
             # gap length; ours falls from 31.9% at <2min to 14.7% at 30min-2h, so the
@@ -9925,6 +9997,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                     # slots — starving to_thread and 500-ing the relay. The wait is
                     # the SCHEDULER's job, never ours.
                     await ax.release_fan_lease(account_id, fan_id)
+                    if c.reaction is not None and not dry_run:
+                        await _reaction.clear_attempted(account_id, fan_id, f)
                     # THE DRAFT RIDES ALONG. `parts` is generated, validated and
                     # humanized — two LLM calls already billed to this account. The
                     # wake used to regenerate all of it, which is the same double
@@ -10151,19 +10225,12 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                         run_inline_s += float(drop) - float(pace.total_s)
                         pace = pacing.silent_hold(float(drop), typing_s, pace_cfg)
                     ppv_drops += 1
-                if look is not None:
-                    stopped = await _instant_hours.hold(
-                        account_id, fan_id, quiet_s=pace.quiet_s,
-                        typing_s=pace.total_s - pace.quiet_s,
-                        typing_indicator=typing_indicator, look=look)
-                    if stopped:
-                        break
-                else:
-                    await hold_with_typing(account_id, fan_id, pace.total_s,
-                                           typing_indicator=typing_indicator,
-                                           quiet_s=pace.quiet_s,
-                                           think_at_s=pace.think_at_s,
-                                           think_for_s=pace.think_for_s)
+                stopped = await _instant_hours.hold(
+                    account_id, fan_id, pace.total_s, quiet_s=pace.quiet_s,
+                    typing_indicator=typing_indicator, look=look, wait=hold_with_typing,
+                    think_at_s=pace.think_at_s, think_for_s=pace.think_for_s)
+                if stopped:
+                    break
                 try:
                     result = await asyncio.to_thread(
                         lambda p=part, kw=kwargs: client.send_message(fan_id, p, **kw))
@@ -10273,40 +10340,47 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                     # A gif is PICKED, not typed, so there is no typing time in this
                     # hold at all — see pacing.silent_hold.
                     s_pace = pacing.silent_hold(s_hold, 0.0, pace_cfg)
-                    await hold_with_typing(account_id, fan_id, s_pace.total_s,
-                                           typing_indicator=typing_indicator,
-                                           quiet_s=s_pace.quiet_s)
-                    try:
-                        result = await asyncio.to_thread(
-                            lambda g=gid: client.send_message(fan_id, "",
-                                                              giphy_id=g))
-                    except Exception:
-                        result = None
-                        log.warning("ai_chatter sticker send failed account=%s "
-                                    "fan=%s tag=%s", account_id, fan_id,
-                                    sticker_tag, exc_info=True)
-                    s_msg_id = result.get("id") if isinstance(result, dict) else None
-                    if s_msg_id:
-                        await write_outbound_attribution(
-                            account_id=account_id,
-                            fan_id=int(fan_id),
-                            message_id=int(s_msg_id),
-                            sent_by_employee_id=None,
-                            automation_kind=_PURPOSE,
-                            body=str(result.get("text") or ""),
-                            price_cents=0,
-                            created_at=ax._parse_iso(result.get("createdAt"))
-                            or datetime.utcnow(),
-                            emit_live=True,
-                        )
-                        cat_stickers.mark_sent(account_id, fan_id,
-                                               tag=sticker_tag, gif_id=gid)
-                        sticker_sent = True
-                        sent_ok = True
-                        stickers_sent += 1
-                        log.info("ai_chatter sticker sent account=%s fan=%s "
-                                 "tag=%s gif=%s solo=%s", account_id, fan_id,
-                                 sticker_tag, gid, not parts)
+                    gif_stopped = await _instant_hours.hold(
+                        account_id, fan_id, s_pace.total_s, quiet_s=s_pace.quiet_s,
+                        typing_indicator=typing_indicator, look=look,
+                        wait=hold_with_typing)
+                    if gif_stopped:
+                        stale_drops[gif_stopped] += 1
+                        if not parts:
+                            continue
+                        _pack_plan = None   # a chatter took over after the text
+                    else:
+                        try:
+                            result = await asyncio.to_thread(
+                                lambda g=gid: client.send_message(fan_id, "",
+                                                                  giphy_id=g))
+                        except Exception:
+                            result = None
+                            log.warning("ai_chatter sticker send failed account=%s "
+                                        "fan=%s tag=%s", account_id, fan_id,
+                                        sticker_tag, exc_info=True)
+                        s_msg_id = result.get("id") if isinstance(result, dict) else None
+                        if s_msg_id:
+                            await write_outbound_attribution(
+                                account_id=account_id,
+                                fan_id=int(fan_id),
+                                message_id=int(s_msg_id),
+                                sent_by_employee_id=None,
+                                automation_kind=_PURPOSE,
+                                body=str(result.get("text") or ""),
+                                price_cents=0,
+                                created_at=ax._parse_iso(result.get("createdAt"))
+                                or datetime.utcnow(),
+                                emit_live=True,
+                            )
+                            cat_stickers.mark_sent(account_id, fan_id,
+                                                   tag=sticker_tag, gif_id=gid)
+                            sticker_sent = True
+                            sent_ok = True
+                            stickers_sent += 1
+                            log.info("ai_chatter sticker sent account=%s fan=%s "
+                                     "tag=%s gif=%s solo=%s", account_id, fan_id,
+                                     sticker_tag, gid, not parts)
             if not parts and not sticker_sent and not _pack_only:
                 # The gif WAS the reply and it never landed — a real failure, not a
                 # policy drop. It used to count itself and say nothing, which made an
@@ -10330,6 +10404,11 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             # the floor with the answer still promising it. The vault's own
             # re-audit still runs at the wire, where a folder edited in between
             # becomes a lie.
+            if _pack_plan and (pack_stopped := await _instant_hours.last_look(look)):
+                stale_drops[pack_stopped] += 1
+                _pack_plan = None
+                if _pack_only:
+                    continue
             if _pack_plan:
                 # The hook's bridge is her ONE line above the claim, and the ONLY
                 # place the mirror ("omg im literally about to hop in the shower

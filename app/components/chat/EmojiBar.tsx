@@ -797,10 +797,8 @@ export function insertAtCursor(
   const next = current.slice(0, start) + inserted + current.slice(end);
   setValue(next);
   setTimeout(() => {
-    if (!isPhoneViewport()) {
-      textarea.focus();
-      textarea.selectionStart = textarea.selectionEnd = start + inserted.length;
-    }
+    if (!isPhoneViewport()) textarea.focus();
+    textarea.selectionStart = textarea.selectionEnd = start + inserted.length;
   }, 0);
 }
 

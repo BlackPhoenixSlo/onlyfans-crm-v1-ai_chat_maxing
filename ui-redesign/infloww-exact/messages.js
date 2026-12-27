@@ -1824,7 +1824,7 @@ Fastt.ready(async function(){
     var v = input.value;
     input.value = (v && !/\s$/.test(v) ? v + ' ' : v) + t;
     input.dispatchEvent(new Event('input'));
-    if(!(Fastt.isPhone && Fastt.isPhone())) input.focus();
+    if(!Fastt.isPhone()) input.focus();
   }
   input.addEventListener('input', function(){
     sendBtn.classList.toggle('active', !!input.value.trim().length || attachments.length > 0);
@@ -1918,7 +1918,7 @@ Fastt.ready(async function(){
     replyTo = {id: m.id, text: stripHtml(m.text) || (Number(m.price) > 0 ? Fastt.fmtMoney(m.price) + ' PPV' : '(media)')};
     $id('replyStripTxt').textContent = 'Replying to: ' + replyTo.text.slice(0, 90);
     $id('replyStrip').classList.remove('hidden');
-    if(!(Fastt.isPhone && Fastt.isPhone())) input.focus();
+    if(!Fastt.isPhone()) input.focus();
   }
   function cancelReply(){ replyTo = null; $id('replyStrip').classList.add('hidden'); }
   $id('replyCancel').addEventListener('click', cancelReply);
@@ -1969,9 +1969,9 @@ Fastt.ready(async function(){
     e.stopPropagation();
     var btn = this;
     var jobs = await Promise.allSettled([
-      Fastt.get('/api/of/v2/messages/templates', null, {acct: activeAid}),
-      aget('/admin/saved-replies', null, activeAid),
-      aget('/admin/scripts', null, activeAid),
+      Fastt.get('/api/of/v2/messages/templates', null, {acct: currentAid || activeAid}),
+      aget('/admin/saved-replies', null, currentAid || activeAid),
+      aget('/admin/scripts', null, currentAid || activeAid),
     ]);
     var tpl = jobs[0].status === 'fulfilled' ? (jobs[0].value || []) : [];
     var sr  = jobs[1].status === 'fulfilled' ? ((jobs[1].value || {}).list || []) : [];
@@ -2106,7 +2106,7 @@ Fastt.ready(async function(){
   }
 
   async function openVault(){
-    var aid = activeAid, opts = {acct: aid}, fid = currentFan;
+    var aid = currentAid || activeAid, opts = {acct: aid}, fid = currentFan;
     var PAGE = 48;
     var sh = sheet('Vault',
       '<div class="vtb" id="vTb"></div>' +
@@ -2647,7 +2647,7 @@ Fastt.ready(async function(){
       '<input type="text" id="findQ" placeholder="word or phrase…">' +
       '<div class="prow" data-go="1">Search on OnlyFans</div><div id="findOut"></div>');
     var qi = p.querySelector('#findQ');
-    if(!(Fastt.isPhone && Fastt.isPhone())) qi.focus();
+    if(!Fastt.isPhone()) qi.focus();
     async function go(){
       var q = qi.value.trim(); if(!q) return;
       var out = p.querySelector('#findOut');
@@ -3195,8 +3195,13 @@ Fastt.ready(async function(){
     var filterMode = 'all';
     var closed = false;
     var refreshedAfterDone = false;
+    // Bumped on every account switch / new start: responses from an older
+    // generation belong to another account's job and are dropped.
+    var gen = 0;
+    var pollErrors = 0;
 
     function stopPoll(){ if(pollTimer){ clearTimeout(pollTimer); pollTimer = null; } }
+    function schedulePoll(ms){ stopPoll(); pollTimer = setTimeout(poll, ms); }
     var origClose = sh.close;
     sh.close = function(){ closed = true; stopPoll(); origClose(); };
     closeBtn.addEventListener('click', function(){ sh.close(); });
@@ -3235,7 +3240,7 @@ Fastt.ready(async function(){
       if(sig.spend_usd > 0) chips.push('spent $' + Number(sig.spend_usd).toFixed(2));
       if(it.method) chips.push(it.method);
       var undoBtn = (it.verdict === 'muted' && !it._unmuted)
-        ? '<button type="button" class="am-undo" data-unmute="' + esc(it.fan_id) + '">Unmute</button>'
+        ? '<button type="button" class="am-undo" data-unmute="' + esc(it.fan_id) + '" data-aid="' + esc(it._aid) + '">Unmute</button>'
         : '';
       var pillClass = it._unmuted ? 'override' : (it.verdict || 'error');
       var pillTxt = it._unmuted ? 'UNMUTED' : verdictLabel(it.verdict);
@@ -3243,14 +3248,14 @@ Fastt.ready(async function(){
         '<div class="am-av">' + initials + av + '</div>' +
         '<div class="am-main">' +
           '<div class="am-top">' +
-            '<span class="am-name" data-open="' + esc(it.fan_id) + '">' + esc(label) + '</span>' +
+            '<span class="am-name" data-open="' + esc(it.fan_id) + '" data-aid="' + esc(it._aid) + '">' + esc(label) + '</span>' +
             (it.username ? '<span class="am-handle">@' + esc(it.username) + '</span>' : '') +
             undoBtn +
             '<span class="am-pill ' + esc(pillClass) + '">' + esc(pillTxt) + '</span>' +
           '</div>' +
           (chips.length ? '<div class="am-meta">' + chips.map(function(c){ return '<span>' + esc(c) + '</span>'; }).join('') + '</div>' : '') +
           '<div class="am-why">' + esc(it.reason || '') +
-            (it.jev_error ? ' <span style="color:#e0b15b">(Jev fallback: ' + esc(it.jev_error) + ')</span>' : '') +
+            (it.jev_error ? ' <span style="color:#e0b15b">(Jev error: ' + esc(it.jev_error) + ')</span>' : '') +
           '</div>' +
         '</div>' +
       '</div>';
@@ -3269,7 +3274,7 @@ Fastt.ready(async function(){
       listEl.innerHTML = html;
     }
 
-    function paintSnap(snap){
+    function paintSnap(snap, aid){
       if(!snap) return;
       var total = snap.total_candidates || 0;
       var checked = snap.checked || 0;
@@ -3278,11 +3283,13 @@ Fastt.ready(async function(){
       pctEl.textContent = checked + ' / ' + (total || snap.limit || 1000);
 
       if(snap.status === 'running'){
-        phaseEl.textContent = snap.phase === 'fetching_subs'
-          ? 'Fetching recent subscribers (cap ' + (snap.limit || 1000) + ')…'
-          : 'Looking up profile info, page images & messages with Jev…';
+        phaseEl.textContent = snap.cancel_requested
+          ? 'Stopping — finishing in-flight lookups (no more mutes)…'
+          : snap.phase === 'fetching_subs'
+            ? 'Fetching recent subscribers (cap ' + (snap.limit || 1000) + ')…'
+            : 'Looking up profile info, page images & messages with Jev…';
         startBtn.disabled = true;
-        stopBtn.style.display = '';
+        stopBtn.style.display = snap.cancel_requested ? 'none' : '';
       }else{
         if(snap.status === 'done') phaseEl.textContent = 'Finished scan (cap ' + (snap.limit || 1000) + ')';
         else if(snap.status === 'cancelled') phaseEl.textContent = 'Stopped by user';
@@ -3305,7 +3312,7 @@ Fastt.ready(async function(){
         (snap.errors ? '<span class="am-stat err">Errors<b>' + snap.errors + '</b></span>' : '');
 
       if(Array.isArray(snap.items) && snap.items.length){
-        for(var i = 0; i < snap.items.length; i++){ items.push(snap.items[i]); }
+        for(var i = 0; i < snap.items.length; i++){ snap.items[i]._aid = aid; items.push(snap.items[i]); }
         lastSeq = snap.last_seq || lastSeq;
         paintList();
       }
@@ -3313,37 +3320,55 @@ Fastt.ready(async function(){
 
     async function poll(){
       if(closed || !document.body.contains(sh) || !jobId) return;
+      var myGen = gen, aid = jobAid, jid = jobId;
       try{
-        var snap = await aget('/api/of/v2/auto-mute-creators/status/' + encodeURIComponent(jobId), {since: lastSeq}, jobAid);
-        paintSnap(snap);
-        if(snap && snap.status === 'running' && !closed){
-          pollTimer = setTimeout(poll, 650);
-        }
+        var snap = await aget('/api/of/v2/auto-mute-creators/status/' + encodeURIComponent(jid), {since: lastSeq}, aid);
+        if(myGen !== gen) return;
+        pollErrors = 0;
+        paintSnap(snap, aid);
+        if(snap && snap.status === 'running' && !closed) schedulePoll(650);
       }catch(err){
-        if(!closed) phaseEl.textContent = 'Poll failed: ' + ((err && err.message) || err);
+        if(myGen !== gen || closed) return;
+        if(++pollErrors <= 5){
+          phaseEl.textContent = 'Connection hiccup — retrying…';
+          schedulePoll(1500 * pollErrors);
+          return;
+        }
+        phaseEl.textContent = 'Poll failed: ' + ((err && err.message) || err);
         startBtn.disabled = false; stopBtn.style.display = 'none';
       }
     }
 
+    function paintIdle(){
+      statsEl.innerHTML = '';
+      barEl.style.width = '0%';
+      pctEl.textContent = '0 / ' + (Number(capEl.value) || 1000);
+      phaseEl.textContent = 'Ready — uses Jev on profile info, page images & messages (defaults to recent 1000 subs)';
+      listEl.innerHTML = '<div class="am-empty">Click <b>Start scan</b> to inspect recent subscribers and auto-mute models.</div>';
+      startBtn.disabled = false; stopBtn.style.display = 'none';
+    }
+
     async function checkActive(){
-      jobAid = String(acctEl.value || defaultAid);
+      var myGen = ++gen;
+      var aid = jobAid = String(acctEl.value || defaultAid);
       stopPoll();
-      jobId = null; lastSeq = 0; items = []; refreshedAfterDone = false;
+      jobId = null; lastSeq = 0; items = []; refreshedAfterDone = false; pollErrors = 0;
+      // Clear the previous account's rows now, before the probe resolves, so
+      // none of them stays clickable against the newly-selected account.
+      paintIdle();
+      listEl.innerHTML = '<div class="am-empty">Loading…</div>';
       try{
-        var out = await aget('/api/of/v2/auto-mute-creators/active', {since: 0}, jobAid);
+        var out = await aget('/api/of/v2/auto-mute-creators/active', {since: 0}, aid);
+        if(myGen !== gen) return;
         if(out && out.job){
           jobId = out.job.job_id;
-          paintSnap(out.job);
-          if(out.job.status === 'running') pollTimer = setTimeout(poll, 650);
+          paintSnap(out.job, aid);
+          if(!items.length) paintList();
+          if(out.job.status === 'running') schedulePoll(650);
         }else{
-          statsEl.innerHTML = '';
-          barEl.style.width = '0%';
-          pctEl.textContent = '0 / ' + (Number(capEl.value) || 1000);
-          phaseEl.textContent = 'Ready — uses Jev on profile info, page images & messages (defaults to recent 1000 subs)';
-          listEl.innerHTML = '<div class="am-empty">Click <b>Start scan</b> to inspect recent subscribers and auto-mute models.</div>';
-          startBtn.disabled = false; stopBtn.style.display = 'none';
+          paintIdle();
         }
-      }catch(e){ /* ignore idle probe failure */ }
+      }catch(e){ if(myGen === gen) paintIdle(); }
     }
 
     acctEl.addEventListener('change', checkActive);
@@ -3359,13 +3384,16 @@ Fastt.ready(async function(){
       var ubtn = e.target.closest('[data-unmute]');
       if(ubtn){
         var fid = ubtn.getAttribute('data-unmute');
+        var uaid = ubtn.getAttribute('data-aid');
+        if(!uaid) return;
         ubtn.disabled = true; ubtn.textContent = '…';
         try{
-          await adel('/api/of/v2/chats/' + fid + '/mute', jobAid);
+          await adel('/api/of/v2/chats/' + fid + '/mute', uaid);
           for(var i = 0; i < items.length; i++){
-            if(String(items[i].fan_id) === String(fid)) items[i]._unmuted = true;
+            if(String(items[i].fan_id) === String(fid) && items[i]._aid === uaid) items[i]._unmuted = true;
           }
           paintList();
+          reloadList(true);
           Fastt.saved('Unmuted (override saved)');
         }catch(err){ ubtn.disabled = false; ubtn.textContent = 'Unmute'; Fastt.oops(err); }
         return;
@@ -3373,19 +3401,25 @@ Fastt.ready(async function(){
       var openEl = e.target.closest('[data-open]');
       if(openEl){
         var ofid = openEl.getAttribute('data-open');
+        var oaid = openEl.getAttribute('data-aid') || jobAid;
         sh.close();
-        if(ofid) selectFan(String(ofid), jobAid, true);
+        // A scan row can belong to another creator: the inbox must follow it, or
+        // the composer's vault/scripts load one account while Send targets another.
+        if(ofid && inboxMode !== 'all' && oaid && String(oaid) !== String(activeAid)) switchCreator(oaid);
+        if(ofid) selectFan(String(ofid), oaid, true);
       }
     });
 
     startBtn.addEventListener('click', async function(){
-      jobAid = String(acctEl.value || defaultAid);
-      if(!jobAid){ Fastt.toast('Select a creator first', 'err'); return; }
+      var aid = String(acctEl.value || defaultAid);
+      if(!aid){ Fastt.toast('Select a creator first', 'err'); return; }
+      var myGen = ++gen;
+      jobAid = aid;
       var rawCap = String(capEl.value || '').trim();
       var parsedCap = rawCap ? Number(rawCap) : null;
       if(parsedCap !== null && (!Number.isFinite(parsedCap) || parsedCap <= 0)) parsedCap = null;
       stopPoll();
-      lastSeq = 0; items = []; refreshedAfterDone = false;
+      jobId = null; lastSeq = 0; items = []; refreshedAfterDone = false; pollErrors = 0;
       listEl.innerHTML = '<div class="am-empty">Starting scan…</div>';
       startBtn.disabled = true;
       try{
@@ -3393,11 +3427,13 @@ Fastt.ready(async function(){
           limit: parsedCap,
           dry_run: !!dryEl.checked,
           force_recheck: !!forceEl.checked,
-        }, jobAid);
+        }, aid);
+        if(myGen !== gen) return;
         jobId = snap.job_id;
-        paintSnap(snap);
-        if(snap.status === 'running') pollTimer = setTimeout(poll, 550);
+        paintSnap(snap, aid);
+        if(snap.status === 'running') schedulePoll(550);
       }catch(err){
+        if(myGen !== gen) return;
         startBtn.disabled = false; stopBtn.style.display = 'none';
         phaseEl.textContent = 'Failed to start: ' + ((err && err.message) || err);
         Fastt.oops(err);
@@ -3406,11 +3442,14 @@ Fastt.ready(async function(){
 
     stopBtn.addEventListener('click', async function(){
       if(!jobId) return;
+      var myGen = gen, aid = jobAid;
       stopBtn.disabled = true;
       try{
-        var snap = await apost('/api/of/v2/auto-mute-creators/cancel/' + encodeURIComponent(jobId), {}, jobAid);
-        stopPoll();
-        paintSnap(snap);
+        var snap = await apost('/api/of/v2/auto-mute-creators/cancel/' + encodeURIComponent(jobId), {}, aid);
+        if(myGen !== gen) return;
+        paintSnap(snap, aid);
+        // Keep polling: the job reports 'cancelled' only after its workers drain.
+        if(snap && snap.status === 'running') schedulePoll(650);
       }catch(err){ Fastt.oops(err); }
       finally{ stopBtn.disabled = false; }
     });

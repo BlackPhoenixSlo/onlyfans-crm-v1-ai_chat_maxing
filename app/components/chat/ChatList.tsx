@@ -16,7 +16,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 
 import { useChatList, listPaintKey } from "@/hooks/useChatList";
-import { fetchAllVaultLists } from "@/hooks/useVaultMedia";
+import { fetchAllVaultLists, prefetchVaultMediaDefault } from "@/hooks/useVaultMedia";
 import { useRecentChatsLocal } from "@/hooks/useRecentChatsLocal";
 import { perfPaintOnce } from "@/lib/perfLog";
 import { useActiveAccounts } from "@/hooks/useAccounts";
@@ -156,16 +156,7 @@ export function ChatList({
       queryFn: () => fetchAllVaultLists({ accountId: aid, priority: "background" }),
       staleTime: 5 * 60 * 1000,
     }).catch(() => {});
-    qc.prefetchInfiniteQuery({
-      queryKey: ["vault-media", aid, "all", null],
-      initialPageParam: 0,
-      queryFn: () =>
-        relay.get(
-          "/api/of/v2/vault/media?limit=24&offset=0&type=all",
-          { accountId: aid, priority: "background" },
-        ),
-      staleTime: 60_000,
-    }).catch(() => {});
+    prefetchVaultMediaDefault(qc, aid, { priority: "background" }).catch(() => {});
   }, [qc]);
   const scheduleRowPrefetch = useCallback((aid: string, fid: FanId) => {
     if (prefetchTimerRef.current != null) window.clearTimeout(prefetchTimerRef.current);

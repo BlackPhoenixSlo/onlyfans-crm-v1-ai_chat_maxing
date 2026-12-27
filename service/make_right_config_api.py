@@ -94,7 +94,9 @@ def _validate(cfg: dict) -> dict:
     # 2026-08-11 and these bools were left on the old one, which is how the two
     # halves of one feature end up with two different answers to "is it on".
     for k in ("enabled", "auto_send", "flag_refund",
-              "open_with_gift", "detect_undelivered", "gift_on_subject"):
+              "open_with_gift", "detect_undelivered", "detect_no_nudity",
+              "no_nudity_flow_line",
+              "gift_on_subject"):
         if k in cfg:
             out[k] = truthy(cfg[k])
     if "gift_tier" in cfg:

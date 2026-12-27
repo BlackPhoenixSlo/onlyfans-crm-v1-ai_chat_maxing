@@ -40,7 +40,7 @@ log = logging.getLogger("of-relay.auth")
 
 from fastapi import APIRouter, Body, HTTPException, Request, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from db.engine import get_session
@@ -127,7 +127,7 @@ class AuthedUser:
         self.username = username
         # For a master (is_admin) this is the fat set — the registry UNIONED
         # with every account owned in `user_accounts` (each source holds
-        # accounts the other lacks; see _master_account_ids) — so every
+        # accounts the other lacks; see _load_user_and_accounts) — so every
         # per-account gate that tests membership passes. The employee axis is
         # a separate column — gated explicitly via `is_admin`.
         self.account_ids = account_ids
@@ -586,23 +586,41 @@ async def me() -> AuthResp | None:
 
 # ── Middleware: resolve cookie → AuthedUser ───────────────────────────
 
-async def _master_account_ids(s) -> frozenset[str]:
-    """The master (is_admin) fat set: the registry UNIONED with every account
-    any user owns in `user_accounts`. Each source holds accounts the other
-    lacks — the registry knows captured sessions the DB may not, the DB knows
-    retired DB-only accounts with no captured session; replacing the union
-    with the registry alone made the master WEAKER than a regular owner (a
-    rules DELETE 403'd the live master on 2026-08-19). Recomputed each
-    request, so a freshly captured account appears without re-login.
+async def _load_user_and_accounts(s, user_id: str) -> tuple[str, str, datetime, bool, frozenset[str]] | None:
+    """Single-query load of user row + authorized account_ids (owner or master).
 
-    Deferred registry import mirrors the `chatters` pattern — auth.py keeps no
-    hard registry dependency. `account_ids()` and not `list_accounts()`: we
-    want the id SET, and the listing builds it by reading a meta.json per
-    account — a directory walk on every request the master makes, which is
-    descriptors spent in the middleware on data we discard."""
-    import accounts as _registry
-    rows = (await s.execute(select(UserAccount.account_id).distinct())).all()
-    return _registry.account_ids() | frozenset(str(r[0]) for r in rows)
+    For a master (is_admin), unions the registry with every `user_accounts`
+    row: each source holds accounts the other lacks (the registry knows
+    captured sessions the DB may not; the DB knows retired DB-only accounts —
+    replacing the union with the registry alone made the master weaker than a
+    regular owner and 403'd a rules DELETE for the live master on 2026-08-19).
+    Recomputed each request so permission/revocation changes stay instant.
+    """
+    rows = (await s.execute(
+        select(
+            User.id,
+            User.username,
+            User.last_seen_at,
+            User.is_admin,
+            UserAccount.account_id,
+        )
+        .outerjoin(
+            UserAccount,
+            or_(User.is_admin.is_(True), UserAccount.user_id == User.id),
+        )
+        .where(User.id == user_id)
+    )).all()
+    if not rows:
+        return None
+    uid, username, last_seen_at, is_admin_raw, _ = rows[0]
+    is_admin = bool(is_admin_raw)
+    db_accounts = frozenset(str(r[4]) for r in rows if r[4] is not None)
+    if is_admin:
+        import accounts as _registry
+        account_ids = _registry.account_ids() | db_accounts
+    else:
+        account_ids = db_accounts
+    return uid, username, last_seen_at, is_admin, account_ids
 
 
 async def session_middleware(request: Request, call_next):
@@ -622,54 +640,21 @@ async def session_middleware(request: Request, call_next):
         user_id = _parse_cookie(cookie)
         if user_id:
             async with get_session() as s:
-                row = (await s.execute(
-                    select(User).where(User.id == user_id)
-                )).scalar_one_or_none()
-                if row is not None:
+                loaded = await _load_user_and_accounts(s, user_id)
+                if loaded is not None:
+                    uid, uname, last_seen_at, is_admin, account_ids = loaded
                     now = datetime.utcnow()
-                    age = (now - row.last_seen_at).total_seconds()
+                    age = (now - last_seen_at).total_seconds()
                     if age > SESSION_INACTIVITY_SECONDS:
                         expired = True
                     else:
-                        is_admin = bool(getattr(row, "is_admin", False))
-                        if is_admin:
-                            # Master role: the FULL fat set — the same source
-                            # the isolation middleware and _resolve_account_id
-                            # check against. Why a union and why per-request:
-                            # see _master_account_ids.
-                            account_ids = await _master_account_ids(s)
-                        else:
-                            acct_rows = (await s.execute(
-                                select(UserAccount.account_id).where(
-                                    UserAccount.user_id == user_id
-                                )
-                            )).all()
-                            account_ids = frozenset(str(r[0]) for r in acct_rows)
-                        # Only bump last_seen_at once per ~5 min to avoid
-                        # write amplification — a chat session fires
-                        # hundreds of requests/min.
                         if age > 300:
-                            # A cosmetic activity stamp must NEVER be able to
-                            # fail the request it rides on. Two things here:
-                            #
-                            # Its OWN session, because a lock timeout would
-                            # otherwise poison `s` — SQLAlchemy demands a
-                            # rollback after any error, and the impersonation
-                            # overlay below still has reads to do on it.
-                            #
-                            # And SWALLOWED, because a missed bump costs
-                            # nothing (the next request retries) while a raised
-                            # one costs the whole call. Unguarded, this UPDATE
-                            # sat on the 30 s busy_timeout whenever the DB was
-                            # write-contended and surfaced as a 500 on real API
-                            # calls — /admin/messages, /api/of/v2/chats — which
-                            # is how a write-storm turned into a dead-looking
-                            # UI on 2026-08-21. Note the throttle cannot
-                            # re-arm on its own while the write keeps failing:
-                            # `age` is read from the row, so a never-committed
-                            # stamp stays stale and EVERY subsequent request
-                            # retries the write. Failing quietly is what breaks
-                            # that loop.
+                            # A cosmetic activity stamp must NEVER fail the
+                            # request it rides on. Its own session avoids
+                            # poisoning `s` (impersonation still reads on it),
+                            # and swallowing lock timeouts breaks the retry
+                            # storm that surfaced as 500s on 2026-08-21 when
+                            # a busy writer held the 30 s busy_timeout.
                             try:
                                 async with get_session() as s2:
                                     await s2.execute(update(User).where(
@@ -679,14 +664,9 @@ async def session_middleware(request: Request, call_next):
                                 log.debug("last_seen_at bump skipped "
                                           "(non-fatal)", exc_info=True)
                         _request_user.set(
-                            AuthedUser(row.id, row.username, account_ids, is_admin)
+                            AuthedUser(uid, uname, account_ids, is_admin)
                         )
 
-                        # Impersonation overlay. Resolved only when the
-                        # founder is signed in (the impersonate cookie
-                        # binds to a specific founder user_id). Any
-                        # parse/load failure clears the bad cookie on the
-                        # response so the next request is clean.
                         imp_cookie = request.cookies.get(IMPERSONATE_COOKIE_NAME)
                         if imp_cookie:
                             parsed = _parse_impersonate_cookie(imp_cookie)
@@ -695,39 +675,22 @@ async def session_middleware(request: Request, call_next):
                             else:
                                 imp_uid, founder_uid, issued = parsed
                                 age_imp = int(now.timestamp()) - issued
-                                if age_imp > IMPERSONATE_TTL_SECONDS or founder_uid != row.id:
+                                if age_imp > IMPERSONATE_TTL_SECONDS or founder_uid != uid:
                                     clear_impersonate = True
                                 else:
-                                    imp_row = (await s.execute(
-                                        select(User).where(User.id == imp_uid)
-                                    )).scalar_one_or_none()
-                                    if imp_row is None:
+                                    imp_loaded = await _load_user_and_accounts(s, imp_uid)
+                                    if imp_loaded is None:
                                         clear_impersonate = True
                                     else:
-                                        imp_is_admin = bool(getattr(imp_row, "is_admin", False))
-                                        if imp_is_admin:
-                                            # Impersonating a master = the same
-                                            # fat set as a real master (read-
-                                            # only — mutation is blocked below
-                                            # for any impersonation).
-                                            imp_account_ids = await _master_account_ids(s)
-                                        else:
-                                            imp_acct_rows = (await s.execute(
-                                                select(UserAccount.account_id).where(
-                                                    UserAccount.user_id == imp_uid
-                                                )
-                                            )).all()
-                                            imp_account_ids = frozenset(
-                                                str(r[0]) for r in imp_acct_rows)
+                                        i_uid, i_uname, _i_seen, i_admin, i_accts = imp_loaded
                                         _request_user.set(AuthedUser(
-                                            imp_row.id, imp_row.username,
-                                            imp_account_ids, imp_is_admin,
+                                            i_uid, i_uname, i_accts, i_admin,
                                         ))
                                         _impersonation.set(Impersonation(
-                                            real_user_id=row.id,
-                                            real_username=row.username,
-                                            impersonated_user_id=imp_row.id,
-                                            impersonated_username=imp_row.username,
+                                            real_user_id=uid,
+                                            real_username=uname,
+                                            impersonated_user_id=i_uid,
+                                            impersonated_username=i_uname,
                                         ))
 
     # Impersonation is READ-ONLY. Any mutation while a valid impersonate

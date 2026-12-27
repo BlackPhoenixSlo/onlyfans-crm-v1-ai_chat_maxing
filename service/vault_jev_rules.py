@@ -3,15 +3,15 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import case, func, literal
+from sqlalchemy import and_, case, func, literal
 
 VERSION = "v8+nn.10"
 JEV_KEY = "_jev"
+LAST_ERROR_KEY = "_jev_last_error"
 HELD = "fetch_failed"
 GAVE_UP = "jev_gave_up"
 REJECTED = "jev_rejected"
 REJECT_TEXT = ("TypeSafeBadRequestError", "Invalid image")
-RETRY_WAIT = "jev_retry_wait"
 JEV_CAPPED = "jev_capped"
 JEV_KINDS = ("photo", "video")
 VIDEO_VERSION = "jv1"
@@ -213,23 +213,16 @@ def gave_up(fields: dict[str, Any] | None) -> bool:
     j = (fields or {}).get(JEV_KEY)
     if not isinstance(j, dict) or j.get("review") != HELD:
         return False
-    return j.get("status") == GAVE_UP or (j.get("status") == "ok" and j.get("frames") == [] and "retries" in j)
+    return j.get("status") == "ok" and j.get("frames") == [] and "retries" in j
 
 
 GAVE_UP_MARK = "gave_up"
 REJECT_MARK = "image_rejected"
-TERMINAL_MARKERS = (HELD, GAVE_UP_MARK, REJECTED, REJECT_MARK, REJECT_TEXT[0])
-STOP_DETAILS = {
-    REJECTED: "TypeSafe rejected the full image or every full video frame: skipped by sweeps",
-    GAVE_UP: "Jev gave up after source failures: skipped by sweeps (re-read from the item to retry)",
-}
-
-
 def stop_reason(fields: dict[str, Any] | None) -> str | None:
     if rejected(fields):
         return REJECTED
     j = (fields or {}).get(JEV_KEY)
-    if gave_up(fields) or (isinstance(j, dict) and j.get(GAVE_UP_MARK) is True):
+    if isinstance(j, dict) and (j.get(GAVE_UP_MARK) is True or j.get("status") == GAVE_UP or gave_up(fields)):
         return GAVE_UP
     return None
 
@@ -269,17 +262,20 @@ def json_or_empty(col: Any) -> Any:
     return case((func.json_valid(ai), ai), else_=literal("{}"))
 
 
-def current_sql(col: Any) -> Any:
-    ai = func.coalesce(col, "")
+def stopped_sql(col: Any) -> Any:
+    """SQL twin of `retries_spent` on an ai_fields_json column."""
     ok = json_or_empty(col)
-    j = lambda path: func.json_extract(ok, f"$.{JEV_KEY}.{path}")  # noqa: E731
-    kind = lambda path: func.json_type(ok, f"$.{JEV_KEY}{path}")  # noqa: E731
-    video = func.coalesce(j("kind"), "") == "video"
-    legacy_gave_up = ((func.coalesce(j("review"), "") == HELD) & kind(".retries").isnot(None)
-                      & (kind(".frames") == "array") & (func.json_array_length(ok, f"$.{JEV_KEY}.frames") == 0))
-    return ((func.instr(ai, f'"{JEV_KEY}"') > 0) & (kind("") == "object") & (j("v") == VERSION)
-            & (j("status") == "ok") & kind(".lane5").isnot(None) & (kind(".state") == "object")
-            & (~video | ((j("vv") == VIDEO_VERSION) & (kind(".frames") == "array"))) & ~legacy_gave_up)
+    at = lambda k: f"$.{JEV_KEY}.{k}"  # noqa: E731
+    key = lambda k: func.coalesce(func.json_extract(ok, at(k)), "")  # noqa: E731
+    status = key("status")
+    legacy_gave_up = ((key("review") == HELD) & (status == "ok")
+                      & (func.json_type(ok, at("frames")) == "array")
+                      & (func.json_array_length(ok, at("frames")) == 0)
+                      & func.json_type(ok, at("retries")).isnot(None))
+    return ((key(REJECT_MARK) == 1) | (key(GAVE_UP_MARK) == 1)
+            | status.in_((REJECTED, GAVE_UP))
+            | ((status == "error") & and_(*(func.instr(key("error"), t) > 0 for t in REJECT_TEXT)))
+            | legacy_gave_up)
 
 
 MANUAL = "manual"
@@ -343,10 +339,6 @@ def unpack(vals: list[Any], order: Order) -> dict[str, Any]:
         else:
             out[q] = {"type": "choice", "choice": opts[v[0]], "probabilities": dict(zip(opts, v[1:]))}
     return out
-
-
-def order_of(qs: dict[str, dict]) -> Order:
-    return [(k, None if q["type"] == "noul" else list(q["criteria"])) for k, q in qs.items()]
 
 
 ORDER: dict[str, Order] = {
@@ -434,20 +426,21 @@ def undecoded(jev: Any) -> bool:
     return current({JEV_KEY: jev}) and UNDECODED in body(jev).values()
 
 
+def lane_bare(lane: Any, crotch_bare: Any) -> tuple[bool, bool]:
+    """(breasts, vulva) a settled lane alone proves bare, whatever the raw region answers said."""
+    return lane == "$10", lane == "$50" or (lane == "$100" and crotch_bare != "n")
+
+
 def bare_regions(jev: Any, b: dict[str, Any] | None = None) -> dict[str, bool] | None:
     lane = read_lane(jev) if isinstance(jev, dict) else None
     if not current({JEV_KEY: jev}) or lane not in (*PAID, "free"):
         return None
     firm = "lane" not in (jev.get("op") or ())
     b = b if b is not None else body(jev)
-    bare_b = lane == "$10" or (b["breasts_bare"] == "y" and (firm or lane in ("$50", "$100")))
-    bare_v = lane == "$50" or (lane == "$100" and jev.get("crotch_bare") != "n") \
-        or (firm and b["crotch_bare"] == "y")
+    lane_b, lane_v = lane_bare(lane, jev.get("crotch_bare"))
+    bare_b = lane_b or (b["breasts_bare"] == "y" and (firm or lane in ("$50", "$100")))
+    bare_v = lane_v or (firm and b["crotch_bare"] == "y")
     return {"breasts_vis": bare_b, "vulva_vis": bare_v, "anus_vis": lane == "$100" and not bare_v}
-
-
-def body_free(jev: dict[str, Any]) -> bool:
-    return all(v == "n" for v in body(jev).values())
 
 
 def video_blob(ds: list[dict[str, Any]], top: int, recs: list[dict[str, Any]],
@@ -459,6 +452,14 @@ def video_blob(ds: list[dict[str, Any]], top: int, recs: list[dict[str, Any]],
              bytes=int(nbytes), body=BODY_WORST)
     if b["lane5"] == "free":
         b.update(worst_body(ds))
+    else:
+        b.update({k: "y" for k in BODY if any(d.get(k) == "y" for d in ds)})
+        # A frame's settled lane is exposure evidence even when its raw region answer stayed unsure.
+        for lb, lv in (lane_bare(d.get("lane5"), d.get("crotch_bare")) for d in ds):
+            if lb:
+                b["breasts_bare"] = "y"
+            if lv:
+                b["crotch_bare"] = "y"
     if review and b["lane5"] != "$100":
         b.update(lane5="review", read_lane5=b["lane5"])
     return b

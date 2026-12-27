@@ -49,7 +49,7 @@ import logging
 from datetime import datetime, timedelta
 from typing import Any, NamedTuple
 
-from sqlalchemy import select, update
+from sqlalchemy import func, or_, select, union, update
 
 from db.engine import get_session
 from db.models import (
@@ -58,6 +58,7 @@ from db.models import (
     MassBroadcastCache,
     MassRun,
     Message,
+    MessageMedia,
     VaultItem,
     VaultSend,
     WallMedia,
@@ -73,7 +74,8 @@ OWNED_RESOLVED_BY = ("tip", "ppv_ledger", "ppv_txn", "ppv_fastpath", "manual")
 
 
 def item_media(item: Any) -> list[int]:
-    """Media ids bound to a CatalogItem-shaped row (duck-typed on .media_ids)."""
+    """Media ids bound to a CatalogItem- or Message-shaped row (duck-typed on
+    .media_ids)."""
     try:
         return [int(m) for m in json.loads(item.media_ids or "[]")]
     except Exception:
@@ -135,25 +137,42 @@ async def hero_media_map(
 
 
 async def seen_media(account_id: str, fan_id: int) -> set[int]:
-    """Media this fan has been SENT — every VaultSend row, bought or not.
+    """"He already has it" — the one rule every vault-picking lane reads, paid or
+    free (owner, 2026-12-26). He has it when it was:
 
-    The other half of the pair below: `owned_or_seen_media` answers "may we sell
-    him this again?" (purchased only), this one answers "has he laid eyes on it?"
-    (anything we delivered). A teaser picker wants freshness, so it reads THIS;
-    a resale guard wants proof of purchase, so it reads that one. Confusing them
-    is a money bug in both directions, which is why they sit together.
+      • in our own send log for him (any `vault_sends` row), or
+      • in an outbound message he BOUGHT, or
+      • in an outbound message that is still in the chat.
 
-    It lived as two byte-identical private copies — one in ai_chatter, one in
-    teaser_select — while the fan-to-media reads they belong beside were already
-    public here.
+    Media that only ever reached him inside an UNSENT, UNBOUGHT message does NOT
+    count: a locked mass PPV he never opened and that we took back was never seen,
+    and the media that sells is mostly mass-sent, so counting those would empty the
+    sold pool for every fan.
+
+    `owned_or_seen_media` below is the other question, "did he PAY for it?", and is
+    what the operator's catalog items are deduped on.
     """
+    acct, fan = str(account_id), int(fan_id)
+    # coalesce() hides `direction` from the planner: it otherwise takes
+    # ix_messages_dir_created and walks the whole account's outbound for one fan
+    # (measured 1.5 s against 8 ms).
+    kept = (func.coalesce(Message.direction, "") == "out",
+            or_(Message.is_paid.is_(True), Message.is_unsent.is_not(True)))
     async with get_session() as s:
-        ids = (await s.execute(
+        out = set((await s.execute(union(
             select(VaultSend.media_id).where(
-                VaultSend.account_id == str(account_id),
-                VaultSend.fan_id == int(fan_id))
-        )).scalars().all()
-    return {int(x) for x in ids}
+                VaultSend.account_id == acct, VaultSend.fan_id == fan),
+            select(MessageMedia.media_id).join(
+                Message, (Message.account_id == MessageMedia.account_id)
+                & (Message.fan_id == MessageMedia.fan_id)
+                & (Message.message_id == MessageMedia.message_id)
+            ).where(MessageMedia.account_id == acct, MessageMedia.fan_id == fan, *kept),
+        ))).scalars())
+        for row in await s.execute(select(Message.media_ids).where(
+                Message.account_id == acct, Message.fan_id == fan,
+                Message.media_ids != "[]", *kept).distinct()):
+            out.update(item_media(row))
+    return {int(m) for m in out}
 
 
 async def owned_or_seen_media(account_id: str, fan_id: int) -> set[int]:

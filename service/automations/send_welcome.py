@@ -165,6 +165,7 @@ from ._common import (bool_knob, hold_with_typing,
                       resolve_model, send_dropping_bad_media,
                       skip_unreachable_fan, test_mode, typing_delay_seconds)
 from ._run_pool import run_paced
+from ._vault_pool import denied_ids
 from .pacing import ROLE_GIF as _ROLE_GIF, welcome_burst_pace  # the burst's own sampler (§A1)
 # The follow-notification cooldown ledger AND the follow itself, both shared with
 # auto_follow so the two follow subsystems cannot double-notify one fan and
@@ -1246,7 +1247,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     if with_image and not dry_run:
         bot_media_id = _slot_image_id(cfg, hour)
         if bot_media_id is None:
-            bot_media_id = await asyncio.to_thread(_bot_folder_media_id, client, hour)
+            bot_media_id = await asyncio.to_thread(
+                _bot_folder_media_id, client, hour, await denied_ids(account_id))
 
     cands = await _candidates(account_id, client, payload, limit=limit)
     new_subs = cands.new_subs

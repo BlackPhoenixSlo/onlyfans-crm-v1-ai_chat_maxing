@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   TIMEZONES, clockColumns, clockOptions, localTimeAtOffset, storedClock, utcLabel, zoneOffsetNow,
@@ -81,6 +81,16 @@ describe("clockOptions", () => {
     expect([...offsets].sort((a, b) => a - b)).toEqual(offsets);
     expect(new Set(offsets).size).toBe(offsets.length);   // one row per offset
     for (const o of options) expect(o.label.startsWith(`${utcLabel(o.offset)} — `)).toBe(true);
+  });
+
+  it("always offers UTC+0, even in July when London and Lisbon are on +1", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date(Date.UTC(2026, 6, 1, 12)));
+      expect(clockOptions().some((o) => o.offset === 0)).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("puts New York and Toronto on the SAME row — they are one clock", () => {

@@ -259,7 +259,7 @@ export default function WebhookDispatchTab({ accountId }: { accountId: string | 
       </div>
 
       <InstantHoursSection
-        value={form.instant_hours ?? { enabled: false, blocks: [] }}
+        value={form.instant_hours ?? cfgQ.data?.defaults?.instant_hours ?? { enabled: false, blocks: [] }}
         onChange={(instant_hours) => set({ instant_hours })}
         tzOffsetMinutes={cfgQ.data?.tz_offset_minutes ?? null}
       />

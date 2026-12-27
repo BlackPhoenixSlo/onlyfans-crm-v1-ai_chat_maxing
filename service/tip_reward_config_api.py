@@ -58,6 +58,9 @@ _INT_KNOBS = {
     # The adaptive ladder's static decay floor. 0 is meaningful (the $3 wire
     # minimum takes over at runtime), so the loop below must store it.
     "teaser_convo_floor_cents": (0, 100_000),
+    # Circuit breaker on consecutive unbought priced teasers (0 = disabled / never auto-reset).
+    "teaser_convo_max_unbought": (0, 100),
+    "teaser_convo_unbought_reset_h": (0, 8760),
     # Context-aware picking (matched-to-his-ask swaps in the reward bundle).
     "context_pick_max": (0, 10),
     "context_pick_messages": (1, 100),
@@ -226,10 +229,6 @@ def _validate(cfg: dict) -> dict:
     # the account receives next — a code default would flip them all on one deploy.
     if "teaser_convo_bait_for_buyers" in cfg:
         out["teaser_convo_bait_for_buyers"] = bool(cfg["teaser_convo_bait_for_buyers"])
-    # "Climb only when he buys" — the tab has always sent this flag; it had no branch
-    # here, so the checkbox saved nothing. Named now.
-    if "teaser_convo_adaptive" in cfg:
-        out["teaser_convo_adaptive"] = bool(cfg["teaser_convo_adaptive"])
     # "Videos too" for the LADDER — its own flag, separate from `videos_in_rewards`
     # (different folders, different people). OFF (default) = photos-only rungs; ON
     # admits clips and each costs several photo-slots of the ask. Named here or the

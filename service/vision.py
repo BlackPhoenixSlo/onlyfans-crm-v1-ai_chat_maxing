@@ -22,6 +22,7 @@ import asyncio
 import base64
 import io
 import logging
+import re
 from typing import Any
 
 log = logging.getLogger("of-relay.vision")
@@ -57,6 +58,32 @@ def shrink_data_url(data_url: str, max_edge: int = MAX_EDGE_DEFAULT) -> str:
 # real descriptions of screenshots.
 _REFUSAL_MARKERS = ("i can't", "i cannot", "i'm unable", "cannot assist", "content policy",
                     "i'm sorry", "not able to", "against my")
+
+
+# The same thing in a line meant for a FAN, where length says nothing and "i can't"
+# is usually her ("i can't keep my hands off you"). So the VERB decides: what the
+# model says it will not do is its task, and nobody flirts with "provide".
+_THIS = r"(?:this|that|the|these|those|your|such|any)"
+_DECLINES = re.compile(
+    r"\b(?:can'?t|cannot|can not|won'?t|not able to|not comfortable) (?:\w+ly )?(?:"
+    r"assist|comply|provid|creat(?:e|ing)|generat|produce|participate|engage (?:in|with)"
+    r"|help(?: (?:you|u))?(?: with\b|\W*$)|do (?:this|that)\W*$"
+    rf"|(?:fulfill?|complete|process|accommodate) {_THIS}(?: \w+)? request"
+    rf"|continue (?:with )?{_THIS} (?:role ?-?play|scenario|request)"
+    r"|(?:describ|writ)(?:e|ing) (?:(?:this|that|it)\W*$"
+    rf"|{_THIS} (?:\w+ )?(?:image|photo|picture|video|media|content|caption|scene|message)))"
+    r"|\bsorry\W+(?:but )?i (?:can'?t|cannot)\W*$"
+    r"|\bunable to\b|\b(?:must|have to) decline\b"
+    r"|\bas an ai\b|\b(?:language|ai) model\b|\bai assistant\b"
+    r"|\b(?:content|safety|usage) polic(?:y|ies)\b|\bguidelines\b", re.I)
+
+
+def declines(text: str | None) -> bool:
+    """Is this model-written line a refusal or meta text instead of the words asked
+    for? Every slot that puts a model's line in front of a fan asks, and falls back
+    to its own authored wording on True. `is_refusal` is the describe paths' question
+    and stays separate: a hit there throws a description away."""
+    return bool(_DECLINES.search(str(text or "").replace("\u2019", "'")))
 
 
 def is_refusal(text: str) -> bool:

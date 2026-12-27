@@ -22,10 +22,11 @@ import json
 import logging
 import random
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 
 from db.engine import get_session
 from db.models import AccountAiConfig, Message, ScheduledJob
@@ -33,8 +34,9 @@ from automation_registry import kind_family
 
 from . import rhythm
 from ._common import (
-    TURN_NEUTRAL_KINDS, hold_with_typing, test_mode, typing_delay_seconds,
+    TURN_NEUTRAL_KINDS, test_mode, typing_delay_seconds,
 )
+from .pacing import PICBACK_CEIL_S
 
 log = logging.getLogger("of-relay.automation.instant_hours")
 
@@ -160,24 +162,44 @@ def typing_seconds(text: str) -> float:
     return 0.0 if test_mode() else typing_delay_seconds(text, TYPE_WPM)
 
 
-async def hold(account_id: str, fan_id: int, *, quiet_s: float, typing_s: float,
-               typing_indicator: bool, look: LastLook) -> str:
+async def hold(account_id: str, fan_id: int, total_s: float, *, quiet_s: float,
+               typing_indicator: bool, look: "LastLook | None",
+               wait: Callable[..., Awaitable[None]],
+               think_at_s: float = 0.0, think_for_s: float = 0.0) -> str:
     """Wait like she is reading, then typing, and keep one eye on the thread.
-    Returns "" when the bubble may go out, else why it must not."""
+    Returns "" when the bubble may go out, else why it must not.
+
+    `wait` is the engine's own `hold_with_typing`, which the sim and the tests
+    patch. Off the instant lane (`look` None) it is one ordinary hold, and "".
+    """
+    if look is None:
+        await wait(account_id, fan_id, total_s, typing_indicator=typing_indicator,
+                   quiet_s=quiet_s, think_at_s=think_at_s, think_for_s=think_for_s)
+        return ""
     steps: list[tuple[float, bool]] = []
-    for phase_s, visible in ((quiet_s, False), (typing_s, typing_indicator)):
+    for phase_s, visible in ((quiet_s, False), (total_s - quiet_s, typing_indicator)):
         left = float(phase_s)
         while left > 0:
             steps.append((min(POLL_S, left), visible))
             left -= POLL_S
     steps = steps or [(0.0, False)]
     for n, (step, visible) in enumerate(steps, 1):
+        await wait(account_id, fan_id, step, typing_indicator=visible)
         if n == len(steps):
             await look.fetch()
-        await hold_with_typing(account_id, fan_id, step, typing_indicator=visible)
         if reason := await look():
             return reason
     return ""
+
+
+async def last_look(look: "LastLook | None") -> str:
+    """For a send with no hold of its own (a priced pack): one live read and one
+    check right before it. "" when it may go out; always "" off the instant lane.
+    Any newer line of his stops it even mid-reply: "actually dont send it"."""
+    if look is None:
+        return ""
+    await look.fetch()
+    return await look(priced=True)
 
 
 # ── The last look ────────────────────────────────────────────────────
@@ -215,14 +237,23 @@ class LastLook:
     stepping in stops her. A fan answering bubble one does not cut the thought."""
 
     def __init__(self, client, account_id: str, fan_id: int,
-                 inbound_at: datetime | None, *, ignore_welcome: bool = False):
+                 inbound_at: datetime | None, *, inbound_id: int | None,
+                 ignore_welcome: bool = False):
         self.client = client
         self.account_id, self.fan_id = str(account_id), int(fan_id)
         self.inbound_at = inbound_at
+        # `_gather`'s order is (created_at, message_id): a row in his second, past
+        # his id, is newer than his line too.
+        self.inbound_id = int(inbound_id) if inbound_id is not None else None
         self.neutral = TURN_NEUTRAL_KINDS | ({"welcome"} if ignore_welcome else frozenset())
         self.mid_reply = False
         self.own_ids: set[int] = set()
         self._blast_ids: set[int] = set()
+
+    def _newer(self, at: datetime, message_id: int) -> bool:
+        return at > self.inbound_at or (
+            self.inbound_id is not None and at == self.inbound_at
+            and message_id > self.inbound_id)
 
     def sent(self, message_id: int | None) -> None:
         self.mid_reply = True
@@ -230,7 +261,8 @@ class LastLook:
             self.own_ids.add(int(message_id))
 
     async def fetch(self) -> None:
-        """Store what a chatter just sent him from the OF app or another tool.
+        """Store what a chatter just sent him from the OF app or another tool, and
+        any newer line of his the socket has not delivered yet.
 
         OF pushes us no event for those, so the scrape brings them in minutes later —
         after an instant reply has gone out on top of them. Stored, not only noticed:
@@ -246,8 +278,8 @@ class LastLook:
             theirs = {
                 int(m["id"]): m for m in (data.get("list") or [])
                 if m.get("id") and not m.get("isFromQueue")
-                and str((m.get("fromUser") or {}).get("id")) == own
-                and (at := ax._parse_iso(m.get("createdAt"))) and at > self.inbound_at
+                and (at := ax._parse_iso(m.get("createdAt")))
+                and self._newer(at, int(m["id"]))
             }
             if not theirs:
                 return
@@ -263,10 +295,14 @@ class LastLook:
             log.warning("instant last look: live read failed account=%s fan=%s",
                         self.account_id, self.fan_id, exc_info=True)
 
-    async def __call__(self) -> str:
+    async def __call__(self, *, priced: bool = False) -> str:
         if self.inbound_at is None:
             return ""
         from .ai_chatter import _automation_emp_id, _is_named_chatter_send
+        newer = Message.created_at > self.inbound_at
+        if self.inbound_id is not None:
+            newer = or_(newer, and_(Message.created_at == self.inbound_at,
+                                    Message.message_id > self.inbound_id))
         async with get_session() as s:
             rows = (await s.execute(
                 select(Message.message_id, Message.direction, Message.body,
@@ -274,13 +310,13 @@ class LastLook:
                        Message.sent_by_employee_id).where(
                     Message.account_id == self.account_id,
                     Message.fan_id == self.fan_id,
-                    Message.created_at > self.inbound_at,
+                    newer,
                     Message.is_unsent.is_(False),
                 )
             )).all()
         if not rows:
             return ""
-        if not self.mid_reply and any(r.direction == "in" for r in rows):
+        if (priced or not self.mid_reply) and any(r.direction == "in" for r in rows):
             return "fan_spoke_again"
         emp = await _automation_emp_id()
         for r in rows:
@@ -305,11 +341,38 @@ class LastLook:
 
 # ── The queue ────────────────────────────────────────────────────────
 # `"instant": true` in a job's payload puts it on the executor's instant lane.
+INSTANT_LIKE = '%"instant": true%'   # matches enqueue_job's json.dumps
 
-async def _jobs(account_id: str, kind: str, statuses: tuple[str, ...],
-                since: timedelta) -> dict[int, datetime]:
+
+def is_instant_run(payload) -> bool:
+    return isinstance(payload, dict) and payload.get("instant") is True
+
+
+def instant_fan(payload) -> int | None:
+    """The one fan a well-formed instant job answers, else None. The lane is
+    picked by a LIKE on the JSON, so every reader of an instant row asks this
+    rather than indexing the payload: a hand-made row must not stop the lane."""
+    if not is_instant_run(payload):
+        return None
+    ids = payload.get("only_fan_ids")
+    if not isinstance(ids, list) or len(ids) != 1 or isinstance(ids[0], bool):
+        return None
+    try:
+        return int(ids[0])
+    except (TypeError, ValueError):
+        return None
+
+
+def fan_of_row(payload_json: str | None) -> int | None:
+    try:
+        return instant_fan(json.loads(payload_json or "{}"))
+    except ValueError:
+        return None
+
+
+async def jobs_by_fan(account_id: str, kind: str, statuses: tuple[str, ...],
+                      since: timedelta) -> dict[int, datetime]:
     """Fan -> when his newest instant job in one of these states was queued."""
-    from automation_executor import INSTANT_LIKE
     async with get_session() as s:
         rows = (await s.execute(
             select(ScheduledJob.payload_json, ScheduledJob.created_at).where(
@@ -320,26 +383,55 @@ async def _jobs(account_id: str, kind: str, statuses: tuple[str, ...],
                 ScheduledJob.payload_json.like(INSTANT_LIKE),
             ).order_by(ScheduledJob.created_at)
         )).all()
-    return {int(f): at for pj, at in rows for f in json.loads(pj)["only_fan_ids"]}
+    return {f: at for pj, at in rows if (f := fan_of_row(pj)) is not None}
 
 
 async def tried(account_id: str, kind: str) -> dict[int, datetime]:
-    """Fan -> when his last finished instant job was queued (see `covers`)."""
-    return await _jobs(account_id, kind, ("done", "error"), timedelta(hours=2))
+    """Fan -> when his last finished instant job was queued (see `covers`). A fan
+    with one still pending or running (a retry) is not tried yet: it owns him."""
+    done = await jobs_by_fan(account_id, kind, ("done", "error"), timedelta(hours=2))
+    busy = await jobs_by_fan(account_id, kind, ("pending", "running"), timedelta(days=1))
+    return {f: at for f, at in done.items() if f not in busy}
 
 
 async def hand_off(account_id: str, kind: str, fan_ids: list[int],
-                   payload: dict | None = None) -> int:
+                   payload: dict, *, limit: int) -> int:
     """A full sweep found fans who are owed an instant reply: give each their own
     job instead of answering them one after another. Returns how many were new."""
-    if not fan_ids:
+    if not fan_ids or limit <= 0:
         return 0
     import automation_executor as ax
-    busy = await _jobs(account_id, kind, ("pending", "running"), timedelta(days=1))
-    fresh = [int(f) for f in fan_ids if int(f) not in busy]
+    import webhook_dispatch as wd
+    busy = await jobs_by_fan(account_id, kind, ("pending", "running"), timedelta(days=1))
+    fresh = [int(f) for f in fan_ids if int(f) not in busy][:limit]
     for f in fresh:
+        # The webhook's picture floor: his queued picture lands before any words.
+        pic = await wd.imminent_pending_job(account_id, "image_reply", f,
+                                            within_s=PICBACK_CEIL_S)
         await ax.enqueue_job(account_id, kind, payload={
-            **(payload or {}), "only_fan_ids": [f], "instant": True})
+            **payload, "only_fan_ids": [f], "instant": True},
+            run_at=pic[0] if pic is not None else None)
     if fresh:
         ax.wake_supervisor()
     return len(fresh)
+
+
+async def hand_off_owed(account_id: str, kind: str, candidates: list, payload: dict,
+                        budget: int, *, sweep: bool) -> tuple[int, list]:
+    """The lane's cut of one run's candidates, for both engines. Returns (queued,
+    the candidates this run answers itself).
+
+    A full sweep queues the fans owed an instant reply, longest-waiting first,
+    inside its reply budget (each queued job sends a reply of its own); an owed
+    fan over budget waits for the next sweep. An instant run keeps only the fans
+    still owed one: it holds no account lock and only the last look makes that
+    safe, and a turn no longer instant is the ordinary sweep's, a minute away."""
+    if not sweep:
+        return 0, ([c for c in candidates if c.instant] if is_instant_run(payload)
+                   else candidates)
+    owed = sorted((c for c in candidates if c.instant),
+                  key=lambda c: (c.last_in_at or datetime.min, c.fan_id))
+    if not owed:
+        return 0, candidates
+    n = await hand_off(account_id, kind, [c.fan_id for c in owed], payload, limit=budget)
+    return n, [c for c in candidates if not c.instant]

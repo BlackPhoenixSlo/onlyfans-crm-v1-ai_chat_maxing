@@ -369,6 +369,8 @@ async def get_account_config(account_id: str = Query(...)) -> dict[str, Any]:
         # What a NULL cotag_username resolves to (env → built-in) — the editor's
         # placeholder, so the default the box shows is the default that runs.
         "cotag_default_username": media_cotag.handle(),
+        # OF_COTAG_USER_ID wins over every handle, so the editor must say so.
+        "cotag_pinned_user_id": media_cotag.pinned_id(),
         # Include-only audience status (mirror health, ledger, outside queue).
         "audience": audience,
     }
@@ -973,7 +975,7 @@ async def enrich_account_config(body: EnrichBody = Body(...)) -> dict[str, Any]:
             proposed[key] = val[:240]
 
     # What the photos show. A failure here costs these slots, not the proposal.
-    seen: dict[str, Any] = {"facts": {}, "conflicts": []}
+    seen: dict[str, Any] = {"facts": {}, "conflicts": [], "photo_read": "failed"}
     try:
         seen = await _photo_facts.read(
             body.account_id, profile={"persona": persona, "facts": known},
@@ -1011,6 +1013,8 @@ async def enrich_account_config(body: EnrichBody = Body(...)) -> dict[str, Any]:
         "facts": merged,         # what Save would store
         "photos_seen": {k: v["photos"] for k, v in from_photos.items()},
         "photo_conflicts": seen["conflicts"],
+        # "failed" (cap, model down, bad JSON) is not "too_few" — the UI says which.
+        "photo_read": seen["photo_read"],
         "timezone": tz,          # None ⇒ ambiguous, the UI asks
         "timezone_changed": tz_changed,
         "current_timezone": row.timezone,

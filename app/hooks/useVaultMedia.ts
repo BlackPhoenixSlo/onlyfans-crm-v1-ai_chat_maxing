@@ -11,7 +11,7 @@
  */
 
 import { useEffect, useRef } from "react";
-import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type QueryClient, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { relay, type RelayContext, type VaultList, type VaultListsResp, type VaultMedia, type VaultMediaResp } from "@/lib/relay";
 import { perfDelivered, perfError, perfLog, perfOpId } from "@/lib/perfLog";
@@ -144,6 +144,25 @@ export interface UseVaultMediaOpts {
   sort?: "newest" | "oldest";
   /** OF-native vault search (wire param `query`). Empty = no filter. */
   query?: string;
+}
+
+export function prefetchVaultMediaDefault(
+  qc: QueryClient,
+  accountId: string,
+  ctx?: Omit<RelayContext, "accountId">,
+) {
+  const queryKey = [...vaultMediaKey(accountId), "all", null, "newest", ""] as const;
+  if (qc.getQueryData(queryKey)) return Promise.resolve();
+  return qc.prefetchInfiniteQuery({
+    queryKey,
+    initialPageParam: 0,
+    queryFn: () =>
+      relay.get<VaultMediaResp>(
+        `/api/of/v2/vault/media?limit=${PAGE}&offset=0&type=all&sort=desc`,
+        { accountId, ...ctx },
+      ),
+    staleTime: 60_000,
+  });
 }
 
 export function useVaultMedia(opts: UseVaultMediaOpts) {

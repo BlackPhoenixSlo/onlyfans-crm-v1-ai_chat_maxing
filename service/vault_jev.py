@@ -8,7 +8,6 @@ import logging
 import math
 import os
 import threading
-import time
 from datetime import datetime
 from typing import Any, TypedDict
 
@@ -306,8 +305,12 @@ async def nudenet_scores_optional(data: bytes) -> dict[str, float] | None:
     global _nn_gate
     if _nn_gate is None:
         _nn_gate = asyncio.Semaphore(1)
-    async with _nn_gate:
-        return await asyncio.to_thread(_detect_sync, data)
+    try:
+        async with _nn_gate:
+            return await asyncio.to_thread(_detect_sync, data)
+    except Exception as e:  # noqa: BLE001
+        log.warning("NudeNet detect failed, continuing Jev-only: %s: %s", type(e).__name__, e)
+        return None
 
 
 class TypeSafeHTTPError(Exception):
@@ -392,17 +395,45 @@ async def _ask(key: str, state: dict[str, bytes], qs: dict[str, dict]) -> dict[s
         raise RuntimeError("no response from TypeSafe")
     if resp.status_code >= 400:
         raise TypeSafeHTTPError(resp.status_code, resp.text[:300])
-    out = resp.json()
-    if not isinstance(out, dict):
+    try:
+        return resp.json()
+    except ValueError:
+        # A 200 is billed even when its body is garbage: no answers here, so the reserve is charged.
+        return {"error": f"undecodable reply: {resp.text[:200]}"}
+
+
+def _billed(resp: Any) -> int:
+    # A 200 is billed whether or not it is usable; no usage figure → charge the per-call reserve.
+    u = resp.get("usage") if isinstance(resp, dict) else None
+    n = u.get("input_tokens") if isinstance(u, dict) else None
+    return int(n) if isinstance(n, (int, float)) and not isinstance(n, bool) and n > 0 else RESERVE_TOKENS
+
+
+def _answered(resp: Any, qs: dict[str, dict]) -> dict[str, Any]:
+    if not isinstance(resp, dict):
         raise ValueError("Jev returned non-object JSON")
-    missing = [q for q in qs if q not in (out.get("answers") or {})]
+    a = resp.get("answers")
+    missing = [q for q in qs if not isinstance(a, dict) or q not in a]
     if missing:
         raise ValueError(f"Jev answered without {missing[:3]}")
-    return out
+    bad = [q for q, spec in qs.items() if not _shape_ok(a[q], spec)]
+    if bad:
+        raise ValueError(f"Jev answered malformed {bad[:3]}")
+    return resp
 
 
-def _tokens(resp: dict[str, Any]) -> int:
-    return int(((resp.get("usage") or {}).get("input_tokens")) or 0)
+def _num(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _shape_ok(x: Any, spec: dict[str, Any]) -> bool:
+    if not isinstance(x, dict):
+        return False
+    if spec.get("type") != "choice":
+        return _num(x.get("noul"))
+    pr = x.get("probabilities")
+    return (x.get("choice") in (spec.get("criteria") or {}) and isinstance(pr, dict) and bool(pr)
+            and all(_num(v) for v in pr.values()))
 
 
 def cost_millicents(tokens_in: int) -> int:
@@ -424,6 +455,8 @@ KEY_ERROR_KIND = {"no_key": "missing", "key_invalid": "invalid", "key_no_credit"
 
 
 def _failed(e: BaseException) -> str:
+    if isinstance(e, llm_client.LLMCapExceeded):
+        return "capped"
     if isinstance(e, TypeSafeHTTPError):
         if e.status == 400 and rules.REJECT_TEXT[1] in str(e):
             return rules.REJECTED
@@ -462,6 +495,26 @@ async def _settled(coros: list[Any]) -> list[Any]:
     return out
 
 
+async def _meter(account_id: str, reserve_tokens: int, request: dict[str, Any]) -> llm_client.ExternalMeter | JevResult:
+    try:
+        hold = await llm_client.reserve_external(
+            account_id, PROVIDER, MODEL, cost_millicents(reserve_tokens), purpose=PURPOSE, request=request)
+    except llm_client.LLMCapExceeded as e:
+        return JevResult(ok=False, status="capped", detail=str(e), cost_millicents=0, tok=0)
+    return llm_client.ExternalMeter(hold, price=cost_millicents)
+
+
+async def _metered_ask(meter: llm_client.ExternalMeter, key: str, state: dict[str, bytes],
+                       qs: dict[str, dict]) -> dict[str, Any]:
+    try:
+        r = await _ask(key, state, qs)
+    except asyncio.CancelledError:
+        meter.tokens_in += RESERVE_TOKENS  # the provider may bill a request we stopped waiting for
+        raise
+    meter.tokens_in += _billed(r)
+    return _answered(r, qs)
+
+
 async def run(account_id: str, data: bytes) -> JevResult:
     from PIL import Image as PImage
 
@@ -475,64 +528,55 @@ async def run(account_id: str, data: bytes) -> JevResult:
         return JevResult(ok=False, status="error", detail=f"unreadable still: {type(e).__name__}: {e}"[:300],
                          cost_millicents=0, tok=0)
 
-    try:
-        hold = await llm_client.reserve_external(
-            account_id, PROVIDER, MODEL, cost_millicents(RESERVE_TOKENS), purpose=PURPOSE,
-            request={"questions": len(Q), "edges": [EDGE, EDGE2, EDGE_L], "px": px})
-    except llm_client.LLMCapExceeded as e:
-        return JevResult(ok=False, status="capped", detail=str(e), cost_millicents=0, tok=0)
+    meter = await _meter(account_id, RESERVE_TOKENS,
+                         {"questions": len(Q), "edges": [EDGE, EDGE2, EDGE_L], "px": px})
+    if not isinstance(meter, llm_client.ExternalMeter):
+        return meter
 
     rec: dict[str, Any] = {}
     passes: list[str] = []
     skipped: dict[str, str] = {}
-    tok = 0
-    t0 = time.monotonic()
     try:
-        async def p1() -> None:
-            nonlocal tok
-            r = await _ask(key, {"photo": await asyncio.to_thread(shrink, data, EDGE)}, Q)
-            rec["resp"] = r; passes.append("1"); tok += _tokens(r)
+        async with meter:
+            async def p1() -> None:
+                rec["resp"] = await _metered_ask(meter, key, {"photo": await asyncio.to_thread(shrink, data, EDGE)}, Q)
+                passes.append("1")
 
-        async def followup(p: str, state: dict[str, bytes], questions: dict[str, dict]) -> None:
-            nonlocal tok
-            try:
-                r = await _ask(key, state, questions)
-            except Exception as e:
-                if _failed(e) != rules.REJECTED:
-                    raise
-                skipped[f"{p}s"] = "rejected"
-                return
-            rec[rules.RESP[p]] = r
-            passes.append(p)
-            tok += _tokens(r)
+            async def followup(p: str, state: dict[str, bytes], questions: dict[str, dict]) -> None:
+                await meter.admit(cost_millicents(RESERVE_TOKENS))
+                try:
+                    r = await _metered_ask(meter, key, state, questions)
+                except Exception as e:
+                    if _failed(e) != rules.REJECTED:
+                        raise
+                    skipped[f"{p}s"] = "rejected"
+                    return
+                rec[rules.RESP[p]] = r
+                passes.append(p)
 
-        _, scores = await _settled([p1(), nudenet_scores_optional(data)])
-        d = rules.derive8(rec)
-        if d["need2"]:
-            await followup("2", {"photo": await asyncio.to_thread(shrink, data, EDGE2)}, Q2)
+            _, scores = await _settled([p1(), nudenet_scores_optional(data)])
             d = rules.derive8(rec)
-        if d["needL"]:
-            def _crop_state() -> dict[str, bytes]:
-                return {k: enc(v, EDGE_L) for k, v in crops(data, "lower").items()}
-            st = await asyncio.to_thread(_crop_state)
-            if _crops_big_enough(st):
-                await followup("L", st, crop_questions(st, "lower"))
-            else:
-                skipped["Ls"] = "small"
-        d = rules.final(rec, scores)
+            if d["need2"]:
+                await followup("2", {"photo": await asyncio.to_thread(shrink, data, EDGE2)}, Q2)
+                d = rules.derive8(rec)
+            if d["needL"]:
+                def _crop_state() -> dict[str, bytes]:
+                    return {k: enc(v, EDGE_L) for k, v in crops(data, "lower").items()}
+                st = await asyncio.to_thread(_crop_state)
+                if _crops_big_enough(st):
+                    await followup("L", st, crop_questions(st, "lower"))
+                else:
+                    skipped["Ls"] = "small"
+            d = rules.final(rec, scores)
+            meter.response = f"lane5={d['lane5']} passes={','.join(passes)}"
+            tok = meter.tokens_in
+            b = rules.blob(d, scores, passes=passes, tok=tok, px=px, at=datetime.utcnow().isoformat(),
+                           answers=rules.overlay(rec, d))
+            b.update(skipped)
     except Exception as e:  # noqa: BLE001
-        actual = cost_millicents(tok)
-        await hold.done(actual, tokens_in=tok, ok=False, error=f"{type(e).__name__}: {e}"[:300],
-                        latency_ms=int((time.monotonic() - t0) * 1000))
         log.warning("vault_jev failed account=%s passes=%s: %s", account_id, passes, type(e).__name__)
-        return _failure(e, actual, tok)
-    actual = cost_millicents(tok)
-    await hold.done(actual, tokens_in=tok, ok=True, latency_ms=int((time.monotonic() - t0) * 1000),
-                    response=f"lane5={d['lane5']} passes={','.join(passes)}")
-    b = rules.blob(d, scores, passes=passes, tok=tok, px=px, at=datetime.utcnow().isoformat(),
-                   answers=rules.overlay(rec, d))
-    b.update(skipped)
-    return JevResult(ok=True, status="ok", blob=b, cost_millicents=actual, tok=tok)
+        return _failure(e, meter.actual_mc, meter.tokens_in)
+    return JevResult(ok=True, status="ok", blob=b, cost_millicents=meter.actual_mc, tok=tok)
 
 
 async def run_video(account_id: str, frames: list[bytes], *, src: str = "frames", review: str | None = None,
@@ -550,26 +594,22 @@ async def run_video(account_id: str, frames: list[bytes], *, src: str = "frames"
     except Exception as e:  # noqa: BLE001
         return JevResult(ok=False, status="error", detail=f"unreadable frame: {type(e).__name__}: {e}"[:300],
                          cost_millicents=0, tok=0)
-    try:
-        hold = await llm_client.reserve_external(
-            account_id, PROVIDER, MODEL, cost_millicents(RESERVE_TOKENS * len(frames)), purpose=PURPOSE,
-            request={"questions": len(Q), "frames": len(frames), "src": src, "px": px[0]})
-    except llm_client.LLMCapExceeded as e:
-        return JevResult(ok=False, status="capped", detail=str(e), cost_millicents=0, tok=0)
+    meter = await _meter(account_id, RESERVE_TOKENS * len(frames),
+                         {"questions": len(Q), "frames": len(frames), "src": src, "px": px[0]})
+    if not isinstance(meter, llm_client.ExternalMeter):
+        return meter
 
     sem = asyncio.Semaphore(FRAME_CONCURRENCY)
-    tok = 0
     packs: list[dict[str, Any]] = [{"px": p} for p in px]
     recs: list[dict[str, Any]] = [{} for _ in frames]
     refused: list[BaseException] = []
 
     async def ask(i: int, p: str, state: dict[str, bytes], qs: dict[str, dict]) -> None:
-        nonlocal tok
         async with sem:
             if refused:
                 raise refused[0]
             try:
-                r = await _ask(key, state, qs)
+                r = await _metered_ask(meter, key, state, qs)
             except Exception as e:
                 status = _failed(e)
                 if p != "1" and status == rules.REJECTED:
@@ -578,7 +618,6 @@ async def run_video(account_id: str, frames: list[bytes], *, src: str = "frames"
                 if status in KEY_ERROR_KIND:
                     refused.append(e)
                 raise
-        tok += _tokens(r)
         packs[i][p] = rules.pack(r["answers"], rules.ORDER[p])
         recs[i][rules.RESP[p]] = {"answers": rules.unpack(packs[i][p], rules.ORDER[p])}
 
@@ -597,44 +636,45 @@ async def run_video(account_id: str, frames: list[bytes], *, src: str = "frames"
             return
         await ask(i, "L", st, crop_questions(st, "lower"))
 
-    t0 = time.monotonic()
     try:
-        got = await _gather_all([*(p1(i) for i in range(len(frames))), *(nudenet_scores_optional(f) for f in frames)])
-        full_reads, scores_all = got[:len(frames)], got[len(frames):]
-        rejected = {i for i, value in enumerate(full_reads)
-                    if isinstance(value, BaseException) and _failed(value) == rules.REJECTED}
-        if refused:
-            raise refused[0]
-        if len(rejected) == len(frames):
-            _raise_first(full_reads)
-        kept = [i for i in range(len(frames)) if i not in rejected]
-        _raise_first([*(full_reads[i] for i in kept), *scores_all])
-        kept_recs = [recs[i] for i in kept]
-        await _settled([p2(kept[i]) for i in rules.video_targets(kept_recs, "need2")])
-        await _settled([pl(kept[i]) for i in rules.video_targets(kept_recs, "needL")])
-        recs, packs, px = kept_recs, [packs[i] for i in kept], [px[i] for i in kept]
-        scores: list[dict[str, float] | None] = [
-            ({c: scores_all[i].get(c, 0) for c in rules.NN} if isinstance(scores_all[i], dict) else None)
-            for i in kept
-        ]
-        ds, top = rules.video_final(recs, scores)
+        async with meter:
+            got = await _gather_all([*(p1(i) for i in range(len(frames))),
+                                     *(nudenet_scores_optional(f) for f in frames)])
+            full_reads, scores_all = got[:len(frames)], got[len(frames):]
+            rejected = {i for i, value in enumerate(full_reads)
+                        if isinstance(value, BaseException) and _failed(value) == rules.REJECTED}
+            if refused:
+                raise refused[0]
+            if len(rejected) == len(frames):
+                _raise_first(full_reads)
+            kept = [i for i in range(len(frames)) if i not in rejected]
+            _raise_first([*(full_reads[i] for i in kept), *scores_all])
+            kept_recs = [recs[i] for i in kept]
+            for p, need in ((p2, "need2"), (pl, "needL")):
+                targets = rules.video_targets(kept_recs, need)
+                if targets:
+                    await meter.admit(cost_millicents(RESERVE_TOKENS * len(targets)))
+                await _settled([p(kept[i]) for i in targets])
+            recs, packs, px = kept_recs, [packs[i] for i in kept], [px[i] for i in kept]
+            scores: list[dict[str, float] | None] = [
+                ({c: scores_all[i].get(c, 0) for c in rules.NN} if isinstance(scores_all[i], dict) else None)
+                for i in kept
+            ]
+            ds, top = rules.video_final(recs, scores)
+            passes = [p for p in rules.ORDER if any(p in f for f in packs)]
+            meter.response = (f"lane5={ds[top]['lane5']} frame={top}/{len(frames)} src={src} "
+                              f"passes={','.join(passes)}")
+            for f, d, s in zip(packs, ds, scores):
+                f["nn"] = [s[c] for c in rules.NN] if s is not None else None
+                f["lane5"] = d["lane5"]
+            tok = meter.tokens_in
+            b = rules.video_blob(ds, top, recs, scores, frames=packs, passes=passes, tok=tok, px=px,
+                                 at=datetime.utcnow().isoformat(), src=src,
+                                 review=review or ("few_frames" if rejected else None), nbytes=nbytes)
     except Exception as e:  # noqa: BLE001
-        actual = cost_millicents(tok)
-        await hold.done(actual, tokens_in=tok, ok=False, error=f"{type(e).__name__}: {e}"[:300],
-                        latency_ms=int((time.monotonic() - t0) * 1000))
         log.warning("vault_jev video failed account=%s frames=%s: %s", account_id, len(frames), type(e).__name__)
-        return _failure(e, actual, tok)
-    passes = [p for p in rules.ORDER if any(p in f for f in packs)]
-    for f, d, s in zip(packs, ds, scores):
-        f["nn"] = [s[c] for c in rules.NN] if s is not None else None
-        f["lane5"] = d["lane5"]
-    actual = cost_millicents(tok)
-    await hold.done(actual, tokens_in=tok, ok=True, latency_ms=int((time.monotonic() - t0) * 1000),
-                    response=f"lane5={ds[top]['lane5']} frame={top}/{len(frames)} src={src} passes={','.join(passes)}")
-    b = rules.video_blob(ds, top, recs, scores, frames=packs, passes=passes, tok=tok, px=px,
-                         at=datetime.utcnow().isoformat(), src=src,
-                         review=review or ("few_frames" if rejected else None), nbytes=nbytes)
-    return JevResult(ok=True, status="ok", blob=b, cost_millicents=actual, tok=tok)
+        return _failure(e, meter.actual_mc, meter.tokens_in)
+    return JevResult(ok=True, status="ok", blob=b, cost_millicents=meter.actual_mc, tok=tok)
 
 
 def _failure(e: Exception, actual: int, tok: int) -> JevResult:
@@ -646,8 +686,14 @@ def merge(prev: dict[str, Any], res: JevResult, now: datetime) -> dict[str, Any]
     out = dict(prev)
     if res.get("ok"):
         out[rules.JEV_KEY] = res["blob"]
+        out.pop(rules.LAST_ERROR_KEY, None)
     elif res.get("status") != "capped":
         old = prev.get(rules.JEV_KEY) if isinstance(prev.get(rules.JEV_KEY), dict) else {}
+        if rules.current(prev):
+            # A failed re-read must not cost the item the good reading it already had.
+            out[rules.LAST_ERROR_KEY] = {"status": res.get("status"), "error": str(res.get("detail") or "")[:200],
+                                   "failed_at": now.isoformat()}
+            return out
         out[rules.JEV_KEY] = rules.keep_reject(prev, {
             **old, "v": old.get("v", rules.VERSION), "status": res.get("status"),
             "error": str(res.get("detail") or "")[:200], "failed_at": now.isoformat(),

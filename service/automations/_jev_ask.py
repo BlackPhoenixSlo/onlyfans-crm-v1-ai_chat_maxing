@@ -13,6 +13,7 @@ from typing import Any, Iterable
 import llm_client
 import llm_external
 from ._funnel_routing import strip_html
+from ._reaction import LABELS as _REACTION_LABELS
 
 log = logging.getLogger("of-relay.automation.jev_ask")
 
@@ -71,7 +72,7 @@ _QUESTIONS: dict[str, dict[str, Any]] = {
             "true": (
                 "He says yes, sure, send it, he wants it, he will unlock or buy it, asks her "
                 "to show him or give clues/hints about what she teased, sends a heart/like "
-                "reaction (e.g. '[he liked your last message ❤️]') ONLY when `her_last_line` "
+                f"reaction (e.g. '{_REACTION_LABELS['like']}') ONLY when `her_last_line` "
                 "explicitly offered or asked if she should tease/show him more, follows up "
                 "eagerly ('?', 'well?') after a sexual tease, or says he already unlocked it"
             ),
@@ -99,6 +100,18 @@ _HINT_LABELS: dict[str, str] = {
     "price": "he asked about a price or what content costs",
     "says_yes_to_offer": "he accepted or said yes to what you offered or teased",
 }
+_HINT_FALLBACK = "he showed buying intent"
+HINT_WHY: tuple[str, ...] = (*_HINT_LABELS.values(), _HINT_FALLBACK)
+
+HINT_HEADER = "BUY INTENT HINT (Jev)"
+# Every line of the hint but the header and the `SELL: yes` example. `_sell_signal`
+# strips an echo of any of them, so the wording lives only here.
+HINT_LINES: tuple[str, ...] = (
+    "A matching vault PPV can attach automatically to this reply. "
+    "Unless it is clearly the wrong moment to sell (he is upset, venting, or not buying), "
+    "write your normal reply and end on a new final line with ONLY:",
+    "(Never mention prices or pic counts. Omit SELL: yes only if you decide to hold off.)",
+)
 
 
 def prompt_hint(via: str | None) -> str:
@@ -110,14 +123,12 @@ def prompt_hint(via: str | None) -> str:
     if not via:
         return ""
     key = str(via).removeprefix("jev:")
-    why = _HINT_LABELS.get(key, "he showed buying intent")
+    why = _HINT_LABELS.get(key, _HINT_FALLBACK)
     return (
-        f"BUY INTENT HINT (Jev): {why}.\n"
-        "A matching vault PPV can attach automatically to this reply. "
-        "Unless it is clearly the wrong moment to sell (he is upset, venting, or not buying), "
-        "write your normal reply and end on a new final line with ONLY:\n"
+        f"{HINT_HEADER}: {why}.\n"
+        f"{HINT_LINES[0]}\n"
         "SELL: yes\n"
-        "(Never mention prices or pic counts. Omit SELL: yes only if you decide to hold off.)"
+        f"{HINT_LINES[1]}"
     )
 
 
@@ -184,9 +195,11 @@ def build_state(
         else:
             direction = str(getattr(entry, "direction", "") or "")
             body = _clean(getattr(entry, "body", ""), 300)
-        if not body:
+        is_her = direction.lower() in ("out", "her")
+        # A wordless bubble of hers (GIF, media) still ends his burst.
+        if not body and not is_her:
             continue
-        parsed.append((direction.lower() in ("out", "her"), body))
+        parsed.append((is_her, body))
 
     # Drop trailing outbound rows that landed after his latest inbound (e.g. mass
     # broadcasts) so her_last_line stays what he actually replied to.
@@ -195,8 +208,9 @@ def build_state(
         parsed = parsed[:last_fan_idx + 1]
 
     window = parsed[-_THREAD_MAX:]
-    thread_rows = [{"from": "her" if is_her else "fan", "text": body} for is_her, body in window]
-    her_last = next((body for is_her, body in reversed(window) if is_her), "none")
+    thread_rows = [{"from": "her" if is_her else "fan", "text": body}
+                   for is_her, body in window if body]
+    her_last = next((body for is_her, body in reversed(window) if is_her and body), "none")
 
     burst: list[str] = []
     if last_fan_idx is not None:
@@ -209,7 +223,9 @@ def build_state(
     if fan_clean:
         if not burst:
             burst = [fan_clean]
-        elif burst[-1] != fan_clean and not fan_clean.startswith(burst[-1]):
+        elif fan_clean.startswith(burst[-1]):
+            burst[-1] = fan_clean   # the history copy is clipped shorter
+        else:
             burst = (burst + [fan_clean])[-_BURST_MAX:]
 
     return {
@@ -235,13 +251,14 @@ def _pick_hit(scores: dict[str, float], threshold: float) -> str | None:
     return best_q
 
 
-def _parse_scores(data: dict[str, Any]) -> dict[str, float]:
+def _parse_scores(data: dict[str, Any],
+                  questions: Iterable[str] = _QUESTIONS) -> dict[str, float]:
     """Validate that every question returned a real numeric probability in [0, 1]."""
     answers = data.get("answers")
     if not isinstance(answers, dict):
         raise ValueError("missing answers object")
     scores: dict[str, float] = {}
-    for qid in _QUESTIONS:
+    for qid in questions:
         raw = answers.get(qid)
         if not isinstance(raw, dict):
             raise ValueError(f"missing answer for {qid}")
@@ -259,13 +276,15 @@ async def _post_system_one(
     account_id: str,
     fan_id: int,
     state: dict[str, Any],
+    questions: dict[str, dict[str, Any]] = _QUESTIONS,
+    purpose: str = "jev_ask",
 ) -> tuple[dict[str, float], int]:
-    payload = {"model": MODEL, "state": state, "questions": _QUESTIONS}
+    payload = {"model": MODEL, "state": state, "questions": questions}
     data, ms = await llm_external.post_external_json(
         provider="typesafe",
         path=SYSTEM_ONE_PATH,
         payload=payload,
-        purpose="jev_ask",
+        purpose=purpose,
         account_id=str(account_id),
         fan_id=int(fan_id),
         model=MODEL,
@@ -273,7 +292,7 @@ async def _post_system_one(
         max_attempts=2,
         est_millicents=20,
     )
-    return _parse_scores(data), ms
+    return _parse_scores(data, questions), ms
 
 
 def _state_cache_key(state: dict[str, Any], at: datetime | None) -> str:

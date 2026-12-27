@@ -109,13 +109,14 @@ def group_unsold(rows: list[dict[str, Any]], bound: set[int]
     return out
 
 
-def group_brief(group: dict[str, Any]) -> str:
+def group_brief(group: dict[str, Any], voice: str | None = "her") -> str:
     """The facts block for one group.
 
     Built from its STRONGEST item (the one the caption is really selling) plus a
     line describing the rest, so the model writes about a real piece instead of
     an average of several.
     """
+    from automations.describe_media import caption_register
     lead = group["items"][0]
     facts = vault_ai_brief.item_facts(
         lead["fields"], description=lead["text"],
@@ -128,12 +129,11 @@ def group_brief(group: dict[str, Any]) -> str:
         f"{group['outfit']} shoot, sold as ONE bundle. The facts above are its "
         f"strongest piece; the rest are the same outfit and no more explicit.\n\n"
         f"{vault_ai_brief.SELLING_BRIEF}\n\n"
+        f"{caption_register(voice, 'mass')}\n"
         f"Return STRICT JSON only, no markdown:\n{_SCHEMA}\n"
-        "The caption is what she DMs him — ONE dirty, explicit, shameless texting line "
-        "in her voice (lowercase, 'u'/'ur'/'rn', '..' pauses, at most one emoji). Make "
-        "the words alone get him hard, matched strictly to what the facts show — never "
-        "tame or vague, never invent acts/garments/toys/cumming not in the facts. "
-        "Do not name a price. Do not mention how many photos or videos there are."
+        "The caption is the creator's own first-person DM line — ONE dirty, "
+        "explicit texting line, at most one emoji. Do not name a price. Do not "
+        "mention how many photos or videos there are."
     )
 
 
@@ -175,11 +175,13 @@ async def generate_lines(account_id: str, *, limit: int = MAX_GROUPS,
     proposals: list[dict[str, Any]] = []
     errors: list[str] = []
     spent = 0
+    from automations._common import load_voice_blocks
+    voice = (await load_voice_blocks(account_id)).voice
     for g in groups:
         try:
             res = await llm_client.chat(
                 model=model,
-                messages=[{"role": "user", "content": group_brief(g)}],
+                messages=[{"role": "user", "content": group_brief(g, voice)}],
                 purpose="catalog_copy", account_id=account_id, temperature=0.8)
         except LLMCapExceeded as e:
             errors.append(f"daily LLM cap reached after {len(proposals)} line(s)")

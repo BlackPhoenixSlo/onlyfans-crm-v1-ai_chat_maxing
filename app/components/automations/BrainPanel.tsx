@@ -12,7 +12,7 @@
  * slots from the Nudge tab.
  */
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Button, Card, Input } from "@/components/ui/primitives";
 import { EditRawJsonButton } from "@/components/settings/JsonConfigModal";
@@ -46,7 +46,7 @@ import FanProfilesSection from "@/components/automations/FanProfilesSection";
 import {
   clockColumns, clockOptions, localTimeAtOffset, localTimeIn, storedClock, utcLabel, zoneOffsetNow,
 } from "@/lib/creatorClock";
-import { useEnrichPersona } from "@/hooks/useAccountConfig";
+import { useEnrichPersona, type EnrichResult } from "@/hooks/useAccountConfig";
 import { useStyleConfig, useSaveStyleConfig } from "@/hooks/useStyleConfig";
 
 // The welcome automation's default cadence: poll OF's new-subscriber feed every
@@ -374,6 +374,27 @@ const textareaCls =
 const selectCls =
   "w-full rounded-lg bg-bg-elev-1 border border-border text-sm px-2 py-1.5 text-fg focus:outline-none focus:ring-2 focus:ring-accent/40";
 
+/** What an Enrich reply may change in the form, or null when it must be dropped.
+ *  The reply is async: the operator can switch accounts (or type into a box) while
+ *  it is in flight, and a reply written into another account's form is saved under
+ *  that account. So: only the account it was asked for, and only boxes still empty.
+ *  EXPORTED for its own test. */
+export function enrichFormPatch(
+  askedFor: string,
+  current: { accountId: string | null; facts: Record<string, string> },
+  res: Pick<EnrichResult, "account_id" | "proposed">,
+): { facts: Record<string, string>; filled: string[] } | null {
+  if (current.accountId !== askedFor || res.account_id !== askedFor) return null;
+  const facts = { ...current.facts };
+  const filled: string[] = [];
+  for (const [key, val] of Object.entries(res.proposed ?? {})) {
+    if (!val || (facts[key] ?? "").trim()) continue;
+    facts[key] = val;
+    filled.push(key);
+  }
+  return { facts, filled };
+}
+
 export default function BrainPanel() {
   const accounts = useActiveAccounts();
   const [accountId, setAccountId] = useState<string | null>(null);
@@ -383,9 +404,13 @@ export default function BrainPanel() {
   }, [accounts, accountId]);
 
   const cfgQ = useAccountConfig(accountId);
+  const accountRef = useRef(accountId);
+  accountRef.current = accountId;
   const saveM = useSaveAccountConfig(accountId);
 
   const [form, setForm] = useState<BrainConfig | null>(null);
+  const formRef = useRef(form);
+  formRef.current = form;
   const [mediaCache, setMediaCache] = useState<Record<number, VaultMedia>>({});
   const [pickerSlot, setPickerSlot] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
@@ -503,6 +528,9 @@ export default function BrainPanel() {
     setFollowupMsg(null);
     setFollowupPreview(null);
     setFollowupPreviewFan("");
+    setEnrichMsg(null);
+    setPhotoConflicts([]);
+    setEnrichedKeys([]);
   }, [accountId]);
   // Seed the welcome toggle/cadence from the existing rule (or the defaults when
   // no rule exists yet). Keyed on the rule's identity so a later poll doesn't
@@ -617,6 +645,7 @@ export default function BrainPanel() {
   // What an empty "Username to tag" box resolves to — served by the API so the
   // placeholder shown is the default that actually runs.
   const cotagDefault = cfgQ.data?.cotag_default_username || "";
+  const cotagPinned = cfgQ.data?.cotag_pinned_user_id ?? null;
   // Resolve the SAVED slot image ids (and the two preview image ids) back to
   // VaultMedia so the slots/preview render real thumbnails on load — mediaCache
   // only ever holds images the operator just picked this session. The lookup
@@ -783,12 +812,18 @@ export default function BrainPanel() {
   // Eastern creator.
   async function runEnrich() {
     if (!accountId || !form) return;
+    const askedFor = accountId;
     setEnrichMsg(null);
     setPhotoConflicts([]);
     try {
-      const res = await enrichM.mutateAsync({ account_id: accountId });
-      const filled = Object.keys(res.proposed ?? {});
-      setForm((f) => (f ? { ...f, persona_facts: res.facts ?? {} } : f));
+      const res = await enrichM.mutateAsync({ account_id: askedFor });
+      // Against the form as it is NOW, so a box typed into mid-flight is kept and not counted as filled.
+      const latest = formRef.current;
+      const patch = latest && enrichFormPatch(
+        askedFor, { accountId: accountRef.current, facts: latest.persona_facts ?? {} }, res);
+      if (!patch) return;
+      const filled = patch.filled;
+      setForm((f) => (f ? { ...f, persona_facts: patch.facts } : f));
       setEnrichedKeys(filled);
       setPhotoConflicts(res.photo_conflicts ?? []);
       const clockChanged = res.utc_offset !== clock;
@@ -801,6 +836,8 @@ export default function BrainPanel() {
         const label = factFields.find((f) => f.key === key)?.label ?? key;
         bits.push(`${label.toLowerCase()} read from ${n} photos`);
       }
+      if (res.photo_read === "failed") bits.push("photo read failed — looks/tattoos/pets not checked, try again");
+      else if (res.photo_read === "too_few") bits.push("too few described solo photos for looks/tattoos/pets");
       if (typeof res.utc_offset === "number" && clockChanged) {
         bits.push(`clock → ${utcLabel(res.utc_offset)}` +
                   (res.timezone ? ` (${res.timezone})` : ""));
@@ -808,7 +845,7 @@ export default function BrainPanel() {
       setEnrichMsg(`${bits.join(" · ")}. Review, then Save.`);
       setMsg(null);
     } catch (e) {
-      setEnrichMsg(e instanceof Error ? e.message : "enrich failed");
+      if (accountRef.current === askedFor) setEnrichMsg(e instanceof Error ? e.message : "enrich failed");
     }
   }
 
@@ -1171,8 +1208,8 @@ export default function BrainPanel() {
               <button
                 type="button"
                 onClick={runEnrich}
-                // Also gated on the slate having rendered. Enrich replaces
-                // `persona_facts` wholesale and says "review, then Save" — so
+                // Also gated on the slate having rendered. Enrich fills
+                // `persona_facts` boxes and says "review, then Save" — so
                 // with no boxes on screen it would be asking for a review of
                 // something invisible, and Save would persist it unread. Same
                 // rule as Reset one section up: a control that cannot be
@@ -1419,9 +1456,11 @@ export default function BrainPanel() {
                 placeholder={cotagDefault ? `@${cotagDefault} (default)` : "@handle (off when empty)"}
               />
               <span className="block text-[11px] text-fg-dim">
-                {cotagDefault
-                  ? `Leave empty to use the default, @${cotagDefault}.`
-                  : "Leave empty to turn off auto-tagging on this account."}
+                {cotagPinned != null
+                  ? `Server pins OF user ${cotagPinned} (OF_COTAG_USER_ID) — that id is tagged whatever this box says.`
+                  : cotagDefault
+                    ? `Leave empty to use the default, @${cotagDefault}.`
+                    : "Leave empty to turn off auto-tagging on this account."}
               </span>
             </label>
           </div>

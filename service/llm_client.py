@@ -51,14 +51,15 @@ import logging
 import os
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 from sqlalchemy import select, update as sa_update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
+import chat_text
 import tenant_keys
 from db.engine import get_session
 from db.models import AccountAiConfig, GrokCall, GrokDailyCost
@@ -105,29 +106,21 @@ _provider_unhealthy_until: dict[str, float] = {}
 # Defensive: strip a <think>…</think> reasoning block if a provider ever inlines
 # it into `content` instead of the separate `reasoning_content` field.
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+# Chat cleaner, after entity decode: also an unfinished block cut by max_tokens.
+_THINK_OR_TAIL_RE = re.compile(r"<think>.*?(?:</think>|\Z)", re.DOTALL | re.IGNORECASE)
 # Strip a ```json … ``` (or bare ```) fence some models wrap JSON output in.
 _FENCE_RE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.IGNORECASE)
-# Scraped-HTML fine-tune leaks (<p>, </p>, <br/>, <>, etc.) in plain chat replies.
-# Scoped to real HTML tag names + bare <> / </> so `<3` and `>>OFFER` stay untouched.
-_HTML_BLOCK_TAG_RE = re.compile(
-    r"</?(?:p|div|br|li|ul|ol|hr|h[1-6]|blockquote|tr|td|th)\b[^>]*>|</?\s*>",
-    re.IGNORECASE,
-)
-_HTML_INLINE_TAG_RE = re.compile(
-    r"</?(?:span|b|i|em|strong|u|s|a|font|small|big|mark|code|pre|sub|sup)\b[^>]*>",
-    re.IGNORECASE,
-)
+# Shard of a tag cut by max_tokens / stop sequences (`</p`, `<p class="x`).
 _HTML_TRAILING_SHARD_RE = re.compile(
-    r"</?(?:p|div|br|span|strong|em)\s*$", re.IGNORECASE
+    r"</?(?:p|div|br|span|strong|em)\b[^>\n]*$", re.IGNORECASE
 )
 _HTML_LEADING_SHARD_RE = re.compile(
     r"^[ \t]*/?(?:p|div|br|span|strong|em)>[ \t]*", re.IGNORECASE | re.MULTILINE
 )
-_PIPE_BREAK_RE = re.compile(r"[ \t]+\|[ \t]+")
-_SEMI_BREAK_RE = re.compile(r";[ \t]+(?![)DPp3(-])")
-_FAKE_FAN_TURN_RE = re.compile(r"(?im)\n[ \t]*(?:fan|user|him)[ \t]*:")
+# Also after a `|`/`;` separator: marker lines are never split, so
+# `hey | FAN: yes | SELL: yes` keeps its fake turn on one line.
+_FAKE_FAN_TURN_RE = re.compile(r"(?im)(?:^|[|;])[ \t]*(?:fan|user|him)[ \t]*:")
 _LEAD_SPEAKER_RE = re.compile(r"(?i)^(?:you|assistant|creator|model|bot)[ \t]*:[ \t]*")
-_LEAD_STRAY_PUNCT_RE = re.compile(r"^[,;]+[ \t]+")
 _MULTI_NL_RE = re.compile(r"\n{3,}")
 _SENT_END_RE = re.compile(r"[.!?…](?=\s|$)")
 
@@ -141,6 +134,12 @@ class LLMError(Exception):
 class LLMConfigError(LLMError):
     """Unknown model, unknown provider, or missing/empty API key. Fail fast —
     never silently POST a None bearer token."""
+
+
+class LLMProviderUnavailable(LLMConfigError):
+    """The provider is not configured here (no/invalid base URL, no key at all).
+    The only config error a fallback chain may route around: a billing refusal
+    (two keyed owners) must surface, never move the bill to another provider."""
 
 
 class LLMCapExceeded(LLMError):
@@ -352,7 +351,7 @@ async def _tenant_api_key(account_id: str, prov: LLMProvider,
     if not owners:
         key = house_key(prov.name)
         if not key:
-            raise LLMConfigError(
+            raise LLMProviderUnavailable(
                 f"{prov.api_key_env} is missing/empty — cannot call provider "
                 f"{prov.name!r} for un-owned account {account_id!r}"
             )
@@ -379,7 +378,7 @@ async def _tenant_api_key(account_id: str, prov: LLMProvider,
                     prov.name, account_id, ",".join(owners))
         who = (f"agency {owner!r} has" if len(owners) == 1
                else f"none of the owners {owners} has")
-        raise LLMConfigError(
+        raise LLMProviderUnavailable(
             f"{who} no {prov.name!r} API key — add it in "
             f"Setup → Your AI keys (account {account_id!r})"
         )
@@ -488,29 +487,39 @@ def _clean_content(text: str) -> str:
     return text
 
 
+def _is_json_text(text: str) -> bool:
+    if not text.startswith(("{", "[")):
+        return False
+    try:
+        return isinstance(json.loads(text), (dict, list))
+    except ValueError:
+        return False
+
+
 def _clean_chat_text(text: str, *, finish_reason: str | None = None) -> str:
-    """Sanitize plain chat replies (never called on response_format=json_object):
+    """Sanitize plain chat replies of `clean_chat_text` models (never JSON):
     decode entities, turn HTML/angle/pipe/semicolon breaks into newlines, strip
     fake multi-turn speaker leaks and stray leading commas, and trim mid-word
-    max_tokens cutoffs. Preserves `<3`, `;)`, `>>OFFER`, `SELL: yes`, `STICKER:`."""
-    if not text:
+    max_tokens cutoffs. Preserves `<3`, `;)`, `>>OFFER`, `SELL: yes`, `STICKER:`;
+    a protocol-marker line is never split or trimmed."""
+    if not text or _is_json_text(text):
         return text
     if "&" in text:
         text = html.unescape(text).replace("\xa0", " ")
-    # Drop hallucinated fan continuations (`\nFAN: ...`) before any other pass.
+    if "<" in text:
+        text = _THINK_OR_TAIL_RE.sub("", text)
+    text = _LEAD_SPEAKER_RE.sub("", text.strip())
+    if "<" in text or ">" in text:
+        text = chat_text.break_tags(text)
+        text = _HTML_TRAILING_SHARD_RE.sub("", text)
+        text = _HTML_LEADING_SHARD_RE.sub("", text)
+        text = "\n".join(chat_text.strip_any_tags(ln) for ln in text.split("\n"))
+    text = chat_text.break_clauses(text)
+    # Cut a hallucinated fan turn only after every break is a real newline, so
+    # `hey<br>FAN: yes<br>SELL: yes` can't keep the fake turn or its marker.
     m_fan = _FAKE_FAN_TURN_RE.search(text)
     if m_fan:
         text = text[:m_fan.start()]
-    text = _LEAD_SPEAKER_RE.sub("", text.strip())
-    if "<" in text or ">" in text:
-        text = _HTML_BLOCK_TAG_RE.sub("\n", text)
-        text = _HTML_INLINE_TAG_RE.sub("", text)
-        text = _HTML_TRAILING_SHARD_RE.sub("", text)
-        text = _HTML_LEADING_SHARD_RE.sub("", text)
-    if "|" in text:
-        text = _PIPE_BREAK_RE.sub("\n", text)
-    if ";" in text:
-        text = _SEMI_BREAK_RE.sub("\n", text)
     lines = [ln.strip() for ln in text.splitlines()]
     text = _MULTI_NL_RE.sub("\n\n", "\n".join(lines)).strip()
     if len(text) >= 2:
@@ -518,10 +527,10 @@ def _clean_chat_text(text: str, *, finish_reason: str | None = None) -> str:
             text = text[1:-1].strip()
         elif text[0] == "“" and text[-1] == "”" and text.count("“") == 1 and text.count("”") == 1:
             text = text[1:-1].strip()
-    lines = [_LEAD_STRAY_PUNCT_RE.sub("", ln.strip()).strip() for ln in text.splitlines()]
+    lines = [chat_text.LEAD_PUNCT_RE.sub("", ln.strip()).strip() for ln in text.splitlines()]
     text = _MULTI_NL_RE.sub("\n\n", "\n".join(lines)).strip()
-    if finish_reason == "length" and text:
-        non_empty = [ln for ln in text.splitlines() if ln.strip()]
+    non_empty = [ln for ln in text.splitlines() if ln.strip()]
+    if finish_reason == "length" and non_empty and not chat_text.has_marker(non_empty[-1]):
         if len(non_empty) > 1 and not non_empty[-1].endswith((".", "!", "?", "…")):
             text = "\n".join(non_empty[:-1]).strip()
         elif not text.endswith((".", "!", "?", "…")):
@@ -586,7 +595,7 @@ async def cap_state(account_id: str | None, provider: str) -> dict[str, Any]:
 
 
 async def _reserve(day: str, account_id: str | None, reserve_cents: int, cap_cents: int,
-                   now: datetime, provider: str) -> int:
+                   now: datetime, provider: str, count: int = 1) -> int:
     """Atomically reserve `reserve_cents` against the per-(day, account,
     provider) cap.
 
@@ -609,7 +618,7 @@ async def _reserve(day: str, account_id: str | None, reserve_cents: int, cap_cen
             account_id=account_id,
             provider=provider,
             cost_cents=reserve_cents,
-            call_count=1,
+            call_count=count,
             is_capped=False,
             updated_at=now,
         )
@@ -617,7 +626,7 @@ async def _reserve(day: str, account_id: str | None, reserve_cents: int, cap_cen
             index_elements=["day", "account_id", "provider"],
             set_={
                 "cost_cents": GrokDailyCost.cost_cents + reserve_cents,
-                "call_count": GrokDailyCost.call_count + 1,
+                "call_count": GrokDailyCost.call_count + count,
                 "updated_at": now,
             },
             where=(GrokDailyCost.cost_cents + reserve_cents <= cap_cents),
@@ -663,7 +672,7 @@ async def _reserve(day: str, account_id: str | None, reserve_cents: int, cap_cen
                 )
                 .values(
                     cost_cents=GrokDailyCost.cost_cents - reserve_cents,
-                    call_count=GrokDailyCost.call_count - 1,
+                    call_count=GrokDailyCost.call_count - count,
                     is_capped=True,
                     updated_at=now,
                 )
@@ -671,6 +680,12 @@ async def _reserve(day: str, account_id: str | None, reserve_cents: int, cap_cen
             raise LLMCapExceeded(account_id, cap_cents, total)
 
     return total
+
+
+async def _reserve_mc(day: str, account_id: str | None, reserve_mc: int, now: datetime, provider: str,
+                      count: int = 1) -> int:
+    cap_mc = int(await _get_cap_cents(account_id) * _MILLICENTS_PER_CENT)
+    return await _reserve(day, account_id, int(reserve_mc), cap_mc, now, provider, count=count)
 
 
 async def _adjust_daily(day: str, account_id: str | None, cost_delta: int,
@@ -873,6 +888,37 @@ class ExternalHold:
             )
 
 
+class ExternalMeter:
+    """Settles an ExternalHold exactly once on exit, cancellation included; price(tokens_in) → millicents."""
+
+    def __init__(self, hold: ExternalHold, *, price: Callable[[int], int]) -> None:
+        self.hold = hold
+        self.price = price
+        self.tokens_in = 0
+        self.actual_mc = 0
+        self.response = ""
+        self._t0 = time.monotonic()
+
+    async def admit(self, reserve_mc: int) -> None:
+        """Reserve one more dispatch on this hold before sending it; raises LLMCapExceeded if it won't fit."""
+        h = self.hold
+        await _reserve_mc(h.day, h.account_id, reserve_mc, h.now, h.provider, count=0)
+        self.hold = replace(h, reserve_mc=h.reserve_mc + int(reserve_mc))
+
+    async def __aenter__(self) -> "ExternalMeter":
+        self._t0 = time.monotonic()
+        return self
+
+    async def __aexit__(self, et: Any, e: Any, tb: Any) -> bool:
+        self.actual_mc = int(self.price(self.tokens_in)) if self.tokens_in else 0
+        await asyncio.shield(self.hold.done(
+            self.actual_mc, tokens_in=self.tokens_in, ok=et is None,
+            latency_ms=int((time.monotonic() - self._t0) * 1000),
+            error="" if et is None else f"{et.__name__}: {e}"[:300], response=self.response,
+        ))
+        return False
+
+
 async def reserve_external(
     account_id: str | None,
     provider: str,
@@ -885,19 +931,22 @@ async def reserve_external(
 ) -> ExternalHold:
     now = datetime.utcnow()
     day = now.strftime("%Y-%m-%d")
-    cap_mc = int(await _get_cap_cents(account_id) * _MILLICENTS_PER_CENT)
-    await _reserve(day, account_id, int(reserve_mc), cap_mc, now, provider)
-    call_id = await _insert_pending_call(
-        purpose=purpose,
-        provider=provider,
-        account_id=account_id,
-        fan_id=None,
-        model=model,
-        endpoint=endpoint or provider,
-        temperature=0.0,
-        request_body=request,
-        now=now,
-    )
+    await _reserve_mc(day, account_id, reserve_mc, now, provider)
+    try:
+        call_id = await _insert_pending_call(
+            purpose=purpose,
+            provider=provider,
+            account_id=account_id,
+            fan_id=None,
+            model=model,
+            endpoint=endpoint or provider,
+            temperature=0.0,
+            request_body=request,
+            now=now,
+        )
+    except BaseException:
+        await asyncio.shield(_adjust_daily(day, account_id, -int(reserve_mc), -1, now, provider))
+        raise
     return ExternalHold(
         day=day,
         account_id=account_id,
@@ -929,15 +978,26 @@ async def _chat_once(
     stored_effort = "" if reasoning_effort else await _account_effort(account_id, mdl)
     effort = _resolve_effort(mdl, reasoning_effort, stored=stored_effort)
     base_url = prov.resolved_base_url()
-    if not base_url or not base_url.startswith(("http://", "https://")):
-        raise LLMConfigError(
+    url = base_url + "/chat/completions"
+    endpoint = None
+    if base_url.startswith(("http://", "https://")):
+        try:
+            endpoint = httpx.URL(url).path  # "/v1/chat/completions" (grok) | "/chat/completions" (deepseek)
+        except (ValueError, httpx.InvalidURL):
+            pass
+    if endpoint is None:
+        raise LLMProviderUnavailable(
             f"{prov.base_url_env or prov.name} base URL is missing/invalid — "
             f"configure it in Setup → Keys"
         )
     api_key = await _tenant_api_key(account_id, prov, purpose)
-
-    url = base_url + "/chat/completions"
-    endpoint = httpx.URL(url).path  # "/v1/chat/completions" (grok) | "/chat/completions" (deepseek)
+    if not (api_key.isascii() and api_key.isprintable()):
+        # httpx would raise UnicodeEncodeError building the header: a local
+        # config fault, never an outage that may cool the provider down for all.
+        raise LLMProviderUnavailable(
+            f"{prov.name!r} API key has non-ASCII/unprintable characters — "
+            f"re-paste it in Setup → Your AI keys (account {account_id!r})"
+        )
 
     now = datetime.utcnow()
     day = now.strftime("%Y-%m-%d")
@@ -945,8 +1005,7 @@ async def _chat_once(
     # ── 2. Atomic pre-flight cap reservation (in millicents) ────────────
     est_in = _estimate_input_tokens(messages)
     reserve_mc = _cost_millicents(model, est_in, _ASSUMED_OUTPUT_TOKENS)
-    cap_mc = await _get_cap_cents(account_id) * _MILLICENTS_PER_CENT  # cap is stored in cents
-    await _reserve(day, account_id, reserve_mc, cap_mc, now, prov.name)  # raises LLMCapExceeded
+    await _reserve_mc(day, account_id, reserve_mc, now, prov.name)  # raises LLMCapExceeded
 
     # ── Build the OpenAI-compatible body ────────────────────────────────
     body: dict[str, Any] = {
@@ -959,6 +1018,9 @@ async def _chat_once(
         body["response_format"] = response_format
     else:
         body.update(mdl.extra_keys())
+    # The reasoning mode, stated explicitly and never by omission: an absent
+    # field means "whatever the provider defaults to today", which on DeepSeek
+    # V4 flash burns the output budget reasoning and returns content="".
     body.update(mdl.reasoning_keys())
     if effort:
         body["reasoning_effort"] = effort
@@ -987,6 +1049,7 @@ async def _chat_once(
     for attempt in range(max_attempts):
         last = attempt + 1 >= max_attempts
         t0 = time.monotonic()
+        resp = None
         try:
             async with httpx.AsyncClient(timeout=timeout_s) as client:
                 resp = await client.post(url, headers=headers, json=body)
@@ -1020,6 +1083,13 @@ async def _chat_once(
             # ValueError = resp.json() on a non-JSON body; a re-fire may get a clean one.
             latency_ms = int(round((time.monotonic() - t0) * 1000))
             msg = f"{prov.name} request error: {type(e).__name__}: {e}"
+            if isinstance(e, ValueError) and resp is None:
+                # Raised building the request, not by a body: local, not transient.
+                await _finalize_call(call_id, status="error", error_text=msg[:2000],
+                                     latency_ms=latency_ms,
+                                     prompt_json=_redacted_json(body))
+                await _adjust_daily(day, account_id, -reserve_mc, -1, now, prov.name)
+                raise LLMConfigError(msg) from e
             if not last:
                 log.warning("llm_client: %s %s — retry %d/%d model=%s purpose=%s latency=%dms",
                             prov.name, type(e).__name__, attempt + 1,
@@ -1040,7 +1110,7 @@ async def _chat_once(
     raw_content = message.get("content") or ""
     reasoning_content = message.get("reasoning_content")  # DeepSeek thinking
     content = _clean_content(raw_content)
-    if response_format is None:
+    if response_format is None and mdl.clean_chat_text:
         content = _clean_chat_text(content, finish_reason=choice.get("finish_reason"))
 
     usage = data.get("usage") or {}
@@ -1108,8 +1178,30 @@ async def chat(
     temperature: float = 0.7,
     reasoning_effort: str = "",
 ) -> LLMResult:
-    """Call an OpenAI-compatible LLM with cost accounting, audit, and optional
-    model-level backups (`LLMModel.fallback_models`)."""
+    """Call an OpenAI-compatible LLM with full cost + audit, trying the model's
+    `fallback_models` in order on an OUTAGE only.
+
+    Args:
+        model:           a key of MODELS.
+        messages:        OpenAI chat messages (already variable-substituted).
+        purpose:         attribution tag (also selects a `_FALLBACK_KEY_ENVS` row).
+        account_id:      per-account cap + audit attribution, AND the agency
+                         whose API key pays for the call (_tenant_api_key).
+        fan_id:          optional fan attribution.
+        response_format: e.g. {"type": "json_object"} for structured output.
+        temperature:     sampling temperature (a model's `extra_body` may pin it
+                         in chat mode).
+        reasoning_effort: OPTIONAL override; empty = the model's own pin. The
+                         legal set is per MODEL (`effort_choices`); passing one
+                         to a model that has none is an error, not a no-op.
+
+    Failover: transport errors / 429 / 5xx and a provider that is not configured
+    (LLMProviderUnavailable) move to the next backup; a 4xx, a billing refusal
+    and LLMCapExceeded raise. Each backup reserves against the cap itself.
+
+    Raises:
+        LLMConfigError, LLMCapExceeded, LLMHTTPError.
+    """
     mdl, prov = _resolve(model)
     if reasoning_effort:
         _resolve_effort(mdl, reasoning_effort)
@@ -1130,6 +1222,12 @@ async def chat(
         if is_primary:
             until = _provider_unhealthy_until.get(prov.name, 0.0)
             if until > time.monotonic():
+                # A billing refusal (two keyed owners) must still surface;
+                # skipping the primary unresolved would bill a backup instead.
+                try:
+                    await _tenant_api_key(account_id, prov, purpose)
+                except LLMProviderUnavailable:
+                    pass
                 log.info("llm_client: skipping %s (cooldown) -> backup=%s purpose=%s account=%s",
                          model, chain[idx + 1], purpose, account_id)
                 continue
@@ -1140,29 +1238,32 @@ async def chat(
                 response_format=response_format, temperature=temperature,
                 reasoning_effort=reasoning_effort if is_primary else "",
             )
-        except LLMCapExceeded:
-            raise
         except (LLMHTTPError, LLMConfigError) as e:
+            outage = isinstance(e, LLMHTTPError) and (
+                e.status is None or e.status in _RETRYABLE_STATUS)
+            if not (outage or isinstance(e, LLMProviderUnavailable)):
+                raise
             if not has_more:
                 if last_res is not None:
                     return last_res
                 raise
-            if is_primary and isinstance(e, LLMHTTPError):
+            if is_primary and outage:
+                # Never cleared on success: an older in-flight success would
+                # erase a newer outage. Expiry alone ends it.
                 _provider_unhealthy_until[prov.name] = time.monotonic() + _PROVIDER_COOLDOWN_S
-            log.warning("llm_client: fallback %s -> %s (%s) purpose=%s account=%s",
-                        cand, chain[idx + 1], e, purpose, account_id)
+            # Class + status only: the message carries the provider's body.
+            log.warning("llm_client: fallback %s -> %s (%s status=%s) purpose=%s account=%s",
+                        cand, chain[idx + 1], type(e).__name__,
+                        getattr(e, "status", None), purpose, account_id)
             continue
 
-        if is_primary:
-            _provider_unhealthy_until.pop(prov.name, None)
         bad_empty = not (res.content or "").strip()
-        bad_json = wants_json and res.parsed is None
+        bad_json = wants_json and not isinstance(res.parsed, dict)
         if has_more and (bad_empty or bad_json):
             last_res = res
-            reason = "empty content" if bad_empty else "unparseable json_object"
+            reason = "empty content" if bad_empty else "json_object not an object"
             log.warning("llm_client: fallback %s -> %s (%s) purpose=%s account=%s",
                         cand, chain[idx + 1], reason, purpose, account_id)
             continue
         return res
-    assert last_res is not None
-    return last_res
+    raise AssertionError("unreachable: the last chain entry returns or raises")

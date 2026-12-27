@@ -43,13 +43,10 @@ from db.engine import get_session
 from db.models import Chat, Fan, Message, Transaction, is_paid_ratchet
 from of_shapes import giphy_dm_id, has_video   # shared OF payload-shape readers
 from automations._common import source_self_heal_set
-from automations.fan_state import fan_state, set_fan_state
+from automations import _reaction
 import relay_cache
 from jsonsafe import dump_capped
 
-MSG_REACTION_KEY = "_msg_reaction"
-_POSITIVE_REACTIONS = frozenset({"like", "thumb_up", "heart_eyes", "tongue", "wow"})
-_REACTION_MAX_AGE = timedelta(hours=48)
 _REACTION_BURST_GRACE = timedelta(minutes=2)
 
 # Outbound-echo cache-bust debounce (per account). A mass blast echoes one
@@ -637,7 +634,7 @@ async def _transcode_message_reaction(account_id: str | None, payload: dict) -> 
     pos = [
         str(r).strip().lower()
         for r in raw_reacted
-        if str(r).strip().lower() in _POSITIVE_REACTIONS
+        if str(r).strip().lower() in _reaction.POSITIVE
     ]
     if not pos:
         return
@@ -657,7 +654,7 @@ async def _transcode_message_reaction(account_id: str | None, payload: dict) -> 
             return
         fan_id = int(msg.fan_id)
         if msg.created_at is not None:
-            if now - msg.created_at > _REACTION_MAX_AGE:
+            if now - msg.created_at > _reaction.MAX_AGE:
                 return
             newer_in = (await s.execute(
                 select(Message.message_id).where(
@@ -686,7 +683,16 @@ async def _transcode_message_reaction(account_id: str | None, payload: dict) -> 
         fan = (await s.execute(
             select(Fan).where(Fan.account_id == aid_s, Fan.fan_id == fan_id)
         )).scalar_one_or_none()
-        if fan is None or fan_state(fan, MSG_REACTION_KEY).get("msg_id") == msg_id:
+        if fan is None:
+            return
+        # A high-water mark, not the last id: a replayed reaction on any message of
+        # a burst already recorded (and maybe answered since) is not a new turn.
+        prev = _reaction.read(fan)
+        try:
+            seen_upto = int(prev.get("after_out_id") or prev.get("msg_id") or 0)
+        except (TypeError, ValueError):
+            seen_upto = 0
+        if msg_id <= seen_upto:
             return
 
         max_out_id, max_out_at = (await s.execute(
@@ -702,7 +708,7 @@ async def _transcode_message_reaction(account_id: str | None, payload: dict) -> 
     # Clamp past OF's server timestamp so clock skew cannot make the reacted-to
     # outbound look newer than the reaction in _thread_moved_on.
     react_at = max(now, anchor_out_at + timedelta(seconds=1)) if anchor_out_at else now
-    await set_fan_state(aid_s, fan_id, MSG_REACTION_KEY, {
+    await _reaction.write(aid_s, fan_id, {
         "msg_id": msg_id,
         "after_out_id": max(msg_id, int(max_out_id or 0)),
         "reactions": pos,

@@ -1207,7 +1207,9 @@ def _iso(v: Any) -> datetime | None:
         return None
 
 
-async def reconcile_chats_from_of(account_id: str, of_chats: list[dict]) -> int:
+async def reconcile_chats_from_of(
+    account_id: str, of_chats: list[dict], *, raise_on_error: bool = False,
+) -> int:
     """Reconcile local `chats` from a fresh OF /chats payload — read state +
     last-message direction. Returns the number of chats touched.
 
@@ -1304,6 +1306,8 @@ async def reconcile_chats_from_of(account_id: str, of_chats: list[dict]) -> int:
     except Exception:
         log.warning("reconcile_chats_from_of(%s) failed — best-effort", account_id,
                     exc_info=True)
+        if raise_on_error:
+            raise
     return touched
 
 

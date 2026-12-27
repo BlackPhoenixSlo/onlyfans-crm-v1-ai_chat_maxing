@@ -27,7 +27,12 @@ disagree with what is attached even before the audit compares them.
 from __future__ import annotations
 
 import re
+import zlib
 from dataclasses import dataclass
+
+from vision import declines
+
+from .content_contract import is_generic_subject
 
 # 🚨 Fan-facing rung phrases. Internal folder names are TRIAGE vocabulary and are
 # wrong for a fan: `nude` reads as HER BODY, which is rung 3. The negative half
@@ -42,17 +47,14 @@ RUNG_PHRASES: dict[tuple[str, str], str] = {
 # literal — median 35 characters — so the noun is his, not ours.
 ASK_NOUN: dict[str, str] = {"feet": "feet pics"}
 
-# Subjects that are the MEDIA, not a thing depicted in it. The clause already
-# names the format, so repeating it produces "3 vids of videos".
-_MEDIA_NOUNS = frozenset({
-    "video", "videos", "vid", "vids", "clip", "clips",
-    "pic", "pics", "picture", "pictures", "photo", "photos", "image", "images",
-    "content", "stuff", "set", "sets", "media",
-})
-
 # A voice line may not carry a number, a price, or a content claim: the clause
 # above it is the contract, and a second claim underneath can contradict it.
 _VOICE_BAN = re.compile(r"[0-9$€£]|\bpics?\b|\bphotos?\b|\bvideos?\b|\bset\b", re.I)
+
+
+def _banned(line: str) -> bool:
+    return bool(_VOICE_BAN.search(line)) or declines(line)
+
 
 _REPLY_MAX_CHARS = 600        # OF truncates the chat-list preview past this
 
@@ -141,15 +143,21 @@ def render_clause(category: str, rung: str, kinds: list[str]) -> Claim:
     return Claim(f"{n} {noun}", n)
 
 
+_NOUN_MAX_CHARS = 60
+
+
 def _his_noun(subject: str | None) -> str:
-    """His word for what he asked for, or "" when he named only the format.
+    """His word for what he asked for, or "" when he named no content.
 
     "3 vids of videos" — his subject IS the media word. Live dry-run against a
     fan whose whole ask is the format ("do you have vids for purchase").
-    Naming it twice reads as broken, and the count already says it.
+    Naming it twice reads as broken, and the count already says it. "1 pic of
+    another preview" is the same hole with a different word in it.
     """
-    noun = " ".join(str(subject or "").split())[:40]
-    return "" if noun.lower().strip() in _MEDIA_NOUNS else noun
+    noun = " ".join(str(subject or "").split())
+    if len(noun) > _NOUN_MAX_CHARS:
+        noun = noun[:_NOUN_MAX_CHARS + 1].rsplit(" ", 1)[0]
+    return "" if is_generic_subject(noun) or declines(noun) else noun
 
 
 def needs_action(subject: str | None, substitute: bool) -> bool:
@@ -194,29 +202,39 @@ def ask_clause(kinds: list[str], subject: str | None,
     return Claim(f"{body}, {act}" if act else body, n)
 
 
-# The lead of a SUBSTITUTE claim, and the thing `audit_ask` checks survived to
-# the wire.
+# Owner ruling 2026-12-26: one fixed opener on every substitute read as a bot,
+# and echoing his words back read worse. The opener still says up front that
+# this is not the thing he asked for (the 2026-08-16 honesty ruling stands), and
+# `is_substitute_claim` keys on this set — plus the legacy "not exactly", so old
+# messages and in-flight plans still pass the audit.
 #
-# It hedges and it does NOT apologise — operator ruling 2026-08-16, "make a
-# girly wording, I'm not sure this is exactly it, here is the … , hope you will
-# enjoy — reduced by 70-90%". That is the 2026-08-13 frame ("my quirky version
-# of joi") moved one step toward honesty and three steps shorter: he is told up
-# front that this is not the thing, in her voice, in four words, and then he is
-# told what it IS. Sold as a flat shortfall ("i dont have that") a substitute
-# invites him to decline; sold as a hedge plus a real act, the miss is a tease.
-#
-# 🚨 The EMOJI IS NOT PART OF THE CHECKED PREFIX. `is_substitute_claim` matches
-# `_SUBSTITUTE_LEAD` alone, so any path that strips emoji from an outgoing body
-# cannot make the audit refuse a caption that framed itself correctly.
-_SUBSTITUTE_LEAD = "not exactly"
-_SUBSTITUTE_EMOJI = "🙈"
+# `{a}` is where the address goes, " babe" or nothing. The code fills it; no
+# opener carries a pet name of its own.
+_SUBSTITUTE_LEADS = (
+    "dont have that one{a} but heres",
+    "wish i had that for u{a} but heres",
+    "hmm{a} closest i got is",
+    "havent made that yet{a} lol but heres",
+    "ok{a} dont be mad i dont have that, heres",
+    "cant do that one rn{a} but u get",
+    "thats not one i have{a} so heres",
+    "ooh{a} i dont have that.. but i do have",
+    "not that one{a} sorry lol but heres",
+    "mm{a} i dont have that yet but look,",
+    "closest thing i have for u{a} is",
+    "no luck with that one{a} but heres",
+)
+_SUBSTITUTE_LEAD_RE = re.compile(
+    r"\s*(?:" + "|".join(re.escape(lead).replace(r"\{a\}", r"(?: [^\W\d_]{2,20})?")
+                         for lead in _SUBSTITUTE_LEADS) + r")(?!\w)|\s*not exactly\b", re.I)
+FALLBACK_ACTION = "something i think ull like"
 
 # The action phrase is written by a model and lands in the contract, so it is
 # bounded like one. `_VOICE_BAN` is reused deliberately: a phrase carrying a
 # digit, a price or a media word would state a second claim under the one the
 # audit checks, which is the exact failure `compose_caption` already refuses a
 # voice line for.
-_ACTION_MAX_CHARS = 48
+_ACTION_MAX_CHARS = 90
 
 
 def clean_action(text: str | None) -> str:
@@ -229,7 +247,7 @@ def clean_action(text: str | None) -> str:
     """
     line = " ".join(str(text or "").split()).strip().strip('"').strip()
     line = line.rstrip(".!").strip().lower()
-    if not line or _VOICE_BAN.search(line):
+    if not line or _banned(line):
         return ""
     if len(line) > _ACTION_MAX_CHARS:
         line = line[:_ACTION_MAX_CHARS].rsplit(" ", 1)[0].strip()
@@ -237,29 +255,34 @@ def clean_action(text: str | None) -> str:
 
 
 def substitute_clause(kinds: list[str], subject: str | None,
-                      action: str = "") -> Claim:
+                      action: str = "", address: str = "") -> Claim:
     """The claim for media that is NOT what he asked for.
 
     🚨 The one clause that must never promise its subject. `ask_clause` renders
     "4 vids of joi", and `audit_ask` checks count, liveness and company — never
     whether the media matches the noun. So routing substitutes through the
     normal builder ships a lie that passes every existing gate, which is worse
-    than the silence it replaces. The difference is which side of "but" his noun
-    falls on: "not exactly joi but …" is a hedge, "4 vids of joi" is a promise.
+    than the silence it replaces. So his noun never appears here at all: the
+    opener ("wish i had that for u but heres …") is a hedge, "4 vids of joi" is
+    a promise. `subject` is accepted for the callers and deliberately unused.
 
     `action` is what she is DOING in the media he is about to receive, derived
     from the vault's own descriptions (`content_resolver.action_phrase`) and
     sanitised by `clean_action`. It is the "but I have THIS" half — without it a
     substitute names only what it ISN'T, which is a refusal wearing a price. It
-    is optional on purpose: a capped or erroring model must degrade to the old
-    caption, never to silence.
+    is optional on purpose: a capped or erroring model must degrade to the
+    fallback phrase, never to silence. The opener is picked from the phrase, so
+    the same media always reads the same. `address` is one word, his name or a
+    pet name, or "" for none.
 
     Same `_media_phrase` as every other clause, so a mixed send says "3 pics +
     1 vid" and the count the audit checks is the count he receives.
     """
     body, n = _media_phrase(kinds)
-    hedge = f"{_SUBSTITUTE_LEAD} {_his_noun(subject) or 'that'} but {_SUBSTITUTE_EMOJI}"
-    return Claim(f"{hedge} {clean_action(action) or 'my own take on it'} — {body}", n)
+    act = clean_action(action) or FALLBACK_ACTION
+    lead = _SUBSTITUTE_LEADS[zlib.crc32(act.encode()) % len(_SUBSTITUTE_LEADS)]
+    lead = lead.format(a=f" {address}" if address else "")
+    return Claim(f"{lead} {act}, {body}", n)
 
 
 def is_substitute_claim(text: str) -> bool:
@@ -269,7 +292,7 @@ def is_substitute_claim(text: str) -> bool:
     the clause because OF truncates the chat-list preview, so a frame that has
     drifted into the tail is a frame he will not read before deciding.
     """
-    return str(text or "").lstrip().lower().startswith(_SUBSTITUTE_LEAD)
+    return bool(_SUBSTITUTE_LEAD_RE.match(str(text or "")))
 
 
 def product_description(category: str, rung: str) -> str:
@@ -299,7 +322,7 @@ def voice_line_ok(text: str | None) -> bool:
     thread and is bounded by `compose_caption`'s own remaining budget.
     """
     line = " ".join(str(text or "").split())
-    return bool(line) and not _VOICE_BAN.search(line)
+    return bool(line) and not _banned(line)
 
 
 def compose_caption(claim: Claim, voice_line: str | None) -> str:
@@ -310,11 +333,11 @@ def compose_caption(claim: Claim, voice_line: str | None) -> str:
     exactly the moment he decides whether to open it.
 
     The voice line is rejected — not trimmed — when it carries a digit, a
-    currency symbol or a content-claim word. The clause above it is the contract
+    currency symbol, a content-claim word or a refusal. The clause above it is the contract
     and a second claim underneath can only contradict it.
     """
     line = " ".join(str(voice_line or "").split())
-    if not line or _VOICE_BAN.search(line):
+    if not line or _banned(line):
         return claim.text
     budget = _REPLY_MAX_CHARS - len(claim.text) - 2
     if budget <= 0:

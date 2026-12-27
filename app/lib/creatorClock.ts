@@ -137,6 +137,8 @@ export function clockOptions(): { offset: number; label: string }[] {
     if (places) places.push(place);
     else byOffset.set(hours, [place]);
   }
+  // In northern summer every listed UTC+0 place is on +1, and a stored UTC clock must stay pickable.
+  if (!byOffset.has(0)) byOffset.set(0, ["UTC"]);
   return [...byOffset.entries()]
     .sort((a, b) => a[0] - b[0])
     .map(([offset, places]) => ({

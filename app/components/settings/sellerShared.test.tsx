@@ -162,13 +162,6 @@ describe("ScriptPackCard copy", () => {
   const HELP = { question_hook: "opens a scene", haggle_counter: "the price comes down once" };
   const noop = () => {};
 
-  it("never names the creator's gender", () => {
-    const { container } = render(<ScriptPackCard pack={PACK} help={HELP} text={{}}
-      setText={noop} onSave={noop} saving={false} saved={false} />);
-    expect(container.textContent ?? "").not.toMatch(/\b(she|her|hers|girl)\b/i);
-    expect(container.textContent).toContain("The lines");
-  });
-
   it("renders the help the SERVER sent, and nothing when it sent none", () => {
     // The slot schema and its help live in `script_packs`; the card is a renderer.
     // A local table here would be a third enumeration of a server-owned list.

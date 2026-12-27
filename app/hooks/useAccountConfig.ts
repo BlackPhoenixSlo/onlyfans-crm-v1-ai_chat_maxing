@@ -145,6 +145,8 @@ export interface AccountConfigResp {
   /** What a null cotag_username resolves to (env → built-in "jakabasej") — the
    *  editor's placeholder, so the default the box shows is the default that runs. */
   cotag_default_username?: string;
+  /** OF_COTAG_USER_ID pin: when set it is tagged regardless of any handle. */
+  cotag_pinned_user_id?: number | null;
   /** Include-only audience status (mirror health, ledger, outside queue). */
   audience?: AudienceStatus;
 }
@@ -194,12 +196,13 @@ export interface EnrichResult {
   known: Record<string, string>;
   /** Only the newly filled slots. */
   proposed: Record<string, string>;
-  /** known + proposed — what Save would store. */
-  facts: Record<string, string>;
   /** Photo-read slots → how many vault photos/videos show it. */
   photos_seen?: Record<string, number>;
   /** Where the written persona and the photos disagree. */
   photo_conflicts?: string[];
+  /** The photo read itself: "failed" = cap/model/bad JSON, "too_few" = not enough
+   *  described solo photos for any feature. */
+  photo_read?: "ok" | "too_few" | "failed";
   /** Resolved IN CODE from the city/country, never model-guessed. null = ambiguous.
    *  Names her PLACE; the clock the account stores is the offset below. */
   timezone: string | null;

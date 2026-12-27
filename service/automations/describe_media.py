@@ -62,6 +62,7 @@ from vault_ai_api import _DRM_RETRY_AFTER  # shared DRM re-attempt cooldown
 from vault_ai_effective import is_locked
 
 from ._common import apply_word_restriction, load_voice_blocks
+from ._voice import VOICE_HIM, norm_voice
 
 log = logging.getLogger("of-relay.automation.describe_media")
 
@@ -90,8 +91,7 @@ _CAPTION_HEAT_HER = (
     "HEAT (most important): the words alone must get him hard. Write like dirty "
     "sexting, never tame ad copy. Be graphic, shameless and vivid about what the "
     "facts show and what it does to your body (dripping, throbbing, soaking, tits, "
-    "ass, pussy, clit, cock, tongue, stretched out, gushing, cumming) — matched to "
-    "what is actually in the media. Extreme and specific, never mild: not 'naughty' "
+    "ass, pussy, clit, cock, tongue) — matched to what is actually in the media. Extreme and specific, never mild: not 'naughty' "
     "or 'come see' but the dirty visual and how horny it gets you; not 'wet' but "
     "'dripping down my thighs'; never vague ('something special', 'my fav', "
     "'dont sleep on it').\n"
@@ -107,29 +107,37 @@ _CAPTION_HEAT_HIM = (
 )
 
 
+def _lane(voice: str | None) -> str:
+    return "him" if norm_voice(voice) == VOICE_HIM else "her"
+
+
 def _caption_heat(voice: str = "her") -> str:
-    return (_CAPTION_HEAT_HIM
-            if str(voice or "").strip().lower() == "him"
-            else _CAPTION_HEAT_HER)
+    return _CAPTION_HEAT_HIM if _lane(voice) == "him" else _CAPTION_HEAT_HER
 
 
 def _caption_examples(voice: str = "her") -> str:
-    return (_CAPTION_EXAMPLES_HIM
-            if str(voice or "").strip().lower() == "him"
-            else _CAPTION_EXAMPLES)
+    return _CAPTION_EXAMPLES_HIM if _lane(voice) == "him" else _CAPTION_EXAMPLES
+
+
+def caption_register(voice: str | None = "her", audience: str = "mass") -> str:
+    """The voice-laned style block every caption writer shares: heat/POV, ground
+    truth, the mass-audience clause (unless `audience` is "1to1"), then the
+    register examples last — they are the strongest signal, so rules go above."""
+    mass = str(audience or "").strip().lower() != "1to1"
+    return (_caption_heat(voice) + _CAPTION_GROUND_TRUTH
+            + (_CAPTION_MASS_AUDIENCE if mass else "")
+            + _caption_examples(voice))
 
 
 def _copy_system_prompt(voice: str = "her") -> str:
-    tone = _COPY_TONE["him" if str(voice or "").strip().lower() == "him" else "her"]
+    tone = _COPY_TONE[_lane(voice)]
     return (
         "You write first-person dirty sales copy for an OnlyFans creator's PPV send, "
         "from the recorded facts about one piece of vault media:\n"
         f"  caption — 1 {tone} line, lowercase texting voice, no hashtags/@, <= 150 chars.\n"
         f"  script  — 2-4 short sentences, {tone}, specific to what is shown, "
         "<= 500 chars.\n"
-        + _caption_heat(voice)
-        + _CAPTION_GROUND_TRUTH
-        + _caption_examples(voice)
+        + caption_register(voice, "1to1")
         + 'Respond with STRICT JSON only: {"caption": "...", "script": "..."}.'
     )
 
@@ -175,13 +183,13 @@ _CAPTION_GROUND_TRUTH = (
 _CAPTION_EXAMPLES = (
     "Match the register of these (adapt to the facts, never copy them):\n"
     '  "tits out on my knees in just panties.. pussy already throbbing wishing ur hands were squeezing my ass"\n'
-    '  "jamming my toy deep till im dripping down my thighs.. u gonna last watching me take every inch?"\n'
+    '  "spread out on the sheets already dripping down my thighs.. u gonna last staring at this?"\n'
 )
 
 _CAPTION_EXAMPLES_HIM = (
     "Match the register of these (adapt to the facts, never copy them):\n"
     '  "shirt off on the edge of the bed.. rock hard and done waiting"\n'
-    '  "stroking it slow straight to the finish.. see if u can keep up"\n'
+    '  "laid back with nothing on.. this is what u do to me, see if u can keep up"\n'
 )
 
 # MASS ONLY, and it is spliced by `caption_style_prompt(audience="mass")` — never
@@ -282,17 +290,12 @@ def caption_style_prompt(style: str, voice: str = "her", *,
     opts out. Unknown style falls back to `detail`; an unknown audience falls
     back to mass, for the same reason.
     """
-    tone = _COPY_TONE["him" if str(voice or "").strip().lower() == "him" else "her"]
+    tone = _COPY_TONE[_lane(voice)]
     rule = _CAPTION_STYLE_RULES.get(style) or _CAPTION_STYLE_RULES["detail"]
-    examples = _caption_examples(voice)
-    register = (_CAPTION_GROUND_TRUTH + _CAPTION_MASS_AUDIENCE + examples
-                if str(audience or "").strip().lower() != "1to1"
-                else (_CAPTION_GROUND_TRUTH + examples))
     return ("You write first-person dirty sales copy for an OnlyFans creator's PPV "
             "send, from the recorded facts about one piece of vault media.\n"
             "  caption - " + rule.format(tone=tone)
-            + _caption_heat(voice)
-            + register
+            + caption_register(voice, audience)
             + 'Respond with STRICT JSON only: {"caption": "..."}.')
 
 
@@ -368,10 +371,10 @@ async def send_time_hook(account_id: str, media_ids: list[int], *,
     """
     if not media_ids:
         return None
-    model = await caption_model(account_id)
     style = CAPTION_STYLES[day_idx % len(CAPTION_STYLES)]
     media_id = media_ids[day_idx % len(media_ids)]
     try:
+        model = await caption_model(account_id)
         res = await caption_hook(account_id, media_id, style, model=model)
     except Exception:  # noqa: BLE001 — a caption is never worth failing a send
         log.warning("send_time_hook failed account=%s media=%s style=%s",

@@ -22,7 +22,6 @@ _FRAME_LADDER: tuple[tuple[int, int], ...] = (
 _FRAME_LADDER_MAX = 12
 
 ESCALATION_MODEL = "qwen3-vl-235b"
-DEFAULT_DESCRIBE_MODEL = "qwen3-vl-30b"
 
 JEV_KEY = vault_jev_rules.JEV_KEY
 JEV_KINDS = vault_jev_rules.JEV_KINDS
@@ -35,8 +34,9 @@ FLAGS_BLOB_KEYS: tuple[str, ...] = (
 )
 
 DescribeMode = Literal["force", "restage", "undescribed"]
-TERMINAL_STATUSES = frozenset({"refused", "blocked_drm", "gone"})
-BLANK_FRAME = "blank_frame"
+REFUSED_KEY = "_describe_refused"
+# A provider error on a described row: noted, but the next restage retries it.
+TRANSIENT_MISS = "error"
 
 _BLANK_SAID = re.compile(
     r"\b(?:image|frame|picture|photo|screen)s?\b[^.]{0,30}?\b(?:is|are|was|appears?|looks?|seems?)\s+"
@@ -68,29 +68,12 @@ def _parse_describe(text: str) -> dict[str, Any]:
         return {}
 
 
-def next_attempt(model: str, refused_or_blank: bool) -> str | None:
-    if not refused_or_blank:
-        return None
-    return None if model == ESCALATION_MODEL else ESCALATION_MODEL
-
-
 def chain_from(model: str) -> tuple[str, ...]:
-    out = [model]
-    while (nxt := next_attempt(out[-1], True)) is not None:
-        out.append(nxt)
-    return tuple(out)
+    return (model,) if model == ESCALATION_MODEL else (model, ESCALATION_MODEL)
 
 
-def blank_frame(text: str, answered: bool) -> bool:
-    return bool(_BLANK_SAID.search(text or "")) or (not answered and bool(_UNSEEN_SAID.search(text or "")))
-
-
-def is_terminal(describe_status: str | None, fields: Mapping[str, Any] | None) -> bool:
-    if describe_status == "described":
-        return False
-    if describe_status in TERMINAL_STATUSES:
-        return True
-    return vault_jev_rules.retries_spent(dict(fields or {}))
+def blank_frame(text: str) -> bool:
+    return bool(_BLANK_SAID.search(text or "") or _UNSEEN_SAID.search(text or ""))
 
 
 def prompt_variant(prompt_version: Any) -> str:
@@ -124,21 +107,11 @@ def with_jev(res: Mapping[str, Any], jev_res: Mapping[str, Any] | None) -> dict[
     return out
 
 
-def carry_flags(dst: dict[str, Any], src: Mapping[str, Any], *,
-                locked: Collection[str] = (), exact: bool) -> dict[str, Any]:
+def carry_flags(dst: dict[str, Any], src: Mapping[str, Any]) -> dict[str, Any]:
     for key in FLAGS_BLOB_KEYS:
-        if key in locked:
-            continue
         if key in src:
             dst[key] = src[key]
-        elif exact:
-            dst.pop(key, None)
     return dst
-
-
-def flags_current(fields: Mapping[str, Any], version: int) -> bool:
-    return (int(fields.get("_flags_v") or 0) >= version
-            and vault_ai_brief.flags_known(dict(fields)))
 
 
 def _apply_locked_fixes(out: dict[str, Any], overrides: Mapping[str, Any],
@@ -195,8 +168,16 @@ def describe_selection(
             | (key("$._prompt_version") != pv)
         )
         if jev_enabled and pv == "v2":
-            jev_fed = key(f"$.{vault_describe_jev.DESCRIBE_KEY}.path").in_(vault_describe_jev.JEV_FED)
-            stale = stale | (VaultItem.kind.in_(JEV_KINDS) & ~jev_fed)
+            dk = vault_describe_jev.DESCRIBE_KEY
+            jev_fed = (key(f"$.{dk}.path").in_(vault_describe_jev.JEV_FED)
+                       & (key(f"$.{dk}.jev_at") == key(f"$.{JEV_KEY}.at"))
+                       & (key(f"$.{dk}.jev_v") == key(f"$.{JEV_KEY}.v")))
+            # Already tried against this exact Jev reading, or Jev will never read it: re-pressing must not re-pay.
+            tried = (key(f"$.{REFUSED_KEY}.path").in_(vault_describe_jev.JEV_FED)
+                     & (key(f"$.{REFUSED_KEY}.jev_at") == key(f"$.{JEV_KEY}.at"))
+                     & (key(f"$.{REFUSED_KEY}.status") != TRANSIENT_MISS))
+            terminal = vault_jev_rules.stopped_sql(VaultItem.ai_fields_json)
+            stale = stale | (VaultItem.kind.in_(JEV_KINDS) & ~jev_fed & ~tried & ~terminal)
         return and_(base, stale)
     raise ValueError(f"unknown describe mode: {mode!r}")
 
@@ -214,7 +195,6 @@ def build_describe_update(
     fixable: Collection[str],
     call_id: int | None,
     now: datetime,
-    keep_caption: bool = True,
     had_prose: bool = True,
 ) -> dict[str, Any]:
     ans = describe_answer(data)
@@ -226,7 +206,7 @@ def build_describe_update(
                 "camera", "primary_folder"):
         if data.get(key):
             v2_terms.append(str(data[key]))
-    keep_prior = keep_caption and (not had_prose or not desc.strip()) and bool(prev_ai.get("description"))
+    keep_prior = (not had_prose or not desc.strip()) and bool(prev_ai.get("description"))
     eff_desc = str(prev_ai["description"]) if keep_prior else desc
     search_text = " ".join([eff_desc, *tags, *v2_terms]).lower()
 
@@ -235,10 +215,10 @@ def build_describe_update(
         "_prompt_version": prompt_variant(pv),
         "_frames": n_frames,
     }
-    carry_flags(out, prev_ai, exact=False)
-    jev = prev_ai.get(JEV_KEY)
-    if jev is not None:
-        out[JEV_KEY] = jev
+    carry_flags(out, prev_ai)
+    for keep in (JEV_KEY, vault_jev_rules.LAST_ERROR_KEY):
+        if prev_ai.get(keep) is not None:
+            out[keep] = prev_ai[keep]
     # Re-apply Jev flags after describe so literal clothing_items populate over_breasts/over_vulva/over_anus.
     if vault_jev_flags.reading(out.get(JEV_KEY)) is not None:
         out = vault_jev_flags.apply(out, out[JEV_KEY], locked)
@@ -259,7 +239,7 @@ def build_describe_update(
         "tip_vault_flag": sellable,
         "tags": json.dumps(tags),
         vault_jev_flags.TIER_COLUMN: vault_jev_flags.column_tier(out, ans["explicitness_tier"], locked),
-        **({caption: desc} if (desc.strip() or not keep_caption) and not keep_prior else {}),
+        **({caption: desc} if desc.strip() and not keep_prior else {}),
         "search_text": search_text,
     })
     return vals

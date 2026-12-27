@@ -27,7 +27,8 @@ Design:
   • FRESHNESS: an incident is only worth an apology while it is still the thing in
     front of him — `max_msgs_since_charge` (default 3) skips any duplicate the thread
     has already moved past. Detection is unbounded (`lookback_days`) so a preview
-    still shows the whole backlog; only the SEND is gated.
+    still shows the whole backlog; only the SEND is gated. A no-nudity complaint is
+    held to 60 minutes instead, by its own detector.
   • CAP: make-right fires UP TO TWICE per fan (a COUNT of status='resolved' rows),
     then STOPS — the 3rd detected incident lands 'operator_only' (no send). A fan
     who keeps hitting mistakes, or who could milk the free gifts, is a human
@@ -46,6 +47,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from datetime import datetime, timedelta
 from random import Random
 
@@ -53,6 +55,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 import automation_executor as ax
+import llm_client
 from attribution import write_outbound_attribution
 from audiences import contact_guard_excludes
 from automation_registry import register
@@ -62,16 +65,20 @@ from db.models import (
     AccountAiConfig, Blacklist, Fan, Message, ResolutionLog, VaultSend,
 )
 from automations import (
-    _vault_pick, content_resolver, tip_reward, tip_reward_config,
+    _vault_pick, _vault_pool, content_resolver, tip_reward, tip_reward_config,
 )
-from automations.make_right_detect import _detect_all
+from automations.make_right_detect import NO_NUDITY, _detect_all, _detect_no_nudity
 from . import _voice
 from ._common import load_voice_blocks as _load_voice_blocks
+from ._common import resolve_model
+from ._funnel_routing import strip_html
 from ._common import (
     hold_with_typing, load_hard_skip_ids, load_operator_stop_ids,
-    load_typing_indicator, load_typing_wpm, resolve_fan_name,
+    load_typing_indicator, load_typing_wpm, clean_first_name, resolve_fan_name,
     should_skip_muted_creator, typing_delay_seconds,
 )
+from .pack_pricing import spend_bounds
+from vision import declines
 
 log = logging.getLogger("of-relay.automation.make_right")
 
@@ -140,6 +147,12 @@ _DEFAULTS: dict = {
     # Mistake class #2 — "paid but got nothing" (opt-in; fuzzier than a double-charge).
     "detect_undelivered": False,
     "undelivered_grace_hours": 2,  # a payment must be at least this old with no delivery
+    # Mistake class #3 — he unlocked a bot set with nothing explicit in it and says so
+    # (Jev). The remedy is ONE free explicit picture; no explicit stock, no message.
+    "detect_no_nudity": True,
+    # The no-nudity line is written by the chat model from what he just said and what
+    # the gift shows; the fixed pool is what goes out when the model cannot be trusted.
+    "no_nudity_flow_line": True,
     # ── Hard-decline apology (payload-triggered by ai_chatter, NOT a detector) ──
     # Default ON, and INDEPENDENT of `enabled`/`auto_send` above: those two gate
     # the dup-charge SCANNER; this is the decline-policy consequence — the fan is
@@ -181,6 +194,14 @@ _APOLOGY_FRAMES = {
     "hard_decline": ["{name} i'm sorry, i hear you 🥺 i got carried away with the paid stuff and that's on me. no more of that — i just like talking to you"],
     "content_dispute": ["oh no {name} 🙈 if you'd already seen those then i've charged you for nothing and that's completely on me, i'm sorry"],
     "content_letdown": ["aw {name} i'm sorry that one missed 🙈 that's on me for not reading you better — let me make it up to you"],
+    NO_NUDITY: [
+        "aw {name} you wanted to see more of me than that 🙈 here, this one's just for you, on me 💕",
+        "ok fair {name} that was way too tame 🙈 this one's on me, no charge",
+        "hmm {name} u deserved more than that for real.. here, have this one from me 💕",
+        "my bad {name} 🥺 i held back too much on that set. this one's free, just for u",
+        "{name} ur right, that wasnt enough of me 🙈 take this one, its on me",
+        "sorry {name} that set was too shy lol 🙈 this ones a gift from me",
+    ],
 }
 _DEFAULT_APOLOGY_KIND = "dup_charge"
 # Mistake kinds whose apology wording is POLICY, not operator copy — the
@@ -191,7 +212,8 @@ _DEFAULT_APOLOGY_KIND = "dup_charge"
 #   • hard_decline — the override field was written for the dup-charge context
 #     ("on me, so sorry babe 💕" + a gift). Letting it reach a fan the classifier
 #     just read as chargeback/report language is exactly the wrong turn.
-_FIXED_WORDING_KINDS = frozenset({"hard_decline"})
+#   • no_nudity — the line carries the picture itself, so it has to introduce it.
+_FIXED_WORDING_KINDS = frozenset({"hard_decline", NO_NUDITY})
 # Free-gift lead-ins (bubble 2 rides the apology), then the priced pivot and the
 # quiet-nudge. Follow-up leads say {name}, never a literal "babe" — a pet name
 # two bubbles after an apology that used his real name is the tell that nobody
@@ -231,6 +253,14 @@ _APOLOGY_FRAMES_HIM = {
     "hard_decline": ["understood {name}. i pushed too hard on the paid stuff. thats done. youre still welcome here"],
     "content_dispute": ["{name} you paid for something you already had. thats my error. it doesnt happen again"],
     "content_letdown": ["{name} that one missed. my call, not your fault. tell me what you actually want"],
+    NO_NUDITY: [
+        "{name} you wanted to see more than that. fair. this ones on me",
+        "{name} that set was too tame. my call, my mistake. this one is free",
+        "fair point {name}. you paid for more than that. take this one on me",
+        "{name} i held back on that one. shouldnt have. heres one, no charge",
+        "youre right {name}. that wasnt enough. this ones free",
+        "{name} that wasnt what you paid for. my error. this one is on me",
+    ],
 }
 # No {name} below (call sites still .replace it) — these ride right behind an
 # apology bubble that already opened with his name, and a second address in two
@@ -342,7 +372,8 @@ async def _pull_unseen(client, account_id: str, fan_id: int, folders: list[str],
     by_name = await asyncio.to_thread(_vault_pick.resolve_folders, client)
     exclude = await _exclude_media(account_id, fan_id)
     return await asyncio.to_thread(_vault_pick.gather_unseen, client, folders,
-                                   by_name, exclude, count)
+                                   by_name, exclude, count,
+                                   denied=await _vault_pool.denied_ids(account_id))
 
 
 async def _pull_gift(client, account_id: str, fan_id: int, folders: list[str],
@@ -380,15 +411,26 @@ async def _pull_gift(client, account_id: str, fan_id: int, folders: list[str],
     return gift, ("folder" if gift else "none")
 
 
+async def _explicit_gift(account_id: str, fan_id: int) -> list[int]:
+    """ONE explicit item he has not seen: photos before videos, sold first in each."""
+    _cap, max_tier = await spend_bounds(account_id, fan_id)
+    pool = await _vault_pool.paid_pool(
+        account_id, fan_id, max_tier=max_tier,
+        seen=await _exclude_media(account_id, fan_id))
+    nude = sorted((i for i in pool if i.rank >= _vault_pool.TIER_RANK["explicit"]),
+                  key=lambda i: i.kind != "photo")[:1]
+    if not nude:
+        _vault_pool.log_dry(account_id, fan_id, NO_NUDITY)
+    _vault_pool.log_fallback(account_id, fan_id, NO_NUDITY, [i.media_id for i in nude],
+                             {i.media_id for i in nude if i.sold})
+    return [i.media_id for i in nude]
+
+
 def _fan_first_name(fan: Fan | None, voice: str = "her") -> str:
     """A real given name if we have one, else the LANE's address — never a raw
     location/tag. The fallback is not rare (of_display_name is empty for ~80% of
     fans), so on a male account this was "babe" on the majority of apologies."""
-    raw = resolve_fan_name(fan) or ""
-    name = raw.split("/")[0].strip() if raw else ""
-    if name and name.isalpha() and 1 < len(name) <= 20:
-        return name
-    return _voice.blocks(voice).fan_address
+    return clean_first_name(fan) or _voice.blocks(voice).fan_address
 
 
 def _step_rng(account_id: str, incident_key: str, step: int) -> Random:
@@ -399,19 +441,118 @@ def _step_rng(account_id: str, incident_key: str, step: int) -> Random:
     return Random(f"make_right:{account_id}:{incident_key}:{step}")
 
 
+def _plain(text: str | None) -> str:
+    return " ".join(strip_html(str(text or "")).split())
+
+
+async def _recent_lines(account_id: str, fan_id: int) -> frozenset[str]:
+    """The make-right lines he has already read, so the next one is never a repeat."""
+    async with get_session() as s:
+        bodies = (await s.execute(select(Message.body).where(
+            Message.account_id == str(account_id), Message.fan_id == int(fan_id),
+            Message.direction == "out", Message.automation_kind == "make_right")
+            .order_by(Message.created_at.desc()).limit(8))).scalars().all()
+    return frozenset(_plain(b) for b in bodies)
+
+
+_FLOW_LINE_MAX = 170
+_FLOW_FREE = re.compile(r"on me|free|no charge|my treat|a gift", re.I)
+# A written line is still an automated statement to a fan about his money, so it is
+# held to what the fixed pools are held to: nothing about money coming back, no
+# price, no number, no next sale.
+_FLOW_BAN = re.compile(
+    r"refund|money back|reimburs|your card|paid you back|sending it back|returning your"
+    r"|\$|\d|unlock|\btips?\b|\bprice|http|#", re.I)
+
+
+def _usable_flow_line(text: str | None, voice: str,
+                      avoid: frozenset[str] = frozenset()) -> str:
+    """The model's line, or "" when it cannot go to a fan as written. Never repaired:
+    a line somebody had to fix is a line nobody wrote."""
+    line = " ".join(str(text or "").split()).strip().strip('"').strip()
+    low = line.lower()
+    if (not (12 <= len(line) <= _FLOW_LINE_MAX) or _FLOW_BAN.search(line)
+            or declines(line)):
+        return ""
+    if not _FLOW_FREE.search(line) or _plain(line) in avoid:
+        return ""
+    if str(voice or "").strip().lower() == "him" and ("babe" in low or not line.isascii()):
+        return ""
+    return line
+
+
+async def _flow_line(account_id: str, fan_id: int, fan: Fan | None, voice: str,
+                     gift: list[int], avoid: frozenset[str]) -> str:
+    """The no-nudity line written IN the conversation: his complaint, the gift's own
+    description, her voice. "" on anything unusable — the caller falls back to the
+    fixed pool, so a capped or erroring model costs variety, never the send."""
+    try:
+        described = await content_resolver._descriptions(str(account_id), list(gift))
+        async with get_session() as s:
+            cfg_row = await s.get(AccountAiConfig, str(account_id))
+            said = (await s.execute(select(Message.body).where(
+                Message.account_id == str(account_id), Message.fan_id == int(fan_id),
+                Message.direction == "in").order_by(Message.created_at.desc())
+                .limit(3))).scalars().all()
+        him = str(voice or "").strip().lower() == "him"
+        system = (
+            "You are the creator below, texting ONE fan on OnlyFans. He just paid to "
+            "unlock a set from you and told you it did not show enough. You are sending "
+            "him one free nude right now to make it right. Write the ONE message that "
+            "goes with it.\n"
+            "Rules: one line, at most 25 words, casual lowercase texting. Own the miss "
+            "in a few words, then tease what he is getting: confident and flirty, never "
+            "grovelling. Answer what he actually said. Say once that this one is free "
+            "(use \"on me\", \"free\" or \"no charge\"). Describe only what is in "
+            "ATTACHED MEDIA. Never mention a refund, money back, a price, any number, "
+            "tips, or unlocking anything. No hashtags, no quotes. Never reuse a line "
+            "under ALREADY SENT.\n"
+            + ("Voice: flat and direct, a man who owns his mistake. No emoji, no pet "
+               "names.\n" if him else "Voice: hers, playful, one or two emoji at most.\n")
+            + "Reply as JSON: {\"line\": \"...\"}\n\nCREATOR:\n"
+            + str(getattr(cfg_row, "persona", "") or "")[:600])
+        user = ("HIS NAME: " + _fan_first_name(fan, voice)
+                + "\nWHAT HE SAID (newest first):\n"
+                + "\n".join(f"- {_plain(b)[:200]}" for b in said if _plain(b))
+                + "\nATTACHED MEDIA:\n"
+                + "\n".join(text[:300] for _, text in described)
+                + "\nALREADY SENT:\n" + "\n".join(f"- {a}" for a in sorted(avoid)))
+        res = await llm_client.chat(
+            model=await resolve_model(str(account_id), "make_right"),
+            messages=[{"role": "system", "content": system},
+                      {"role": "user", "content": user}],
+            purpose="make_right_gift_line",
+            account_id=str(account_id), fan_id=int(fan_id),
+            response_format={"type": "json_object"}, temperature=0.8)
+        parsed = res.parsed if isinstance(res.parsed, dict) else {}
+        line = _usable_flow_line(parsed.get("line"), voice, avoid)
+        if not line:
+            log.info("make_right flow line dropped account=%s fan=%s: %r",
+                     account_id, fan_id, str(parsed.get("line") or "")[:120])
+        return line
+    except Exception:  # noqa: BLE001 — the fixed pool is the floor
+        log.warning("make_right flow line failed account=%s fan=%s", account_id,
+                    fan_id, exc_info=True)
+        return ""
+
+
 def _apology_bubbles(fan: Fan | None, cfg: dict, rng: Random,
                      kind: str = _DEFAULT_APOLOGY_KIND,
-                     voice: str = "her") -> list[str]:
+                     voice: str = "her",
+                     avoid: frozenset[str] = frozenset()) -> list[str]:
     """The apology turn — one warm bubble, worded to match the MISTAKE `kind`. An
     operator `apology_caption` overrides it, except for the kinds whose wording is
-    policy (_FIXED_WORDING_KINDS). `{name}` → the fan's given/pet name."""
+    policy (_FIXED_WORDING_KINDS). `{name}` → the fan's given/pet name. `avoid` is
+    what he already read: dropped from the draw while the pool has another line."""
     name = _fan_first_name(fan, voice)
     override = str(cfg.get("apology_caption") or "").strip()
     _frames = _apology_frames(voice)
-    frames = _frames.get(kind) or _frames[_DEFAULT_APOLOGY_KIND]
-    frame = (override if (override and kind not in _FIXED_WORDING_KINDS)
-             else rng.choice(frames))
-    return [frame.replace("{name}", name)]
+    frames = [f.replace("{name}", name)
+              for f in _frames.get(kind) or _frames[_DEFAULT_APOLOGY_KIND]]
+    fresh = [f for f in frames if _plain(f) not in avoid] or frames
+    if override and kind not in _FIXED_WORDING_KINDS:
+        return [override.replace("{name}", name)]
+    return [rng.choice(fresh)]
 
 
 async def _resolved_count(account_id: str, fan_id: int) -> int:
@@ -433,6 +574,26 @@ async def _incident_seen(account_id: str, incident_key: str) -> bool:
                 ResolutionLog.account_id == str(account_id),
                 ResolutionLog.incident_key == incident_key))).first()
     return row is not None
+
+
+async def _no_nudity_since(account_id: str, fan_id: int, since: datetime) -> bool:
+    async with get_session() as s:
+        return (await s.execute(select(ResolutionLog.id).where(
+            ResolutionLog.account_id == str(account_id),
+            ResolutionLog.fan_id == int(fan_id), ResolutionLog.kind == NO_NUDITY,
+            ResolutionLog.detected_at >= since).limit(1))).first() is not None
+
+
+async def no_nudity_owed(account_id: str, fan_id: int, now: datetime,
+                         cfg: dict | None = None) -> dict | None:
+    """The live no-nudity incident for one fan, when this lane may act on it. Also
+    `_objection`'s last question, so the verdict it buys is the one read here."""
+    cfg = cfg or await _load_config(account_id)
+    if not (cfg.get("detect_no_nudity") and cfg.get("enabled")
+            and cfg.get("auto_send") and cfg.get("on_hard_decline", True)):
+        return None
+    found = await _detect_no_nudity(account_id, cfg, now, {int(fan_id)})
+    return found[0] if found else None
 
 
 async def _log_incident(account_id: str, fan_id: int, incident: dict, *,
@@ -636,12 +797,14 @@ async def _send_bubbles(client, account_id: str, fan_id: int, bubbles: list[dict
 
 async def _do_step(client, account_id: str, fan_id: int, action: str, cfg: dict,
                    tip_cfg: dict, rng: Random, fan: Fan | None, wpm, indicator,
-                   now: datetime, kind: str = _DEFAULT_APOLOGY_KIND) -> tuple[bool, list[int]]:
+                   now: datetime, kind: str = _DEFAULT_APOLOGY_KIND,
+                   gift: list[int] | None = None) -> tuple[bool, list[int]]:
     """Send ONE step of the exchange. Returns (ok, media_ids_sent). Actions:
       apology / apology_gift → the apology (+ the first free piece)
       free                   → a warm line + `gift_pieces_per_step` fresh free pieces
       ppv                    → a tease + priced media from the PPV folder (the pivot)
       nudge                  → one gentle line (no media) when he's gone quiet
+    A `gift` the caller already picked rides the apology bubble itself.
     A step with no fresh media still sends its line so the exchange never stalls; a
     missing PPV folder/price makes the ppv step a graceful no-op (the exchange closes)."""
     _v = (await _load_voice_blocks(account_id)).voice
@@ -649,10 +812,17 @@ async def _do_step(client, account_id: str, fan_id: int, action: str, cfg: dict,
     per_step = max(1, int(cfg.get("gift_pieces_per_step") or 1))
 
     if action in ("apology", "apology_gift"):
+        avoid = await _recent_lines(account_id, fan_id)
+        written = (await _flow_line(account_id, fan_id, fan, _v, gift, avoid)
+                   if kind == NO_NUDITY and gift and cfg.get("no_nudity_flow_line")
+                   else "")
         bubbles = [{"text": b, "media": [], "price_cents": 0}
-                   for b in _apology_bubbles(fan, cfg, rng, kind, _v)]
+                   for b in ([written] if written else _apology_bubbles(
+                       fan, cfg, rng, kind, _v, avoid=avoid))]
         media_sent: list[int] = []
-        if action == "apology_gift":
+        if gift:
+            bubbles[-1]["media"] = media_sent = gift
+        elif action == "apology_gift":
             gift, _src = await _pull_gift(client, account_id, fan_id,
                                           _free_folders(cfg, tip_cfg, 0), per_step, cfg)
             if gift:
@@ -683,9 +853,14 @@ async def _do_step(client, account_id: str, fan_id: int, action: str, cfg: dict,
     if action == "ppv":
         folder = str(cfg.get("ppv_folder") or "").strip()
         price_cents = int(cfg.get("ppv_price_cents") or 0)
-        media = await _pull_unseen(client, account_id, fan_id, [folder], per_step) if folder else []
-        if not media or price_cents <= 0:
+        if not folder or price_cents <= 0:
             return True, []  # nothing to pitch → close gracefully
+        # The folder is the pivot's on/off switch; a PRICE draws from `_vault_pool`.
+        media = [i.media_id for i in await _vault_pool.pick_paid_set(
+            account_id, fan_id, lane="make_right", slots=per_step,
+            seen=await _exclude_media(account_id, fan_id))]
+        if not media:
+            return True, []
         tease = (str(cfg.get("ppv_caption") or "").strip()
                  or rng.choice(_lane("ppv_tease", _v))).replace("{name}", name)
         ok, _ = await _send_bubbles(
@@ -714,9 +889,10 @@ async def _do_step(client, account_id: str, fan_id: int, action: str, cfg: dict,
 
 async def _open_exchange(client, account_id: str, fan_id: int, incident: dict,
                          steps: list[str], cfg: dict, tip_cfg: dict, fan,
-                         wpm, indicator, now: datetime, *, rem_extra: dict) -> str:
+                         wpm, indicator, now: datetime, *, rem_extra: dict,
+                         gift: list[int] | None = None) -> str:
     """Open ONE exchange: acquire the fan lease, send step 0, write the ledger
-    row. Returns 'opened' | 'lease_busy' | 'send_failed'; exceptions propagate
+    row. Returns 'opened' | 'lease_busy' | 'already_handled' | 'send_failed'; exceptions propagate
     (the lease is still released) so each caller keeps its own error accounting.
 
     This is the ONE writer of the persisted `rem` contract that _advance_phase
@@ -735,10 +911,13 @@ async def _open_exchange(client, account_id: str, fan_id: int, incident: dict,
     if not await ax.acquire_fan_lease(account_id, fan_id, "make_right"):
         return "lease_busy"
     try:
+        # The callers ask before the lease; a rival may have sent and let go since.
+        if await _incident_seen(account_id, incident["incident_key"]):
+            return "already_handled"
         rng = _step_rng(account_id, incident["incident_key"], 0)
         ok, media = await _do_step(client, account_id, fan_id, steps[0], cfg,
                                    tip_cfg, rng, fan, wpm, indicator, now,
-                                   kind=incident["kind"])
+                                   kind=incident["kind"], gift=gift)
         if not ok:
             return "send_failed"
         rem = {"steps": steps, "step": 1, "incident_key": incident["incident_key"],
@@ -897,6 +1076,20 @@ async def _run_payload_apology(account_id: str, cfg: dict, hd: dict, *,
         log.warning("make_right unknown hard-decline reason %r account=%s fan=%s "
                     "— using the generic de-escalation", kind, account_id, fan_id)
         kind = "hard_decline"
+    gift: list[int] | None = None
+    if (kind == "content_letdown" and cfg.get("detect_no_nudity")
+            and await _no_nudity_since(account_id, fan_id, now - timedelta(days=1))):
+        return {"status": "ok", "mode": "hard_decline", "fan_id": fan_id,
+                "kind": NO_NUDITY, "action": "already_handled"}
+    if kind != "hard_decline":
+        # ai_chatter hears "too tame" minutes before the sweep does, under whatever
+        # label its model gave it, and a letdown gift off the tip shelf is not the
+        # nude he is missing. Same incident, same key. A chargeback threat is the
+        # exception: it is de-escalated once and never answered with a picture.
+        found = await no_nudity_owed(account_id, fan_id, now, cfg)
+        gift = await _explicit_gift(account_id, fan_id) if found else None
+        if gift:
+            kind, incident_key = NO_NUDITY, found["incident_key"]
     base = {"status": "ok", "mode": "hard_decline", "fan_id": fan_id,
             "kind": kind, "incident_key": incident_key}
     if not cfg.get("on_hard_decline", True):
@@ -939,7 +1132,7 @@ async def _run_payload_apology(account_id: str, cfg: dict, hd: dict, *,
     #
     # `ppv` is deliberately NOT reachable from here whatever `ppv_folder` holds: a
     # priced tease inside an apology is the mistake, not the fix.
-    extra = (0 if kind == "hard_decline"
+    extra = (0 if kind in ("hard_decline", NO_NUDITY)
              else max(0, int(cfg.get("apology_free_steps") or 0)))
     steps = ["apology_gift" if cfg.get("open_with_gift") else "apology"]
     steps += ["free"] * extra
@@ -948,7 +1141,8 @@ async def _run_payload_apology(account_id: str, cfg: dict, hd: dict, *,
         return {**base, "dry_run": True, "action": "would_open", "steps": steps,
                 "apology": _apology_bubbles(
                     fan, cfg, rng, kind,
-                    (await _load_voice_blocks(account_id)).voice)[0]}
+                    (await _load_voice_blocks(account_id)).voice,
+                    avoid=await _recent_lines(account_id, fan_id))[0]}
 
     client = await asyncio.to_thread(ax._make_client, account_id)
     wpm = await load_typing_wpm(account_id)
@@ -959,7 +1153,8 @@ async def _run_payload_apology(account_id: str, cfg: dict, hd: dict, *,
     try:
         outcome = await _open_exchange(client, account_id, fan_id, incident, steps,
                                        cfg, tip_cfg, fan, wpm, indicator, now,
-                                       rem_extra={"trigger_message_id": trigger_mid})
+                                       rem_extra={"trigger_message_id": trigger_mid},
+                                       gift=gift)
     except Exception:
         log.warning("make_right hard-decline open failed account=%s fan=%s",
                     account_id, fan_id, exc_info=True)
@@ -971,8 +1166,8 @@ async def _run_payload_apology(account_id: str, cfg: dict, hd: dict, *,
         # accurate while this lane was always a single turn and became a lie the
         # moment it could open a multi-turn exchange.
         return {**base, "action": "opened", "resolved": len(steps) <= 1}
-    if outcome == "lease_busy":
-        return {**base, "action": "lease_busy"}
+    if outcome in ("lease_busy", "already_handled"):
+        return {**base, "action": outcome}
     return {**base, "status": "error", "action": "send_failed"}
 
 
@@ -1040,6 +1235,9 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
         max_msgs = int(mm) if mm is not None else 3
         fan_ids = {int(i["fan_id"]) for i in incidents}
         excl = await _build_exclusions(account_id, guard_hours, now, fan_ids)
+        # A no-nudity incident IS his message, so the contact guard would veto them all.
+        excl_mid_chat = await _build_exclusions(account_id, 0, now, fan_ids,
+                                                include_contact_guard=False)
         resolved_counts = {fid: await _resolved_count(account_id, fid) for fid in fan_ids}
         async with get_session() as s:
             fans = {int(f.fan_id): f for f in (await s.execute(select(Fan).where(
@@ -1061,7 +1259,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 continue
             # FRESHNESS — before the cap, so a stale incident reads as "stale" and
             # never burns a per-fan slot or an operator_only row it doesn't deserve.
-            if max_msgs > 0:
+            # A no-nudity complaint was already held to its own clock by the detector.
+            if max_msgs > 0 and inc["kind"] != NO_NUDITY:
                 since = await _msgs_since_charge(account_id, fid, inc.get("last_charge_at"))
                 if since is None or since > max_msgs:
                     stats["stale"] += 1
@@ -1079,7 +1278,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                                                      "message_ids": inc["message_ids"]}, now=now)
                 preview.append({**base, "action": "operator_only", "reason": "per_fan_cap"})
                 continue
-            if fid in excl:
+            if fid in (excl_mid_chat if inc["kind"] == NO_NUDITY else excl):
                 stats["skipped_excluded"] += 1
                 preview.append({**base, "action": "excluded"})
                 continue
@@ -1087,7 +1286,12 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 preview.append({**base, "action": "in_progress"})
                 continue
 
-            steps = _build_steps(cfg)
+            steps, gift = _build_steps(cfg), None
+            if inc["kind"] == NO_NUDITY:
+                steps, gift = ["apology_gift"], await _explicit_gift(account_id, fid)
+                if not gift:
+                    preview.append({**base, "action": "no_gift"})
+                    continue
             refund_flag = bool(cfg.get("flag_refund")) and int(inc["wrongful_cents"] or 0) > 0
 
             if not send_mode:
@@ -1097,8 +1301,9 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 rng = _step_rng(account_id, inc["incident_key"], 0)
                 apology = _apology_bubbles(
                     fan, cfg, rng, inc["kind"],
-                    (await _load_voice_blocks(account_id)).voice)[0]
-                gift_preview = await _pull_unseen(
+                    (await _load_voice_blocks(account_id)).voice,
+                    avoid=await _recent_lines(account_id, fid))[0]
+                gift_preview = gift or await _pull_unseen(
                     client, account_id, fid,
                     _free_folders(cfg, tip_cfg, inc["wrongful_cents"]),
                     max(1, int(cfg.get("gift_pieces_per_step") or 1))) if client else []
@@ -1114,7 +1319,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                     wpm, indicator, now,
                     rem_extra={"refund_flagged": refund_flag,
                                "message_ids": inc["message_ids"],
-                               "overlap_media": inc["overlap_media"]})
+                               "overlap_media": inc["overlap_media"]},
+                    gift=gift)
                 if outcome == "opened":
                     opened_fids.add(fid)
                     stats["opened"] += 1
@@ -1122,6 +1328,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                         stats["resolved"] += 1
                     log.info("make_right opened account=%s fan=%s key=%s steps=%s refund=%s",
                              account_id, fid, inc["incident_key"], steps, refund_flag)
+                elif outcome == "already_handled":
+                    stats["already_handled"] += 1
                 elif outcome == "send_failed":
                     stats["errors"] += 1
             except Exception:

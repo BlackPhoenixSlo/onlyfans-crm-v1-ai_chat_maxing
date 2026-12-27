@@ -408,13 +408,77 @@ app.middleware("http")(_audit_middleware)
 # before either cookie is read, sees no principal, and silently does nothing.
 app.middleware("http")(_account_isolation_middleware)
 
+def _is_media_cache_hit(request: Request) -> bool:
+    """True when `/img` or `/img/by-hash/{h}` has a live disk-cache hit and
+    will return without touching `_get_client(request)`.
+
+    Cached bytes are account-agnostic, so skipping the session middlewares'
+    DB round-trip is safe — while cache misses, unknown/expired hashes, and
+    Range requests still fall through to full session hydration so
+    `_resolve_account_id` enforces ownership. `proxy_image` also refuses
+    with 503 before `_get_client` if `_nsq_media_exempt` was set.
+    """
+    cached = getattr(request.state, "_nsq_media_exempt", None)
+    if cached is not None:
+        return cached
+    if request.method != "GET":
+        request.state._nsq_media_exempt = False
+        return False
+    path = request.url.path
+    if path != "/img" and not path.startswith("/img/by-hash/"):
+        request.state._nsq_media_exempt = False
+        return False
+    if request.headers.get("range") or request.headers.get("Range"):
+        request.state._nsq_media_exempt = False
+        return False
+
+    u: str | None = None
+    if path == "/img":
+        u = request.query_params.get("u")
+        if not u:
+            request.state._nsq_media_exempt = True
+            return True
+    else:
+        h = path[len("/img/by-hash/"):]
+        if "/" in h:
+            request.state._nsq_media_exempt = False
+            return False
+        with _img_hash_lock:
+            entry = _img_hash_map.get(h)
+        if not entry:
+            request.state._nsq_media_exempt = False
+            return False
+        u, ts = entry
+        if _time_mod.monotonic() - ts > _IMG_HASH_TTL_S:
+            request.state._nsq_media_exempt = False
+            return False
+
+    from urllib.parse import urlparse
+    parsed = urlparse(u)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in ("http", "https") or not any(
+        host.endswith(s) for s in _ALLOWED_CDN_SUFFIXES
+    ):
+        request.state._nsq_media_exempt = True
+        return True
+
+    hit = _img_cache_lookup(u)
+    if hit is not None:
+        request.state._nsq_img_hit = (u, hit)
+        request.state._nsq_media_exempt = True
+        return True
+
+    request.state._nsq_media_exempt = False
+    return False
+
+
 # Chatter session middleware — registered BEFORE the User session
 # middleware so on the inbound path it runs AFTER auth (Starlette runs
 # user-added middlewares in reverse registration order). That ordering
 # lets the chatter middleware's admin-gate read `get_request_user()` and
 # only fire when no User cookie is present, while still landing both
 # contextvars before the audit middleware's post-block resolves them.
-app.middleware("http")(exempt_static(_chatter_session_middleware))
+app.middleware("http")(exempt_static(_chatter_session_middleware, _is_media_cache_hit))
 
 # Friend-auth session middleware. Same ordering trick: registered here so
 # it runs *inside* the share-token gate (gate fires first, rejects unauthed
@@ -424,12 +488,9 @@ app.middleware("http")(exempt_static(_chatter_session_middleware))
 # Both session middlewares are wrapped in `exempt_static`: each opens a SQLite
 # session on every request that carries a cookie, and the /ui and /infloww
 # mounts (declared at the bottom of this file, both `no-store`, so nothing is
-# ever reused across navigations) cannot use the result. The wrap is HERE and
-# not inside auth.py / chatters.py so neither has to know the frontend's URL
-# layout, and so the exemption lives beside the mounts it names. It does not
-# affect registration order. See static_paths for the reasoning and the
-# verification that nothing but those mounts answers under either prefix.
-app.middleware("http")(exempt_static(_auth_session_middleware))
+# ever reused across navigations) cannot use the result. Disk-cached `/img`
+# hits are equally account-agnostic and never call `_get_client`.
+app.middleware("http")(exempt_static(_auth_session_middleware, _is_media_cache_hit))
 
 
 # ── Share-link gate ────────────────────────────────────────────
@@ -3314,11 +3375,20 @@ def proxy_image(request: Request, u: str = Query(..., description="Absolute OF C
     # Skipped on Range because we don't store partials.
     if not range_hdr:
         global _img_cache_hits, _img_cache_misses
-        hit = _img_cache_lookup(u)
+        _st = getattr(request, "state", None)
+        pre = getattr(_st, "_nsq_img_hit", None) if _st is not None else None
+        hit = pre[1] if (pre is not None and pre[0] == u) else _img_cache_lookup(u)
         if hit is not None:
             _img_cache_hits += 1
             return _serve_cached(hit, u, label="HIT")
         _img_cache_misses += 1
+
+    _st = getattr(request, "state", None)
+    if _st is not None and getattr(_st, "_nsq_media_exempt", False):
+        raise HTTPException(
+            status_code=503,
+            detail="media cache miss after auth skip; retry",
+        )
 
     client = _get_client(request)
 
@@ -4398,6 +4468,20 @@ def _assemble_chats_page(
     return {"list": rows, "hasMore": has_more or overflow}
 
 
+_last_reconciled_chats: dict[tuple[str, int, int, str], dict[str, Any]] = {}
+_MAX_RECONCILED_CHATS = 128
+
+
+def _evict_reconciled_chats(namespace: str | None, account_id: str) -> None:
+    if namespace is not None and namespace != "list_chats":
+        return
+    for k in [k for k in _last_reconciled_chats if k[0] == account_id]:
+        _last_reconciled_chats.pop(k, None)
+
+
+relay_cache.on_invalidate(_evict_reconciled_chats)
+
+
 @app.get("/api/of/v2/chats")
 async def list_chats(
     limit: int = Query(10, ge=1, le=50),
@@ -4458,13 +4542,32 @@ async def list_chats(
     # hasn't moved since the snapshot. Only the unfiltered/no-search/no-folder view
     # (unbiased snapshot); fire-and-forget so it never adds latency.
     if resp and not filter and not q and list_id is None:
-        chats = resp.get("list") or resp.get("chats") or []
-        if chats:
-            from messages import reconcile_chats_from_of
-            asyncio.create_task(
-                reconcile_chats_from_of(aid, chats),
-                name=f"reconcile-chats-{aid}",
-            )
+        reconcile_key = (aid, limit, offset, order)
+        if _last_reconciled_chats.get(reconcile_key) is not resp:
+            if len(_last_reconciled_chats) >= _MAX_RECONCILED_CHATS:
+                _last_reconciled_chats.pop(next(iter(_last_reconciled_chats)), None)
+            _last_reconciled_chats[reconcile_key] = resp
+            chats = resp.get("list") or resp.get("chats") or []
+            if chats:
+                from messages import reconcile_chats_from_of
+
+                async def _run_reconcile(_aid=aid, _chats=chats, _key=reconcile_key, _resp=resp) -> None:
+                    ok = False
+                    try:
+                        await reconcile_chats_from_of(_aid, _chats, raise_on_error=True)
+                        ok = True
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        pass  # already logged by reconcile_chats_from_of
+                    finally:
+                        if not ok and _last_reconciled_chats.get(_key) is _resp:
+                            _last_reconciled_chats.pop(_key, None)
+
+                asyncio.create_task(
+                    _run_reconcile(),
+                    name=f"reconcile-chats-{aid}",
+                )
     return await _annotate_of_restricted(aid, resp)
 
 
@@ -6311,11 +6414,16 @@ async def of_mute_chat(chat_id: int, request: Request):
     import creator_mute
     aid = _resolve_account_id(request)
     client = _get_client(request)
-    res = await asyncio.to_thread(_proxy, lambda: client.mute_chat(chat_id))
+    # On the account's OF lock: an in-flight auto-mute finishes first, so this
+    # toggle (and its DB write) lands after it instead of being undone by it.
+    res = await creator_mute._of_call(aid, _proxy, lambda: client.mute_chat(chat_id))
+    if not creator_mute.of_ok(res):
+        raise HTTPException(status_code=502, detail=f"OnlyFans refused mute: {str(res)[:200]}")
     try:
         await creator_mute.record_manual_mute_state(aid, chat_id, muted=True)
     except Exception:
         log.warning("record_manual_mute_state(mute) failed account=%s chat=%s", aid, chat_id, exc_info=True)
+        raise HTTPException(status_code=500, detail="muted on OnlyFans but local state not saved")
     return res
 
 @app.delete("/api/of/v2/chats/{chat_id}/mute")
@@ -6324,11 +6432,16 @@ async def of_unmute_chat(chat_id: int, request: Request):
     import creator_mute
     aid = _resolve_account_id(request)
     client = _get_client(request)
-    res = await asyncio.to_thread(_proxy, lambda: client.unmute_chat(chat_id))
+    # On the account's OF lock: an in-flight auto-mute finishes first, so this
+    # toggle (and its DB write) lands after it instead of being undone by it.
+    res = await creator_mute._of_call(aid, _proxy, lambda: client.unmute_chat(chat_id))
+    if not creator_mute.of_ok(res):
+        raise HTTPException(status_code=502, detail=f"OnlyFans refused unmute: {str(res)[:200]}")
     try:
         await creator_mute.record_manual_mute_state(aid, chat_id, muted=False)
     except Exception:
         log.warning("record_manual_mute_state(unmute) failed account=%s chat=%s", aid, chat_id, exc_info=True)
+        raise HTTPException(status_code=500, detail="unmuted on OnlyFans but local state not saved")
     return res
 
 
@@ -6346,13 +6459,18 @@ async def of_auto_mute_creators_start(request: Request, body: AutoMuteStartBody 
     aid = _resolve_account_id(request)
     client = _get_client(request)
     req = body or AutoMuteStartBody()
-    job = creator_mute.start_scan_job(
-        aid,
-        client,
-        limit=req.limit,
-        dry_run=req.dry_run,
-        force_recheck=req.force_recheck,
-    )
+    try:
+        job = creator_mute.start_scan_job(
+            aid,
+            client,
+            limit=req.limit,
+            dry_run=req.dry_run,
+            force_recheck=req.force_recheck,
+        )
+    except creator_mute.ScanAlreadyRunning as e:
+        raise HTTPException(status_code=409, detail={
+            "message": str(e), "job": e.job.snapshot(since=0),
+        })
     return job.snapshot(since=0)
 
 
@@ -6390,7 +6508,7 @@ async def of_auto_mute_creators_cancel(job_id: str, request: Request) -> dict:
     job = creator_mute.cancel_job(job_id, account_id=aid)
     if job is None:
         raise HTTPException(status_code=404, detail="auto-mute job not found")
-    return job.snapshot(since=job._seq)
+    return job.snapshot(since=job.last_seq)
 
 @app.post("/api/of/v2/chats/{chat_id}/hide")
 def of_hide_chat(chat_id: int):

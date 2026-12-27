@@ -47,7 +47,7 @@ def reading(jev: Any) -> dict[str, Any] | None:
     if nude:
         clothing, underwear = "fully_nude", False
     elif bare_b or bare_v or bare_a:
-        clothing, underwear = vault_ai_brief._CLOTHING_FOR[(bare_b, bare_v or bare_a)], True
+        clothing, underwear = vault_ai_brief.CLOTHING_FOR[(bare_b, bare_v or bare_a)], True
     else:
         clothing = _DRESSED.get(outfit, "unclear")
         underwear = clothing == "lingerie_on"
@@ -92,11 +92,42 @@ def garments(r: Mapping[str, Any], clothing_items: Any) -> dict[str, str]:
     return out
 
 
+_LADDER = vault_ai_brief.EXPLICITNESS_LADDER
+_REGIONS = ("breasts_vis", "vulva_vis", "anus_vis")
+
+
+def _stricter(a: Any, b: Any) -> Any:
+    return a if (_LADDER.index(a) if a in _LADDER else -1) >= (_LADDER.index(b) if b in _LADDER else -1) else b
+
+
+def _unresolved(jev: Any) -> bool:
+    return isinstance(jev, Mapping) and jev.get("lane5") == "review"
+
+
+def unresolved(fields: Mapping[str, Any]) -> bool:
+    """The row's Jev reading is held for review, so its flags are a floor, not a clean reading."""
+    return _unresolved(fields.get(vault_jev_rules.JEV_KEY))
+
+
+def _held(prev: Mapping[str, Any], r: dict[str, Any]) -> dict[str, Any]:
+    # An unsettled read may add exposure but never clears what an earlier read found, and is never free-eligible.
+    r = dict(r)
+    for k in _REGIONS:
+        if prev.get(k) == "bare":
+            r[k] = "bare"
+    if prev.get("genitals_covered") is False:
+        r["genitals_covered"] = False
+    r["explicitness"] = _stricter(_stricter(prev.get("explicitness"), r["explicitness"]), "explicit")
+    return r
+
+
 def apply(prev: Mapping[str, Any], jev: Any, locked: Collection[str] = ()) -> dict[str, Any]:
     out = dict(prev)
     r = reading(jev)
     if r is None:
         return out
+    if _unresolved(jev):
+        r = _held(prev, r)
     for k, v in r.items():
         if k not in locked:
             out[k] = v
@@ -106,6 +137,8 @@ def apply(prev: Mapping[str, Any], jev: Any, locked: Collection[str] = ()) -> di
     for k, name in garments(r, prev.get("clothing_items")).items():
         if k not in locked:
             out[k] = name
+    if "explicitness" not in locked and any(out.get(k) == "bare" for k in _REGIONS):
+        out["explicitness"] = _stricter(out.get("explicitness"), "explicit")
     out["_flags_v"], out["_flags_model"] = FLAGS_V, MODEL
     return out
 
@@ -117,8 +150,8 @@ def column_tier(fields: Mapping[str, Any], cur: Any, locked: Collection[str]) ->
     jev = fields.get(JEV_KEY)
     if TIER_COLUMN in locked or reading(jev) is None:
         return cur
-    if jev.get("lane5") == "review" and vault_jev_rules.read_lane(jev) != "$100":
-        return None
+    if _unresolved(jev):
+        return _stricter(cur, fields.get("explicitness"))
     return fields.get("explicitness")
 
 

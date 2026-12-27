@@ -156,6 +156,15 @@ async def get_or_fetch(
         return value
 
 
+_invalidation_hooks: list[Callable[[str | None, str], None]] = []
+
+
+def on_invalidate(cb: Callable[[str | None, str], None]) -> None:
+    """Register a sync hook called with `(namespace, account_id)` on
+    `invalidate` and `(None, account_id)` on `invalidate_account`."""
+    _invalidation_hooks.append(cb)
+
+
 def invalidate(
     namespace: str,
     account_id: str,
@@ -199,6 +208,8 @@ def invalidate(
             "relay_cache.invalidate ns=%s account=%s removed=%d",
             namespace, account_id, removed,
         )
+    for cb in _invalidation_hooks:
+        cb(namespace, account_id)
     return removed
 
 
@@ -259,6 +270,8 @@ def invalidate_account(account_id: str) -> int:
             "relay_cache.invalidate_account account=%s removed=%d",
             account_id, len(to_drop),
         )
+    for cb in _invalidation_hooks:
+        cb(None, account_id)
     return len(to_drop)
 
 

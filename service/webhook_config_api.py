@@ -88,7 +88,10 @@ def _validate_config(cfg: dict) -> dict:
             blocks = _instant_hours.clean_blocks(ih.get("blocks") or [])
         except ValueError as e:
             raise HTTPException(422, f"Instant reply hours: {e}")
-        out["instant_hours"] = {"enabled": bool(ih.get("enabled")), "blocks": blocks}
+        enabled = ih.get("enabled", False)
+        if not isinstance(enabled, bool):
+            raise HTTPException(422, "instant_hours.enabled must be true or false")
+        out["instant_hours"] = {"enabled": enabled, "blocks": blocks}
     return out
 
 

@@ -153,7 +153,7 @@ def handle(account_id: Any = None) -> str:
     return fold_handle(raw if raw is not None else DEFAULT_HANDLE)
 
 
-def _pinned_id() -> int | None:
+def pinned_id() -> int | None:
     raw = (os.environ.get("OF_COTAG_USER_ID") or "").strip()
     try:
         return int(raw) if raw else None
@@ -326,6 +326,8 @@ def lookup_tag_id(client, want: str | None = None) -> int | None:
     """
     if want is None:
         want = handle(getattr(client, "account_id", None))
+    if not want:
+        return None
     resp = client.tagged_friend_users(search=want, limit=20)
     items = (resp or {}).get("items") or []
     for item in items:
@@ -344,7 +346,7 @@ def lookup_tag_id(client, want: str | None = None) -> int | None:
 
 def tag_user_id(client) -> int | None:
     """The numeric OF id to put in `userTags` for this account, or None."""
-    pinned = _pinned_id()
+    pinned = pinned_id()
     if pinned is not None:
         return pinned
 
@@ -389,7 +391,7 @@ def cotags_for(client, media_files: Any) -> list[int]:
     account_id = str(getattr(client, "account_id", "") or "")
     if not account_id:
         return []
-    if _pinned_id() is None and not handle(account_id):
+    if pinned_id() is None and not handle(account_id):
         return []
     if not needs_cotag(account_id, media_files):
         return []

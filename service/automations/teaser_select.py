@@ -13,13 +13,14 @@ What is left here is teaser POLICY: which rung a fan is on, what a bundle of
 that rung costs, when the next one is due, and what it is priced at. The
 mechanics it is written on top of live elsewhere and are imported:
 
-  _vault_pick          folder names → fresh media ids (the pull kernel)
+  _vault_pick          folder names → fresh media ids (the FREE pull kernel)
+  _vault_pool          what may ride at all, and the media of a PRICED teaser
   ownership            seen_media — what this fan has already been sent
   tip_reward_config    _DEFAULTS / _load_config / tier_folders /
                        rung_folder_slot (the config shape)
   _slot_cost           what one item is worth against a slot budget
 
-Those four had all grown INSIDE this module, which is how `make_right` — an
+Most of those had grown INSIDE this module, which is how `make_right` — an
 apology engine with no teaser in it — ended up importing four private names from
 "teaser_select". Every import above is top-level and cycle-free: the mechanics
 know nothing about teasers, so nothing points back here.
@@ -41,7 +42,9 @@ from automations._slot_cost import (PER_ITEM, PHOTOS_ONLY, SlotCost,
 from automations._vault_pick import (
     folder_list, gather_unseen, pull_stages, resolve_folders,
 )
+from automations._vault_pool import PoolItem, denied_ids, draw, paid_pool, take_set
 from ownership import seen_media
+from automations.pack_pricing import TIER_RANK, spend_bounds
 from automations.upsell import OF_PRICE_FLOOR_CENTS
 from automations.fan_state import fan_state, put_fan_state
 from automations.tip_reward_config import _load_config, rung_folder_slot, tier_folders
@@ -51,6 +54,12 @@ from db.models import Fan, VaultSend
 # Same logger name as tip_reward — this module was split out of it by pure code
 # motion and every emitted log record must stay byte-identical.
 log = logging.getLogger("of-relay.automation.tip_reward")
+
+# What a priced rung holds: (price below, tamest tier, hottest tier), in cents.
+_LOW_BAND = (1500, "sfw", "suggestive")
+_MID_BAND = (6000, "suggestive", "explicit")
+_TOP_BAND = (float("inf"), "explicit", "hardcore")
+TEASER_BANDS = (_LOW_BAND, _MID_BAND, _TOP_BAND)
 
 
 def _jitter_band(tcfg: dict) -> tuple[float, float, float, float, float]:
@@ -82,7 +91,7 @@ def _jitter_frac(band: tuple[float, float, float, float, float], rv: float) -> f
 
 
 async def _pull_rung(client, *, tcfg: dict, rung: dict, seen: set[int],
-                     cost: SlotCost) -> tuple[list[str], list[int]]:
+                     denied: set[int], cost: SlotCost) -> tuple[list[str], list[int]]:
     """A rung's OWN folders → up to its count of unseen media. Returns
     `(folders, media_ids)`; empty ids means the rung is dead (no folders, or the
     fan has seen everything they hold) and the caller sends nothing.
@@ -103,8 +112,55 @@ async def _pull_rung(client, *, tcfg: dict, rung: dict, seen: set[int],
         return [], []
     by_name = await asyncio.to_thread(resolve_folders, client)
     ids = await asyncio.to_thread(gather_unseen, client, folders, by_name, seen,
-                                  _rung_count(tcfg, rung), cost=cost)
+                                  _rung_count(tcfg, rung), denied=denied, cost=cost)
     return folders, ids
+
+
+def _band_order(pool: list[PoolItem], *, price_cents: int, ceiling: str | None,
+                own: set[int], premium: int | None,
+                cost: SlotCost) -> tuple[list[PoolItem], int]:
+    """`(the rung's stock in pick order, its top rank)`: the tiers the price buys,
+    capped at the fan's own ceiling; sold first, then the rung's folders (`own`).
+
+    `premium` slots take the band's top tier and the rest prefer what is below it.
+    None is a rung with no split, where the mid band simply leads with explicit."""
+    band = next(b for b in TEASER_BANDS if price_cents < b[0])
+    cap = TIER_RANK[ceiling] if ceiling else max(TIER_RANK.values())
+    lo, top = (min(TIER_RANK[t], cap) for t in band[1:])
+    pool = sorted((i for i in pool if lo <= i.rank <= top),
+                  key=lambda i: (not i.sold, own.isdisjoint(i.folders)))
+    if premium is None:
+        if band is _MID_BAND:
+            pool.sort(key=lambda i: (not i.sold, -i.rank))
+        return pool, top
+    lead = draw([i for i in pool if i.rank == top], premium, cost=cost)[0]
+    taken = {i.media_id for i in lead}
+    rest = sorted((i for i in pool if i.media_id not in taken),
+                  key=lambda i: (not i.sold, i.rank == top))
+    return lead + rest, top
+
+
+async def _paid_set(client, account_id: str, fan_id: int, *, lane: str,
+                    price_cents: int, slots: int, folders: list[str], tcfg: dict,
+                    seen: set[int], premium: int | None = None,
+                    cost: SlotCost = PER_ITEM) -> tuple[list[int], dict]:
+    """A PRICED teaser's media: `_vault_pool` inside the price's tier band. The
+    folders are a preference, not the source (two $10 folders held 245 items on
+    prod, 12 of which had ever sold)."""
+    sizing = tcfg.get("sizing")
+    by_name = await asyncio.to_thread(resolve_folders, client)
+    own = {by_name[k] for f in folders if (k := str(f).strip().lower()) in by_name}
+    _cap, ceiling = await spend_bounds(account_id, fan_id)
+    pool, top = _band_order(
+        await paid_pool(account_id, fan_id, max_tier=ceiling, seen=seen),
+        price_cents=price_cents, ceiling=ceiling, own=own, premium=premium, cost=cost)
+    items = take_set(account_id, fan_id, pool, lane=lane, slots=slots, cost=cost,
+                     minimum=sizing.min_photos if sizing else 1)
+    premium = sum(i.rank == top for i in items)
+    normal = len(items) - premium
+    return [i.media_id for i in items], {
+        "premium": premium, "normal": normal, "free": 0, "total": len(items),
+        "weight": premium * tip_ladder.WEIGHT_PREMIUM + normal * tip_ladder.WEIGHT_STANDARD}
 
 
 # ── Hot-thread proactive teaser ──────────────────────────────────────────────
@@ -181,7 +237,7 @@ async def hot_teaser_config(account_id: str) -> dict | None:
 
 def _compose_bundle_ids(client, plan, seen: set[int],
                         premium_folders: list[str], normal_folders: list[str],
-                        free_folders: list[str], *,
+                        free_folders: list[str], *, denied: set[int],
                         cost: SlotCost = PER_ITEM) -> tuple[list[int], dict]:
     """Teaser adapter over pull_stages: pull the plan's premium/normal/free photo
     ids from their tier folders (dedup + backfill live in pull_stages) and keep
@@ -194,12 +250,22 @@ def _compose_bundle_ids(client, plan, seen: set[int],
     "3 premium" reads truer than "3 slots of premium"."""
     (prem, norm, free), extras = pull_stages(
         client, [(premium_folders, plan.premium), (normal_folders, plan.normal),
-                 (free_folders, plan.free)], seen, cost=cost,
+                 (free_folders, plan.free)], seen, denied=denied, cost=cost,
         repeat_ok={2})  # the free tier is tease filler — may repeat, never blocks
     out = prem + norm + free + extras
     weight = len(prem) * tip_ladder.WEIGHT_PREMIUM + len(norm) * tip_ladder.WEIGHT_STANDARD
     return out, {"premium": len(prem), "normal": len(norm), "free": len(free),
                  "total": len(out), "weight": weight}
+
+
+def _paid_folders(tcfg: dict) -> list[str]:
+    return [*(tcfg.get("bundle_premium_folders") or []),
+            *(tcfg.get("bundle_normal_folders") or [])]
+
+
+def _tier_folders_set(tcfg: dict) -> bool:
+    return any(tcfg.get(k) for k in ("bundle_premium_folders", "bundle_normal_folders",
+                                     "bundle_free_folders"))
 
 
 async def pick_hot_teaser(client, account_id: str, fan_id: int, *,
@@ -209,7 +275,7 @@ async def pick_hot_teaser(client, account_id: str, fan_id: int, *,
     the per-fan cooldown/free-cap, and the unseen vault items. Returns
     {media_ids, price_cents, is_free, folders} or None (throttled / capped / no
     folder / nothing unseen left). `folders` names WHERE the media came from — empty
-    when the bundle was composed from the tier folders rather than pulled from one.
+    for a priced teaser (`_vault_pool`) and for a bundle composed from tier folders.
     It is a record/diagnostic field; nothing branches on it.
 
     Sends NOTHING and writes NOTHING: ai_chatter attaches the media to its reply and
@@ -246,18 +312,17 @@ async def pick_hot_teaser(client, account_id: str, fan_id: int, *,
     scaling = bool(tcfg.get("bundle_scaling_enabled"))
     plan = tip_ladder.bundle_plan(price_cents, tcfg["sizing"]) if scaling else None
 
-    # PAID + scaling: compose premium/normal/free from the tier folders (a
-    # full-looking set whose value is concentrated in the premium shots). Does
-    # NOT require the single paid_folder — the tiers config supplies the media.
+    # PAID + scaling: does NOT require the single paid_folder, a configured tier
+    # folder switches it on.
     if scaling and not is_free:
         if plan.total <= 0:
             return None
-        media_ids, breakdown = await asyncio.to_thread(
-            _compose_bundle_ids, client, plan, seen,
-            list(tcfg.get("bundle_premium_folders") or []),
-            list(tcfg.get("bundle_normal_folders") or []),
-            list(tcfg.get("bundle_free_folders") or []),
-        )
+        if not _tier_folders_set(tcfg):
+            return None
+        media_ids, breakdown = await _paid_set(
+            client, account_id, fan_id, lane="hot_teaser", price_cents=price_cents,
+            slots=plan.total, premium=plan.premium, folders=_paid_folders(tcfg),
+            tcfg=tcfg, seen=seen)
         if not media_ids:
             return None
         return {"media_ids": media_ids, "price_cents": int(price_cents),
@@ -273,12 +338,19 @@ async def pick_hot_teaser(client, account_id: str, fan_id: int, *,
             return None
     else:
         count = max(1, int(tcfg.get("count") or 1))
-    by_name = await asyncio.to_thread(resolve_folders, client)
-    media_ids = await asyncio.to_thread(gather_unseen, client, [folder], by_name, seen, count)
+    if price_cents > 0:
+        media_ids, _ = await _paid_set(
+            client, account_id, fan_id, lane="hot_teaser", price_cents=price_cents,
+            slots=count, folders=[folder], tcfg=tcfg, seen=seen)
+    else:
+        by_name = await asyncio.to_thread(resolve_folders, client)
+        media_ids = await asyncio.to_thread(
+            gather_unseen, client, [folder], by_name, seen, count,
+            denied=await denied_ids(account_id))
     if not media_ids:
         return None
     return {"media_ids": media_ids, "price_cents": int(price_cents),
-            "is_free": is_free, "folders": [folder]}
+            "is_free": is_free, "folders": [] if price_cents > 0 else [folder]}
 
 
 async def record_hot_teaser(account_id: str, fan_id: int, *, media_ids: list[int],
@@ -648,8 +720,17 @@ async def pick_convo_teaser(client, account_id: str, fan_id: int, *, tcfg: dict,
         r = rungs[idx]
         price_cents = max(0, int(r.get("price_cents") or 0))
         seen = await seen_media(account_id, fan_id)
-        folders, media_ids = await _pull_rung(client, tcfg=tcfg, rung=r, seen=seen,
-                                              cost=cost)
+        folders: list[str] = []
+        if price_cents > 0:
+            media_ids = (await _paid_set(
+                client, account_id, fan_id, lane="convo_teaser",
+                price_cents=price_cents, slots=_rung_count(tcfg, r),
+                folders=r["folders"], tcfg=tcfg, seen=seen,
+                cost=cost))[0] if r.get("folders") else []
+        else:
+            folders, media_ids = await _pull_rung(
+                client, tcfg=tcfg, rung=r, seen=seen,
+                denied=await denied_ids(account_id), cost=cost)
         if not media_ids:
             return None
         return {"media_ids": media_ids, "price_cents": int(price_cents),
@@ -692,27 +773,41 @@ async def pick_convo_teaser(client, account_id: str, fan_id: int, *, tcfg: dict,
     if plan.total <= 0:
         return None
     seen = await seen_media(account_id, fan_id)
+    r = rungs[new_idx] if isinstance(rungs[new_idx], dict) else {}
+    if price > 0:
+        if not (_tier_folders_set(tcfg) or r.get("folders")):
+            return None
+        media_ids, breakdown = await _paid_set(
+            client, account_id, fan_id, lane="convo_teaser", price_cents=price,
+            slots=plan.total, premium=plan.premium,
+            folders=[*_paid_folders(tcfg), *(r.get("folders") or [])],
+            tcfg=tcfg, seen=seen, cost=cost)
+        if not media_ids:
+            return None
+        return {"media_ids": media_ids, "price_cents": int(price), "is_free": False,
+                "folders": [], "rung": new_idx, "next_rung": new_idx, "convo": True,
+                "softened": softened, "bundle": breakdown, "unbought": next_unbought}
+    denied = await denied_ids(account_id)
     media_ids, breakdown = await asyncio.to_thread(
         _compose_bundle_ids, client, plan, seen,
         list(tcfg.get("bundle_premium_folders") or []),
         list(tcfg.get("bundle_normal_folders") or []),
-        list(tcfg.get("bundle_free_folders") or []), cost=cost)
+        list(tcfg.get("bundle_free_folders") or []), denied=denied, cost=cost)
     if not media_ids:
         # No tier folders configured (or all exhausted). Adaptive is the house
         # default now, and an account whose media lives in the per-rung folders
         # must not go silent — pull from the rung's own folder instead; only
         # the PHOTO SOURCE falls back, the price stays adaptive.
-        r = rungs[new_idx] if isinstance(rungs[new_idx], dict) else {}
         folders, media_ids = await _pull_rung(client, tcfg=tcfg, rung=r, seen=seen,
-                                              cost=cost)
+                                              denied=denied, cost=cost)
         if not media_ids:
             return None
         return {"media_ids": media_ids, "price_cents": int(price),
-                "is_free": price <= 0, "folders": folders, "rung": new_idx,
+                "is_free": True, "folders": folders, "rung": new_idx,
                 "next_rung": new_idx, "convo": True, "softened": softened,
                 "unbought": next_unbought}
     return {"media_ids": media_ids, "price_cents": int(price),
-            "is_free": price <= 0, "folders": [], "rung": new_idx,
+            "is_free": True, "folders": [], "rung": new_idx,
             "next_rung": new_idx, "convo": True, "softened": softened,
             "bundle": breakdown, "unbought": next_unbought}
 

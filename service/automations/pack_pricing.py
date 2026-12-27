@@ -10,7 +10,7 @@ come from and puts them on the wire.
 
     px    = next_price(...)                 # floats $10-200
     n     = clamp(3, px // 500, 12)         # $5 an item, min 3, max 12
-    avail = rung − what he has BOUGHT       # per fan, un-BOUGHT not un-sent
+    avail = rung − what he already HAS      # per fan, `ownership.seen_media`
     if avail < n:  px = avail * 500         # the shelf VETOES the price
     if avail < 3:  REFUSE
 
@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import logging
 import random
+from collections.abc import Collection
 from dataclasses import dataclass
 
 from sqlalchemy import select
@@ -147,7 +148,8 @@ async def _values_for(account_id: str, media: list[int]) -> dict[int, int]:
 
 
 async def compose_by_value(account_id: str, avail_ids: list[int],
-                           target_cents: int) -> tuple[list[int], int]:
+                           target_cents: int, *,
+                           first: Collection[int] = ()) -> tuple[list[int], int]:
     """Fill `target_cents` with real content, then pad toward the soft target.
 
     Returns `(media, value_cents)`. `value_cents` may be LESS than the target —
@@ -160,7 +162,11 @@ async def compose_by_value(account_id: str, avail_ids: list[int],
       2. **Filler after**, only once the price is already met, and only from the
          SAME rung — so the caption's claim stays true of every attached item.
          Filler never raises the price; it raises the count toward 7.
+
+    `first` (media that already sold) goes ahead of everything else, filler
+    included: nothing outside it is taken while it still has something to give.
     """
+    avail_ids = sorted(avail_ids, key=lambda m: m not in first)
     values = await _values_for(account_id, avail_ids)
     kinds_by_id = await content_resolver.kind_of(account_id, avail_ids)
     payoff = [m for m in avail_ids if values.get(m, 0) > FILLER_MAX_CENTS]
@@ -168,14 +174,9 @@ async def compose_by_value(account_id: str, avail_ids: list[int],
 
     chosen: list[int] = []
     total = 0
-    for mid in payoff:                       # rank order — best first
-        if total >= target_cents or len(chosen) >= MAX_ITEMS:
-            break
-        chosen.append(mid)
-        total += values.get(mid, 0)
-    # The price is not yet met and there is no more payoff: take filler too, so
-    # the shelf's honest ceiling is computed from everything it actually has.
-    for mid in filler:
+    # Payoff in rank order, best first. If that does not meet the price, filler
+    # too, so the shelf's honest ceiling is computed from everything it has.
+    for mid in sorted(payoff + filler, key=lambda m: m not in first):
         if total >= target_cents or len(chosen) >= MAX_ITEMS:
             break
         chosen.append(mid)
@@ -198,8 +199,9 @@ async def compose_by_value(account_id: str, avail_ids: list[int],
             # Swap out the WEAKEST still rather than appending: appending would
             # quietly raise what he gets for the same price every single time,
             # which is the inventory burn the filler-only rule just closed.
-            weakest = min(chosen, key=lambda m: values.get(m, 0))
-            if values.get(clip, 0) >= values.get(weakest, 0):
+            weakest = min((m for m in chosen if clip in first or m not in first),
+                          key=lambda m: values.get(m, 0), default=None)
+            if weakest is not None and values.get(clip, 0) >= values.get(weakest, 0):
                 chosen[chosen.index(weakest)] = clip
                 total += values.get(clip, 0) - values.get(weakest, 0)
 
@@ -531,6 +533,7 @@ async def _negotiate_legacy(account_id: str, fan_id: int, item: CatalogItem,
                             avail_ids: list[int], *,
                             min_items: int = MIN_ITEMS,
                             desired_count: int | None = None,
+                            first: Collection[int] = (),
                             ) -> tuple[int, list[int], int] | None:
     """`(price, media, value)` the pre-ladder way — `pack_price_ladder: false`.
 
@@ -570,7 +573,7 @@ async def _negotiate_legacy(account_id: str, fan_id: int, item: CatalogItem,
         px = veto_to_shelf(min(int(quote.price_cents), cap), len(media))
         return px, media, value
     px = veto_to_shelf(min(int(quote.price_cents), cap), avail)
-    media, value = await compose_by_value(account_id, avail_ids, px)
+    media, value = await compose_by_value(account_id, avail_ids, px, first=first)
     return px, media, value
 
 
@@ -591,7 +594,8 @@ class Pack:
 async def negotiate_pack(account_id: str, fan_id: int, item: CatalogItem,
                          avail_ids: list[int], cfg: dict | None = None, *,
                          min_items: int = MIN_ITEMS,
-                         desired_count: int | None = None) -> Pack:
+                         desired_count: int | None = None,
+                         first: Collection[int] = ()) -> Pack:
     """Settle the PRICE and the CONTENT together — each one decides the other.
 
     Composition stops the moment the price is covered, so the count a price buys
@@ -623,11 +627,13 @@ async def negotiate_pack(account_id: str, fan_id: int, item: CatalogItem,
     if ladder_on(cfg):
         settled = await _negotiate_on_ladder(account_id, fan_id, avail_ids,
                                              min_items=min_items,
-                                             desired_count=desired_count)
+                                             desired_count=desired_count,
+                                             first=first)
     else:
         settled = await _negotiate_legacy(account_id, fan_id, item, avail_ids,
                                           min_items=min_items,
-                                          desired_count=desired_count)
+                                          desired_count=desired_count,
+                                          first=first)
     if settled is None:
         return Pack([], 0, 0, REFUSE_NO_PRICE)
 
@@ -664,7 +670,8 @@ async def negotiate_pack(account_id: str, fan_id: int, item: CatalogItem,
 async def _negotiate_on_ladder(account_id: str, fan_id: int,
                                avail_ids: list[int], *,
                                min_items: int,
-                               desired_count: int | None = None
+                               desired_count: int | None = None,
+                               first: Collection[int] = (),
                                ) -> tuple[int, list[int], int] | None:
     """`(price, media, value)` off the rungs, or None meaning DO NOT OFFER.
 
@@ -703,7 +710,7 @@ async def _negotiate_on_ladder(account_id: str, fan_id: int,
     log.info("pack ladder account=%s fan=%s px=%s max_paid=%s misses=%s "
              "shelf_video=%s avail=%s", account_id, fan_id, px,
              ctx.max_paid_cents, ctx.misses, shelf_has_video, avail)
-    media, value = await compose_by_value(account_id, avail_ids, px)
+    media, value = await compose_by_value(account_id, avail_ids, px, first=first)
 
     # 2. The +2 was granted on a shelf that HAD video; charge it only if a clip
     #    actually made it into the pack. `compose_by_value` declines to swap in a
@@ -716,7 +723,7 @@ async def _negotiate_on_ladder(account_id: str, fan_id: int,
                      "(shelf had video, pack does not)",
                      account_id, fan_id, px, stills_px)
             px = stills_px
-            media, value = await compose_by_value(account_id, avail_ids, px)
+            media, value = await compose_by_value(account_id, avail_ids, px, first=first)
 
     # 3. The shelf may LIFT a rung — the mirror of the veto in `ladder_price`.
     while len(media) < min_items:
@@ -727,5 +734,5 @@ async def _negotiate_on_ladder(account_id: str, fan_id: int,
                  "composed under the %s-item floor)",
                  account_id, fan_id, px, lifted, min_items)
         px = lifted
-        media, value = await compose_by_value(account_id, avail_ids, px)
+        media, value = await compose_by_value(account_id, avail_ids, px, first=first)
     return px, media, value

@@ -241,17 +241,20 @@ def burst_badge(*, stopped: bool, tier: str, used: int, cap: int,
 
 def _quiet_steps_sentence(ladder: list[float], rung: int, wait: str, *,
                           buyer_tier: str = "default",
-                          tier_days: int = 0) -> str:
-    """Where he stands on the cyclic backoff ladder, in words. '' with no ladder."""
+                          tier_days: int = 0, full: list[float]) -> str:
+    """Where he stands on the cyclic backoff ladder, in words. '' with no ladder.
+    `full` is the untiered ladder; the waits his tier skips are what it has and his
+    ladder does not."""
     if rung < 0:
         return ""
+    skipped = [h for h in full if h not in ladder]
     if buyer_tier == "recent":
         why = (" He has paid inside the recent-buyer window, so he is on the SHORT ladder: "
                "a man with money on the board is not made to wait days.")
-    elif buyer_tier == "mid" and tier_days > 0:
-        why = f" He has paid in the last {tier_days} days, so the 24h and 72h waits are skipped."
-    elif buyer_tier == "past" and tier_days > 0:
-        why = f" He has paid in the last {tier_days} days, so the 72h wait is skipped."
+    elif buyer_tier in ("mid", "past") and tier_days > 0 and skipped:
+        waits = " and ".join(f"{round(h, 1):g}h" for h in skipped)
+        why = (f" He has paid in the last {tier_days} days, so the {waits} "
+               f"wait{'s are' if len(skipped) > 1 else ' is'} skipped.")
     else:
         why = ""
     if len(ladder) == 1:
@@ -308,7 +311,7 @@ def daily_quota_badge(q: Any, *, enforced: bool, cad: dict[str, Any] | None = No
                  f"{opened} The thread stays quiet for {wait} counted from the "
                  f"ACCOUNT'S OWN last reply — a manual message or a mass send does not "
                  f"move it — then the thread opens again."
-                 f"{_quiet_steps_sentence(ladder, rung, wait, buyer_tier=buyer_tier, tier_days=tier_days)}"
+                 f"{_quiet_steps_sentence(ladder, rung, wait, buyer_tier=buyer_tier, tier_days=tier_days, full=_leash.quota_ladder(cad or {}))}"
                  f" This slows the thread "
                  f"down, it never stops it. A purchase reopens his day on the spot — "
                  f"the count restarts from the moment he pays, so he is answered on "

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import random
+from collections.abc import Collection
 
 log = logging.getLogger("of-relay.automation.pools")
 
@@ -68,17 +69,18 @@ def _folder_photo_ids(client, folder_id: int) -> list[int]:
     return out
 
 
-def pick_media(item: dict, client=None) -> list[int]:
+def pick_media(item: dict, client=None, *, denied: Collection[int] = ()) -> list[int]:
     """Sample `media_count` (default 1) ids from the item's pool for ONE fire.
     Pool = explicit `media_files` ∪ vault-folder photos (when `media_folder_id`
     is set AND a `client` is supplied). Sampling is without replacement and
-    clamped to the pool size."""
+    clamped to the pool size. `denied` drops folder photos only: the explicit ids
+    are the operator's own choice."""
     pool = int_list(item.get("media_files"))
     folder_id = item.get("media_folder_id")
     if folder_id is not None and client is not None:
         try:
             for i in _folder_photo_ids(client, int(folder_id)):
-                if i not in pool:
+                if i not in pool and i not in denied:
                     pool.append(i)
         except Exception:
             log.warning("pick_media: folder pull failed folder=%r", folder_id, exc_info=True)

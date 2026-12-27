@@ -72,6 +72,7 @@ from typing import Any
 from sqlalchemy import select
 
 import ownership
+import vision
 from db.engine import get_session
 from db.models import CatalogItem, Fan, FanProfile, VaultItem
 
@@ -439,6 +440,10 @@ async def caption_for(account_id: str, fan_id: int, media_ids: list[int], *,
     if not line:
         log.debug("ppv_caption empty account=%s fan=%s style=%s",
                   account_id, fan_id, style)
+        return None
+    if vision.declines(line):
+        log.info("ppv_caption refused account=%s fan=%s: %r", account_id, fan_id,
+                 line[:120])
         return None
     log.info("ppv_caption written account=%s fan=%s media=%s style=%s cost_mc=%s",
              account_id, fan_id, item.media_id, style, res.get("cost_millicents"))

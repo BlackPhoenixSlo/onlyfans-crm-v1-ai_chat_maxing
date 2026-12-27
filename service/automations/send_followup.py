@@ -47,6 +47,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Collection
 from datetime import datetime, timedelta
 
 from sqlalchemy import func, select
@@ -56,6 +57,8 @@ import automation_executor as ax  # _make_client / _parse_iso / fan-lease seams
 import llm_client                  # call .chat at runtime so tests can patch it
 from . import rhythm  # tz_hours_for — THE clock (fixed offset first, zone as fallback)
 from . import _voice  # whose voice this account writes in (NULL → 'her')
+from ._pools import int_list
+from ._vault_pool import denied_ids
 from attribution import write_outbound_attribution
 from audiences import contact_guard_excludes, resolve_window_hours
 from automation_registry import register
@@ -552,7 +555,7 @@ async def _save_entry(account_id: str, fan_id: int, e: _Entry, now: datetime) ->
 _IMAGE_FOLDER_NAMES = ("bot", "welcome script", "welcome")
 
 
-def _bot_folder_media_id(client, hour: int) -> int | None:
+def _bot_folder_media_id(client, hour: int, denied: Collection[int]) -> int | None:
     """Pick a time-of-day vault photo (id at _photo_index(hour), clamped) from the
     first folder in `_IMAGE_FOLDER_NAMES` that exists and has photos. Best-effort:
     any failure / no named folder with photos → None (send text)."""
@@ -577,14 +580,10 @@ def _bot_folder_media_id(client, hour: int) -> int | None:
             log.debug("send_followup vault_media failed folder=%s", folder_id, exc_info=True)
             continue
         items = media.get("list") if isinstance(media, dict) else media
-        items = [it for it in (items or []) if isinstance(it, dict) and it.get("id")]
-        if not items:
-            continue
-        idx = min(_photo_index(hour), len(items) - 1)
-        try:
-            return int(items[idx]["id"])
-        except (TypeError, ValueError, KeyError):
-            continue
+        ids = [i for i in int_list([it.get("id") for it in (items or [])
+                                    if isinstance(it, dict)]) if i and i not in denied]
+        if ids:
+            return ids[min(_photo_index(hour), len(ids) - 1)]
     return None
 
 
@@ -876,7 +875,9 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 mid = _slot_image_id(cfg, hour)
                 if mid is None:
                     client_for_vault = await asyncio.to_thread(ax._make_client, account_id)
-                    mid = await asyncio.to_thread(_bot_folder_media_id, client_for_vault, hour)
+                    mid = await asyncio.to_thread(
+                        _bot_folder_media_id, client_for_vault, hour,
+                        await denied_ids(account_id))
                 if mid is not None:
                     media_files = [mid]
 

@@ -261,10 +261,10 @@ PPV_CAPTION_POOLS: dict[str, list[str]] = {
         "lil warmup for u.. u gonna be stroking to the rest of this all night",
     ],
     "photoset_striptease": [
-        "starts with clothes on.. does NOT stay that way for long 😈 unlock n watch it all come off",
+        "starts with clothes on.. does NOT stay that way for long 😈 unlock n see how much comes off",
         "barely kept anything on in these.. swipe through n pull ur cock out by the last pic 🥵",
         "gets dirtier with every single pic.. bet u cant make it to the end without touching urself",
-        "watch me peel every piece off one pic at a time.. the last few had me dripping",
+        "watch me get naughtier one pic at a time.. the last few had me dripping",
         "this whole set goes from cute to filthy real fast.. unlock it n see how i end up 😏",
     ],
     "video_ppv": [
@@ -689,7 +689,7 @@ PPV_FEED_CAPTION_POOLS: dict[str, list[str]] = {
     "feed_photoset": [
         "new filthy photo set is up 😈 starts dressed.. does NOT stay that way. unlock below",
         "dropped a whole dirty set 🔥 gets sluttier with every pic, unlock below 🥵",
-        "striptease set is live 😏 watch every piece come off below",
+        "striptease set is live 😏 see how much comes off below",
         "new raw pics up 👀 the last few had me dripping, unlock below 😈",
     ],
 }

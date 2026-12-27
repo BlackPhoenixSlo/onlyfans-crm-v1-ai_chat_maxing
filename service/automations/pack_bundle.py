@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Iterable
+from typing import Collection, Iterable
 
 from sqlalchemy import or_, select
 
 from db.engine import get_session
-from db.models import VaultItem, VaultSend
+from db.models import VaultItem
 from . import content_contract, content_resolver, vault_meaning
 from .pack_pricing import MOVING_KINDS, TIER_RANK
 
@@ -65,39 +65,18 @@ async def _load_meta(account_id: str, media_ids: Iterable[int]) -> dict[int, Ite
     }
 
 
-async def _fan_sent_and_hashes(
-    account_id: str,
-    fan_id: int,
-    bought: set[int],
-) -> tuple[set[int], set[str], set[str]]:
-    """Return `(sent_ids, bought_hashes, sent_hashes)` for this fan."""
+async def _hashes(account_id: str, media_ids: set[int]) -> set[str]:
+    """Content hashes of these items: the same photo uploaded twice is one photo."""
+    if not media_ids:
+        return set()
     async with get_session() as s:
-        sent_rows = (await s.execute(
-            select(VaultSend.media_id).where(
-                VaultSend.account_id == str(account_id),
-                VaultSend.fan_id == int(fan_id),
-            )
-        )).scalars().all()
-        sent_ids = {int(m) for m in sent_rows}
-        all_ids = sorted(bought | sent_ids)
-        if not all_ids:
-            return sent_ids, set(), set()
-        hrows = (await s.execute(
-            select(VaultItem.media_id, VaultItem.content_hash).where(
+        rows = (await s.execute(
+            select(VaultItem.content_hash).where(
                 VaultItem.account_id == str(account_id),
-                VaultItem.media_id.in_(all_ids),
+                VaultItem.media_id.in_(sorted(media_ids)),
             )
-        )).all()
-    bought_hashes: set[str] = set()
-    sent_hashes: set[str] = set()
-    for mid, h in hrows:
-        hv = str(h or "").strip()
-        if not hv:
-            continue
-        if int(mid) in bought:
-            bought_hashes.add(hv)
-        sent_hashes.add(hv)
-    return sent_ids, bought_hashes, sent_hashes
+        )).scalars()
+        return {h.strip() for h in rows if h and h.strip()}
 
 
 def _dedupe_ids(
@@ -140,7 +119,7 @@ async def _sql_tier_fill(
         if allowed_tiers:
             q = q.where(VaultItem.explicitness_tier.in_(allowed_tiers))
         rows = (await s.execute(
-            q.order_by(VaultItem.created_at.desc()).limit(max(limit * 4, 40))
+            q.order_by(VaultItem.created_at.desc()).limit(max(limit * 4, 40) + len(exclude))
         )).scalars().all()
     return [int(m) for m in rows if int(m) not in exclude][:limit * 2]
 
@@ -158,9 +137,10 @@ class _BundleCtx:
     generic: bool
     base_min_items: int
     is_substitute: bool
-    bought: set[int]
+    seen: set[int]
     fill_exclude: set[int]
     seen_hashes: set[str]
+    first: Collection[int]          # already sold: taken before anything else
 
     def tier_ok(self, mid: int) -> bool:
         info = self.meta.get(mid)
@@ -293,6 +273,7 @@ class _BundleCtx:
         if kept and not self.contract.company:
             solo = set(await content_resolver.solo_only(self.account_id, kept))
             kept = [m for m in kept if m in solo]
+        kept.sort(key=lambda m: m not in self.first)
         self.append_unique(chosen, kept, fill_meta, cap)
 
 
@@ -301,7 +282,8 @@ async def _compose_videos(ctx: _BundleCtx) -> tuple[list[int], int | None, int]:
         return ctx.deduped, None, ctx.base_min_items
     chosen = [ctx.anchor.media_id]
     vids = [m for m in ctx.deduped[1:] if m in ctx.meta and ctx.meta[m].kind in MOVING_KINDS]
-    ctx.append_unique(chosen, ctx.pool_tier_order(vids), ctx.meta, ctx.req_count)
+    vids = sorted(ctx.pool_tier_order(vids), key=lambda m: m not in ctx.first)
+    ctx.append_unique(chosen, vids, ctx.meta, ctx.req_count)
     await ctx.vault_fill("video", chosen, ctx.req_count)
     return chosen, len(chosen), ctx.eff_min()
 
@@ -324,7 +306,7 @@ async def _compose_photos(ctx: _BundleCtx) -> tuple[list[int], int | None, int]:
 
     mates = await vault_meaning.shoot_mates_async(
         ctx.account_id, ctx.anchor.media_id, allowed_ids=ctx.deduped,
-        exclude=ctx.bought, exclude_hashes=ctx.seen_hashes,
+        exclude=ctx.seen, exclude_hashes=ctx.seen_hashes,
         media_kind="photo", same_tier_only=ctx.generic,
         company=ctx.contract.company, limit=max(0, shoot_cap - 1),
     )
@@ -338,6 +320,10 @@ async def _compose_photos(ctx: _BundleCtx) -> tuple[list[int], int | None, int]:
             and ctx.meta[m].script_id == ctx.anchor.script_id
             and ctx.tier_ok(m)
         ]
+    unsold_mates: list[int] = []
+    if ctx.anchor.media_id in ctx.first:
+        unsold_mates = [m for m in mates if m not in ctx.first]
+        mates = [m for m in mates if m in ctx.first]
     ctx.append_unique(chosen, mates, ctx.meta, shoot_cap)
 
     if len(chosen) < target_n:
@@ -350,13 +336,15 @@ async def _compose_photos(ctx: _BundleCtx) -> tuple[list[int], int | None, int]:
             rest_set = set(rest)
             sim_order = await vault_meaning.similar_pieces_async(
                 ctx.account_id, ctx.anchor.media_id, allowed_ids=rest,
-                exclude=ctx.bought | set(chosen), exclude_hashes=ctx.seen_hashes,
+                exclude=ctx.seen | set(chosen), exclude_hashes=ctx.seen_hashes,
                 media_kind="photo", same_tier_only=ctx.generic,
                 company=ctx.contract.company, limit=len(rest),
             )
             sim_order = [m for m in sim_order if m in rest_set]
             ordered = sim_order + [m for m in rest if m not in set(sim_order)]
-            ctx.append_unique(chosen, ordered, ctx.meta, target_n)
+            ctx.append_unique(chosen, [m for m in ordered if m in ctx.first],
+                              ctx.meta, target_n)
+            ctx.append_unique(chosen, unsold_mates + ordered, ctx.meta, target_n)
 
     await ctx.vault_fill("photo", chosen, target_n, include_shoot=True)
     return chosen, len(chosen), ctx.eff_min(fill_min_photos=min_p)
@@ -364,15 +352,15 @@ async def _compose_photos(ctx: _BundleCtx) -> tuple[list[int], int | None, int]:
 
 async def compose_bundle(
     account_id: str,
-    fan_id: int,
     contract: content_resolver.Contract,
     avail_ids: list[int],
-    bought: set[int],
+    seen: set[int],
     cfg: dict,
     *,
     base_min_items: int,
     is_substitute: bool = False,
     rejected_ids: Iterable[int] = (),
+    first: Collection[int] = (),
 ) -> tuple[list[int], int | None, int]:
     """Compose a shoot-coherent PPV bundle when `sell_bundle="fill"` or `sell_count` is on."""
     bundle_mode = str(cfg.get("sell_bundle") or "shoot").strip().lower()
@@ -381,14 +369,13 @@ async def compose_bundle(
     if (bundle_mode != "fill" and req_count is None) or not avail_ids:
         return avail_ids, None, base_min_items
 
-    sent_ids, bought_hashes, sent_hashes = await _fan_sent_and_hashes(account_id, fan_id, bought)
+    seen_hashes = await _hashes(account_id, seen)
     meta = await _load_meta(account_id, avail_ids)
-    deduped = _dedupe_ids(avail_ids, meta, bought_hashes)
+    deduped = _dedupe_ids(avail_ids, meta, seen_hashes)
     if not deduped:
         return [], None, base_min_items
 
     anchor = meta[deduped[0]]
-    seen_hashes = set(sent_hashes)
     if anchor.content_hash:
         seen_hashes.add(anchor.content_hash)
     ctx = _BundleCtx(
@@ -403,9 +390,10 @@ async def compose_bundle(
         generic=is_substitute or (contract.is_ask and not (contract.subject or contract.category)),
         base_min_items=base_min_items,
         is_substitute=is_substitute,
-        bought=bought,
-        fill_exclude=bought | sent_ids | {int(m) for m in rejected_ids},
+        seen=seen,
+        fill_exclude=seen | {int(m) for m in rejected_ids},
         seen_hashes=seen_hashes,
+        first=first,
     )
 
     if anchor.kind in MOVING_KINDS:

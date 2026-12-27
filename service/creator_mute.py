@@ -8,6 +8,9 @@ follow back carry it; models who subscribe to us get `subscribedOn=True` →
 `source='fan'`). Evaluating profile metadata + avatar/header images + recent
 inbound messages with Jev catches free-page models, promo accounts, and plain-
 text creator pitches while protecting paying fans and operator unmute overrides.
+
+Pure rules (questions, profile summary, deterministic rules, Jev decision) live
+in creator_mute_rules.py.
 """
 from __future__ import annotations
 
@@ -15,30 +18,59 @@ import asyncio
 import io
 import json
 import logging
-import math
-import re
 import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 import llm_client
 import llm_providers
 import relay_cache
+import vault_jev
 from automations._common import (
     MUTED_CREATOR_REASON,
     OF_RESTRICTED_REASON,
+    content_payer_fans,
+    is_muted_creator,
     mark_muted_creator_skip,
+    apply_mute_transition,
+    fan_has_paid,
+    of_mute_reading,
+    reconcile_muted_creator_skip,
+)
+from creator_mute_rules import (
+    BASE_QUESTIONS,
+    PROMO_HTML_RE,
+    PROMO_STRONG_HTML_RE,
+    avatar_url,
+    build_profile_summary,
+    decide_from_jev,
+    deterministic_rule,
+    fan_source,
+    has_creator_profile_flags,
+    has_full_profile,
+    header_url,
+    int_val,
+    jev_profile_view,
+    num_price,
+    of_spent_cents,
+    strip_html,
 )
 from db.engine import get_session
 from db.models import Fan, Message, SkipList
 
 log = logging.getLogger("of-relay.creator_mute")
+
+__all__ = [
+    "MUTED_CREATOR_REASON", "OF_RESTRICTED_REASON", "build_profile_summary",
+    "evaluate_and_automute_one", "run_scan", "start_scan_job", "maybe_auto_mute_on_inbound",
+    "record_manual_mute_state", "of_ok", "clamp_limit", "new_job", "ScanAlreadyRunning",
+]
 
 DEFAULT_SUBS_CAP = 1000
 MAX_SUBS_CAP = 5000
@@ -46,14 +78,9 @@ SUBS_PAGE_SIZE = 20
 CHAT_META_CAP = 200
 MAX_MESSAGES_FOR_JEV = 8
 
-MODEL = "jev-1.14.0"
-PROVIDER = "typesafe"
-SYSTEM_ONE_PATH = "/v1/systemone"
 PURPOSE = "creator_mute"
-JEV_HEADERS = {"TypeSafe-Danger-Zone-Images": "true"}
 JEV_TIMEOUT_S = 20.0
 JEV_MAX_RETRIES = 1
-MILLICENTS_PER_INPUT_TOKEN = 0.042 / 1e6 * 100 * 100
 RESERVE_TOKENS = 4000
 
 IMG_EDGE = 768
@@ -66,207 +93,101 @@ IMG_MAX_BYTES = 8 * 1024 * 1024
 JEV_CONCURRENCY = 4
 OF_PACE_S = 0.08
 RECHECK_TTL_DAYS = 7
+ERROR_COOLDOWN_S = 6 * 3600
+INBOUND_TIMEOUT_S = 15.0
 JOB_MAX_ITEMS = 1500
 JOB_RETAIN_COUNT = 24
 
-_PROMO_HTML_RE = re.compile(r"m-editor-|onlyfans\.com/|<strong>|<em>", re.I)
-_PROMO_STRONG_HTML_RE = re.compile(r"m-editor-|onlyfans\.com/", re.I)
-_TAG_RE = re.compile(r"<[^>]+>")
-_WS_RE = re.compile(r"\s+")
-
-# Conservative fallback regex only used when Jev is unavailable (no key / 402 / cap).
-_FALLBACK_BIO_MODEL_RE = re.compile(
-    r"\b(?:onlyfans\.com|free\s+page|vip\s+page|my\s+vip|custom\s+vid|customs?\s+open|"
-    r"sexting\s+sessions?|dick\s+rat(?:e|ing)s?|ppv|s4s|shoutout|promo\s+page|"
-    r"top\s+\d+(?:\.\d+)?%|link\s+in\s+bio|dm\s+for\s+(?:promo|collab|custom|menu)|"
-    r"all\s+my\s+links|subscribe\s+for|unlock\s+my|b/g|g/g|solo\s+content)\b",
-    re.I,
-)
-_FALLBACK_MSG_PROMO_RE = re.compile(
-    r"\b(?:unlock\s+this|my\s+(?:free|vip)\s+page|subscribe\s+to\s+my|"
-    r"claim\s+my\s+last|sexting\s+session|flash\s+sale|bundle\s+deal|"
-    r"s4s|free\s+promotion|check\s+out\s+my\s+page|my\s+new\s+boobs|"
-    r"titties\s+tuesday|spin\s+the\s+wheel)\b|onlyfans\.com/",
-    re.I,
-)
-
-_IMAGE_REJECT_SNIPPET = "cannot be processed"
-
-_BASE_QUESTIONS: dict[str, dict[str, Any]] = {
-    "is_of_model_or_creator": {
-        "type": "noul",
-        "instructions": (
-            "Based on `profile`, `messages`, and any profile images (`profile_avatar`, "
-            "`profile_header`) provided, is this OnlyFans account a content creator, "
-            "adult model, or promo/agency page rather than an ordinary fan/subscriber?"
-        ),
-        "criteria": {
-            "true": (
-                "An OnlyFans model, adult content creator, spicy performer, or creator promo/S4S/"
-                "agency page. Evidence includes creator/model branding or display name ('DM me', "
-                "'VIP', 'free page', 'promo', 'creators', model persona), bio advertising content/"
-                "customs/VIP/sexting/links/menus/S4S/top %, active creator posts/photos/videos/"
-                "likes/stories/performer flags, glamour/lingerie/nude/promotional/watermarked "
-                "avatar or header banner images, or messages pitching their own content, body, "
-                "PPVs, free page, VIP, shoutouts, sales, or collabs."
-            ),
-            "false": (
-                "An ordinary fan/subscriber who consumes content rather than running a model/"
-                "creator page: plain fan username (often u12345678 or a guy's handle), 0 or "
-                "few posts, empty or personal fan bio (e.g. 'here to explore my kinks', "
-                "'California dude', 'just chilling', 'don't know what to say'), ordinary "
-                "personal/casual avatar (or no images), and fan-like messages (flirting with "
-                "our model, complimenting her, asking about her, chatting as a customer). "
-                "IMPORTANT: On OnlyFans, ordinary fans frequently carry is_verified=true, "
-                "is_performer=true, is_real_performer=true, or can_earn=true even with 0-3 "
-                "posts and no storefront — those OF flags ALONE are NOT evidence of a model; "
-                "only answer true if their bio, active posts, page images, or messages clearly "
-                "show them presenting or promoting as a creator/model/agency."
-            ),
-        },
-    },
-    "is_promo_or_creator_pitch": {
-        "type": "noul",
-        "instructions": (
-            "Looking at `messages` and `profile`, is this account sending creator promo blasts, "
-            "advertising an OnlyFans page/VIP/PPV/S4S, or messaging like a creator pitching to fans?"
-        ),
-        "criteria": {
-            "true": (
-                "Messages advertise a page, free link, VIP, PPV, bundle, sale, wheel/game, "
-                "sexting session, S4S/promo/collab, promote another creator, or read like a "
-                "mass creator blast ('unlock this', 'check my page', 'free right now', etc.)."
-            ),
-            "false": (
-                "No messages exist, or messages read like a normal fan chatting with a model "
-                "(greetings, compliments, answering her questions, flirting as a customer)."
-            ),
-        },
-    },
-    "looks_like_model_page_image": {
-        "type": "noul",
-        "instructions": (
-            "Looking at `profile_avatar` and `profile_header`, do the page images look like an "
-            "OnlyFans model/creator storefront (glamour/lingerie/sexy/nude modeling shoot, "
-            "promo banner with text/VIP/subscribe graphics, creator watermark, or staged creator photos)?"
-        ),
-        "criteria": {
-            "true": (
-                "At least one image clearly looks like an OnlyFans model/creator storefront: "
-                "sexy/lingerie/nude/boudoir/glamour modeling photo, promotional banner with "
-                "text/links/VIP/subscribe callouts, creator watermark, or staged promo shoot."
-            ),
-            "false": (
-                "Images look like an ordinary fan or non-creator (casual guy selfie, car, pet, "
-                "landscape, meme, sports, generic/blank picture, or everyday non-promotional snap)."
-            ),
-        },
-    },
-}
+# Statuses a failed/undecided check may overwrite with 'error' / 'not_found'.
+_STAMPABLE_STATUSES = ("fan", "error", "not_found")
 
 
-def _strip_html(text: str | None) -> str:
-    if not text:
-        return ""
-    return _WS_RE.sub(" ", _TAG_RE.sub(" ", str(text))).strip()
+# ── shared limits (scan + inbound) ──────────────────────────────────────────
+# The account's ONE pinned client has a curl_cffi session that is not thread-safe.
+# A per-account asyncio.Lock (FIFO) is taken BEFORE the worker thread starts, so
+# waiters never park pool threads, and is released only when the thread really
+# finishes — a cancelled caller (inbound timeout) cannot let a second call in.
+_of_locks: dict[str, tuple[Any, asyncio.Lock]] = {}
+_jev_sem_state: tuple[Any, asyncio.Semaphore] | None = None
 
 
-def _num_price(val: Any) -> float:
-    if isinstance(val, bool) or val is None:
-        return 0.0
-    try:
-        f = float(val)
-        return f if math.isfinite(f) and f > 0 else 0.0
-    except (TypeError, ValueError):
-        return 0.0
+def _of_lock(account_id: str) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    cur = _of_locks.get(account_id)
+    if cur is None or cur[0] is not loop:
+        cur = _of_locks[account_id] = (loop, asyncio.Lock())
+    return cur[1]
 
 
-def _int_val(val: Any) -> int:
-    if isinstance(val, bool) or val is None:
-        return 0
-    try:
-        return max(0, int(val))
-    except (TypeError, ValueError):
-        return 0
+class _Blocked:
+    """_of_call's answer when its gate refused the call."""
+
+    def __init__(self, why: str):
+        self.why = why
 
 
-def _of_spent_cents(user: dict[str, Any]) -> int:
-    """Extract fan spend reported on OF's `subscribedOnData` (cents), if present."""
-    sod = user.get("subscribedOnData")
-    if not isinstance(sod, dict):
-        return 0
-    best = 0.0
-    for k in ("totalSumm", "subscribesSumm", "tipsSumm", "messagesSumm", "postsSumm"):
-        v = _num_price(sod.get(k))
-        if v > best:
-            best = v
-    return int(round(best * 100))
+async def _of_call(
+    account_id: str, fn: Callable[..., Any], *args: Any,
+    _gate: Callable[[], Awaitable[str | None]] | None = None, **kwargs: Any,
+) -> Any:
+    """`_gate` runs once the lock is held, right before dispatch: a queued mute
+    must see a Stop or an operator unmute that landed while it waited."""
+    lock = _of_lock(str(account_id))
+    await lock.acquire()
+    if _gate is not None:
+        try:
+            why = await _gate()
+        except BaseException:
+            lock.release()
+            raise
+        if why is not None:
+            lock.release()
+            return _Blocked(why)
+    loop = asyncio.get_running_loop()
+    work = asyncio.ensure_future(asyncio.to_thread(fn, *args, **kwargs))
+
+    def _release(f: asyncio.Future) -> None:
+        if not f.cancelled():
+            f.exception()  # mark retrieved: an abandoned call's error is not news
+        loop.call_later(OF_PACE_S, lock.release)
+
+    work.add_done_callback(_release)
+    return await asyncio.shield(work)
 
 
-def _avatar_url(user: dict[str, Any]) -> str | None:
-    thumbs = user.get("avatarThumbs") if isinstance(user.get("avatarThumbs"), dict) else {}
-    raw = user.get("avatar") or thumbs.get("c144") or thumbs.get("c50")
-    if isinstance(raw, str) and raw.startswith(("http://", "https://")):
-        return raw
+def _jev_sem() -> asyncio.Semaphore:
+    # asyncio primitives bind to one loop; rebuild if the loop changed (tests).
+    global _jev_sem_state
+    loop = asyncio.get_running_loop()
+    if _jev_sem_state is None or _jev_sem_state[0] is not loop:
+        _jev_sem_state = (loop, asyncio.Semaphore(JEV_CONCURRENCY))
+    return _jev_sem_state[1]
+
+
+def _of_error(resp: Any) -> str | None:
+    """OF's error envelope on a 200 ({"error": {...}}), else None."""
+    if isinstance(resp, dict) and resp.get("error"):
+        return f"OF error: {str(resp.get('error'))[:150]}"
     return None
 
 
-def _header_url(user: dict[str, Any]) -> str | None:
-    thumbs = user.get("headerThumbs") if isinstance(user.get("headerThumbs"), dict) else {}
-    raw = user.get("header") or thumbs.get("w760") or thumbs.get("w480")
-    if isinstance(raw, str) and raw.startswith(("http://", "https://")):
-        return raw
-    return None
+def of_ok(res: Any) -> bool:
+    """False when OF answered a mute/unmute with an explicit failure body."""
+    return not (isinstance(res, dict) and (res.get("success") is False or res.get("error")))
 
 
-def _has_full_profile(user: dict[str, Any]) -> bool:
-    """True when an OF user dict already carries profile-page fields (e.g. from
-    `/subscriptions/subscribers` or `get_user`) rather than a thin `/chats` stub."""
-    if not isinstance(user, dict) or not user:
-        return False
-    return (
-        ("postsCount" in user or "mediasCount" in user)
-        and ("subscribePrice" in user or "isPerformer" in user or "canEarn" in user)
-        and ("about" in user or "header" in user or "headerThumbs" in user)
-    )
+def clamp_limit(raw: Any) -> int:
+    try:
+        n = int(raw) if raw is not None else 0
+    except (TypeError, ValueError):
+        n = 0
+    return DEFAULT_SUBS_CAP if n <= 0 else min(n, MAX_SUBS_CAP)
 
 
-def build_profile_summary(user: dict[str, Any], *, source: str = "onlyfans") -> dict[str, Any]:
-    return {
-        "name": str(user.get("name") or "")[:120],
-        "username": str(user.get("username") or "")[:80],
-        "bio": _strip_html(user.get("about"))[:600],
-        "location": str(user.get("location") or "")[:80],
-        "website": str(user.get("website") or "")[:160],
-        "is_verified": bool(user.get("isVerified")),
-        "is_performer": bool(user.get("isPerformer")),
-        "is_real_performer": bool(user.get("isRealPerformer")),
-        "can_earn": bool(user.get("canEarn")),
-        "subscribe_price_usd": round(_num_price(user.get("subscribePrice")), 2),
-        "posts_count": _int_val(user.get("postsCount")),
-        "photos_count": _int_val(user.get("photosCount")),
-        "videos_count": _int_val(user.get("videosCount")),
-        "audios_count": _int_val(user.get("audiosCount")),
-        "medias_count": _int_val(user.get("mediasCount")),
-        # Only expose favorites_count when the user actually has posts — on 0-post
-        # fan accounts OF reports huge totals that mislead Jev into seeing creator traction.
-        "favorites_count": _int_val(user.get("favoritesCount")) if _int_val(user.get("postsCount")) > 0 else 0,
-        "subscribers_count": _int_val(user.get("subscribersCount")),
-        "has_stories": bool(user.get("hasStories")),
-        "has_pinned_posts": bool(user.get("hasPinnedPosts")),
-        "paid_feed": bool(user.get("paidFeed")),
-        "tips_enabled": bool(user.get("tipsEnabled")),
-        "has_promotions": bool(user.get("promotions")),
-        "has_bundles": bool(user.get("subscriptionBundles")),
-        "source": str(source or "onlyfans"),
-        "we_follow_them": bool(user.get("subscribedBy")),
-        "they_follow_us": bool(user.get("subscribedOn")),
-    }
-
-
+# ── images ──────────────────────────────────────────────────────────────────
 def _shrink_jpeg(raw: bytes, edge: int = IMG_EDGE, quality: int = IMG_QUALITY) -> bytes | None:
     """Resize/pad profile image to satisfy Jev's dimension contract:
-    min(w, h) >= 280 and max(w, h) <= 1568."""
+    min(w, h) >= 280 and max(w, h) <= 1568. Upscales only as far as the 280 floor."""
     if not raw or len(raw) > IMG_MAX_BYTES:
         return None
     try:
@@ -276,9 +197,10 @@ def _shrink_jpeg(raw: bytes, edge: int = IMG_EDGE, quality: int = IMG_QUALITY) -
             w, h = im.size
             if w < 16 or h < 16:
                 return None
-            # Match vault_jev.shrink: scale so short edge >= 280 and long edge <= 1568.
-            k = max(edge / max(w, h), IMG_MIN_EDGE / min(w, h))
-            k = min(k, IMG_MAX_EDGE / max(w, h), 1.0 if min(w, h) >= IMG_MIN_EDGE else 9.0)
+            k = min(edge / max(w, h), 1.0)
+            if min(w, h) * k < IMG_MIN_EDGE:
+                k = IMG_MIN_EDGE / min(w, h)
+            k = min(k, IMG_MAX_EDGE / max(w, h))
             nw, nh = max(1, round(w * k)), max(1, round(h * k))
             if (nw, nh) != (w, h):
                 im = im.resize((nw, nh), PImage.LANCZOS)
@@ -296,68 +218,59 @@ def _shrink_jpeg(raw: bytes, edge: int = IMG_EDGE, quality: int = IMG_QUALITY) -
         return None
 
 
-async def _download_image_bytes(client: Any, url: str) -> bytes | None:
+async def _download_image_bytes(account_id: str, client: Any, url: str) -> bytes | None:
+    """Fetch through the account's proxied client session only — never a direct
+    connection (one account = one proxy)."""
     if not url or not url.startswith(("http://", "https://")):
         return None
-    raw: bytes | None = None
     http_sess = getattr(client, "http", None)
-    if http_sess is not None:
-        try:
-            resp = await asyncio.to_thread(
-                lambda: http_sess.get(url, timeout=min(IMG_TIMEOUT_S, getattr(client, "timeout_s", IMG_TIMEOUT_S)))
-            )
-            if getattr(resp, "status_code", 0) == 200 and getattr(resp, "content", None):
-                raw = bytes(resp.content)
-        except Exception:  # noqa: BLE001
-            log.debug("creator_mute image fetch via client failed url=%s", url[:80])
-    if raw is None:
-        try:
-            async with httpx.AsyncClient(timeout=IMG_TIMEOUT_S, follow_redirects=True) as hc:
-                r = await hc.get(url)
-                if r.status_code == 200 and r.content:
-                    raw = bytes(r.content)
-        except Exception:  # noqa: BLE001
-            log.debug("creator_mute direct image fetch failed url=%s", url[:80])
-            return None
-    if not raw:
+    if http_sess is None:
         return None
-    return await asyncio.to_thread(_shrink_jpeg, raw)
+    try:
+        resp = await _of_call(
+            account_id, http_sess.get, url,
+            timeout=min(IMG_TIMEOUT_S, getattr(client, "timeout_s", IMG_TIMEOUT_S)),
+        )
+    except Exception:  # noqa: BLE001
+        log.debug("creator_mute image fetch failed url=%s", url[:80])
+        return None
+    content = getattr(resp, "content", None)
+    if getattr(resp, "status_code", 0) != 200 or not content or len(content) > IMG_MAX_BYTES:
+        return None
+    return await asyncio.to_thread(_shrink_jpeg, bytes(content))
 
 
-async def fetch_profile_images(client: Any, user: dict[str, Any]) -> dict[str, bytes]:
-    """Download + shrink the user's profile avatar and header banner for Jev."""
+async def fetch_profile_images(account_id: str, client: Any, user: dict[str, Any]) -> dict[str, bytes]:
+    """Download + shrink the user's profile avatar and header banner for Jev,
+    one after the other (shared client session)."""
     targets: list[tuple[str, str]] = []
-    av = _avatar_url(user)
-    hd = _header_url(user)
+    av = avatar_url(user)
+    hd = header_url(user)
     if av:
         targets.append(("profile_avatar", av))
     if hd and hd != av:
         targets.append(("profile_header", hd))
-    if not targets:
-        return {}
-    results = await asyncio.gather(
-        *(_download_image_bytes(client, url) for _, url in targets),
-        return_exceptions=True,
-    )
     out: dict[str, bytes] = {}
-    for (k, _), res in zip(targets, results):
-        if isinstance(res, bytes) and res:
+    for k, url in targets:
+        res = await _download_image_bytes(account_id, client, url)
+        if res:
             out[k] = res
     return out
 
 
+# ── Jev ─────────────────────────────────────────────────────────────────────
 def _build_jev_payload(
     profile: dict[str, Any],
     messages: list[dict[str, Any]],
     images: dict[str, bytes],
 ) -> tuple[dict[str, Any], list[tuple[str, tuple[str | None, bytes, str]]] | None, dict[str, dict[str, Any]]]:
     questions: dict[str, dict[str, Any]] = {
-        "is_of_model_or_creator": _BASE_QUESTIONS["is_of_model_or_creator"],
+        "is_of_model_or_creator": BASE_QUESTIONS["is_of_model_or_creator"],
     }
     if messages:
-        questions["is_promo_or_creator_pitch"] = _BASE_QUESTIONS["is_promo_or_creator_pitch"]
+        questions["is_promo_or_creator_pitch"] = BASE_QUESTIONS["is_promo_or_creator_pitch"]
     if images:
-        questions["looks_like_model_page_image"] = _BASE_QUESTIONS["looks_like_model_page_image"]
+        questions["looks_like_model_page_image"] = BASE_QUESTIONS["looks_like_model_page_image"]
 
     state: dict[str, Any] = {
         "profile": profile,
@@ -365,7 +278,7 @@ def _build_jev_payload(
     }
     if not images:
         body: dict[str, Any] = {
-            "model": MODEL,
+            "model": vault_jev.MODEL,
             "state": state,
             "questions": questions,
         }
@@ -380,7 +293,7 @@ def _build_jev_payload(
         assets[ref] = {"type": "image", "part": part}
         image_parts.append((part, (part, img_bytes, "image/jpeg")))
     body = {
-        "model": MODEL,
+        "model": vault_jev.MODEL,
         "state": state,
         "questions": questions,
         "assets": assets,
@@ -394,6 +307,7 @@ def _build_jev_payload(
 
 
 def _parse_jev_scores(data: dict[str, Any], questions: dict[str, dict[str, Any]]) -> dict[str, float]:
+    import math
     answers = data.get("answers")
     if not isinstance(answers, dict):
         raise ValueError("missing answers object")
@@ -412,10 +326,6 @@ def _parse_jev_scores(data: dict[str, Any], questions: dict[str, dict[str, Any]]
     return scores
 
 
-def _cost_mc(tokens_in: int) -> int:
-    return math.ceil(tokens_in * MILLICENTS_PER_INPUT_TOKEN - 1e-9) if tokens_in > 0 else 0
-
-
 async def _post_jev_system_one(
     account_id: str,
     fan_id: int,
@@ -423,18 +333,18 @@ async def _post_jev_system_one(
     messages: list[dict[str, Any]],
     images: dict[str, bytes],
 ) -> tuple[dict[str, float], int]:
-    prov = llm_providers.PROVIDERS.get(PROVIDER)
+    prov = llm_providers.PROVIDERS.get(vault_jev.PROVIDER)
     if prov is None:
         raise llm_client.LLMConfigError("typesafe provider missing")
     api_key = await llm_client._tenant_api_key(str(account_id), prov, purpose=PURPOSE)
-    url = f"{prov.base_url.rstrip('/')}{SYSTEM_ONE_PATH}"
+    url = f"{prov.base_url.rstrip('/')}{vault_jev.SYSTEM_ONE_PATH}"
     body, files, questions = _build_jev_payload(profile, messages, images)
 
     hold = await llm_client.reserve_external(
         str(account_id),
-        PROVIDER,
-        MODEL,
-        _cost_mc(RESERVE_TOKENS),
+        vault_jev.PROVIDER,
+        vault_jev.MODEL,
+        vault_jev.cost_millicents(RESERVE_TOKENS),
         purpose=PURPOSE,
         request={
             "fan_id": int(fan_id),
@@ -442,7 +352,7 @@ async def _post_jev_system_one(
             "images": list(images),
             "messages": len(messages),
         },
-        endpoint=SYSTEM_ONE_PATH,
+        endpoint=vault_jev.SYSTEM_ONE_PATH,
     )
     t0 = time.monotonic()
     tok = 0
@@ -450,7 +360,7 @@ async def _post_jev_system_one(
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Accept": "application/json",
-            **(JEV_HEADERS if files else {}),
+            **(vault_jev.HEADERS if files else {}),
         }
         resp = None
         async with httpx.AsyncClient(timeout=JEV_TIMEOUT_S) as hc:
@@ -483,26 +393,29 @@ async def _post_jev_system_one(
         parsed = resp.json()
         if not isinstance(parsed, dict):
             raise ValueError("Jev returned non-object JSON")
-        scores = _parse_jev_scores(parsed, questions)
+        # Billed before parsing: a malformed answer still cost its tokens.
         tok = int(((parsed.get("usage") or {}).get("input_tokens")) or 0)
+        scores = _parse_jev_scores(parsed, questions)
         ms = int(round((time.monotonic() - t0) * 1000))
         await hold.done(
-            _cost_mc(tok),
+            vault_jev.cost_millicents(tok),
             tokens_in=tok,
             ok=True,
             latency_ms=ms,
             response=json.dumps({k: round(v, 3) for k, v in scores.items()}),
         )
         return scores, ms
-    except Exception as e:
+    except BaseException as e:
+        # BaseException: a wait_for timeout cancels us mid-call, and an unsettled
+        # hold leaks its reservation against the daily cap.
         ms = int(round((time.monotonic() - t0) * 1000))
-        await hold.done(
-            _cost_mc(tok),
+        await asyncio.shield(hold.done(
+            vault_jev.cost_millicents(tok),
             tokens_in=tok,
             ok=False,
             error=f"{type(e).__name__}: {e}"[:300],
             latency_ms=ms,
-        )
+        ))
         raise
 
 
@@ -513,8 +426,10 @@ async def classify_with_jev(
     messages: list[dict[str, Any]],
     images: dict[str, bytes],
 ) -> tuple[dict[str, float] | None, int, str | None, list[str]]:
-    """Run Jev on (profile, messages, images). If TypeSafe rejects an extreme image
-    with HTTP 400, retry once text-only so the model is still classified."""
+    """Run Jev on (profile, messages, images) → (scores | None, latency_ms, error,
+    images actually sent). Never raises an ordinary error: a failure returns
+    scores=None + error. If TypeSafe rejects an image with HTTP 400 it retries
+    once text-only."""
     used_imgs = list(images.keys())
     try:
         scores, ms = await _post_jev_system_one(account_id, fan_id, profile, messages, images)
@@ -533,202 +448,80 @@ async def classify_with_jev(
         return None, 0, f"{type(e).__name__}: {e}"[:200], used_imgs
 
 
-def _has_creator_profile_flags(p: dict[str, Any]) -> bool:
-    return bool(
-        p["is_performer"]
-        or p["is_real_performer"]
-        or p["can_earn"]
-        or p["is_verified"]
-        or p["posts_count"] >= 3
-        or p["medias_count"] >= 3
-        or p["has_stories"]
-        or p["paid_feed"]
-        or p["has_promotions"]
-        or p["has_bundles"]
+# ── messages ────────────────────────────────────────────────────────────────
+def _msg_view(raw_body: str, price_usd: float, media_count: int) -> dict[str, Any] | None:
+    text = strip_html(raw_body)[:280]
+    if not text and price_usd <= 0 and media_count <= 0:
+        return None
+    return {
+        "text": text,
+        "price_usd": round(price_usd, 2),
+        "media_count": media_count,
+        "has_promo_formatting": bool(PROMO_HTML_RE.search(raw_body)),
+        "has_strong_promo_html": bool(PROMO_STRONG_HTML_RE.search(raw_body)),
+    }
+
+
+def _sent_by_fan(m: dict[str, Any], fan_id: int) -> bool:
+    """Positive attribution only. OF's `skip_users=all` often omits `fromUser.id`
+    on outbound messages — an unattributed message is never the fan's."""
+    fu = m.get("fromUser") or {}
+    return (
+        fu.get("id") is not None
+        and str(fu.get("id")) == str(fan_id)
+        and not m.get("isSentByMe")
     )
 
 
-def _deterministic_rule(
-    profile: dict[str, Any],
-    messages: list[dict[str, Any]],
-    *,
-    has_images: bool,
-) -> tuple[bool | None, str, float, str]:
-    """Fast deterministic classification for slam-dunk models and blank fans.
-    Returns (is_model_or_None, method, score, reason)."""
-    price = profile["subscribe_price_usd"]
-    posts = profile["posts_count"]
-    media_total = profile["photos_count"] + profile["videos_count"] + profile["audios_count"]
-
-    if price > 0 and posts >= 5:
-        return (
-            True,
-            "rule:paid_creator_page",
-            1.0,
-            f"paid creator page (${price:.2f}/mo, {posts} posts)",
-        )
-
-    for m in messages:
-        if _num_price(m.get("price_usd")) > 0:
-            return (
-                True,
-                "rule:sent_ppv",
-                1.0,
-                f"sent paid PPV (${_num_price(m.get('price_usd')):.2f})",
-            )
-
-    for m in messages:
-        if m.get("has_strong_promo_html"):
-            return (
-                True,
-                "rule:promo_html",
-                0.98,
-                "sent OF promo-editor / onlyfans.com blast",
-            )
-
-    if (
-        (profile["is_real_performer"] or profile["can_earn"] or profile["is_performer"])
-        and posts >= 30
-        and max(media_total, profile["medias_count"]) >= 30
-        and (profile["favorites_count"] >= 500 or profile["subscribers_count"] >= 50)
-    ):
-        return (
-            True,
-            "rule:active_creator_storefront",
-            0.99,
-            f"active creator page ({posts} posts, {profile['favorites_count']} likes)",
-        )
-
-    is_blank = (
-        price == 0
-        and posts == 0
-        and media_total == 0
-        and profile["medias_count"] == 0
-        and not profile["is_verified"]
-        and not profile["is_performer"]
-        and not profile["is_real_performer"]
-        and not profile["can_earn"]
-        and not profile["has_stories"]
-        and not profile["paid_feed"]
-        and not profile["has_promotions"]
-        and not profile["has_bundles"]
-        and not profile["bio"]
-        and not profile["website"]
-        and not has_images
-        and not messages
-        and profile["source"] != "creator_we_follow"
-    )
-    if is_blank:
-        return (
-            False,
-            "rule:blank_fan",
-            0.0,
-            "blank fan profile (0 posts, no bio/images/messages)",
-        )
-
-    return None, "", 0.0, ""
-
-
-def _decide_from_jev(
-    profile: dict[str, Any],
-    scores: dict[str, float],
-    images_checked: list[str],
-    messages_checked: int,
-) -> tuple[bool, float, str]:
-    p_model = float(scores.get("is_of_model_or_creator", 0.0))
-    p_promo = float(scores.get("is_promo_or_creator_pitch", 0.0))
-    p_img = float(scores.get("looks_like_model_page_image", 0.0))
-
-    parts = [f"model {round(p_model * 100)}%"]
-    if messages_checked:
-        parts.append(f"promo {round(p_promo * 100)}%")
-    if images_checked:
-        parts.append(f"img {round(p_img * 100)}%")
-    score_txt = " · ".join(parts)
-
-    posts = int(profile.get("posts_count") or 0)
-    has_bio = bool((profile.get("bio") or "").strip())
-    if p_promo >= 0.75:
-        is_model = True
-    elif p_img >= 0.70 and p_model >= 0.70:
-        is_model = True
-    elif posts >= 3 and p_model >= 0.80:
-        is_model = True
-    elif p_model >= 0.92 and (has_bio or posts >= 1 or p_img >= 0.45):
-        is_model = True
-    else:
-        is_model = False
-    top_score = max(p_model, p_promo, p_img if p_model >= 0.70 else 0.0)
-    if is_model:
-        why = f"Jev {score_txt} — model/creator detected"
-    else:
-        why = f"Jev {score_txt} — regular fan"
-    return is_model, round(top_score, 3), why
-
-
-def _fallback_heuristic(
-    profile: dict[str, Any],
-    messages: list[dict[str, Any]],
-) -> tuple[bool, float, str]:
-    for m in messages:
-        txt = m.get("text") or ""
-        if m.get("has_promo_formatting") or _FALLBACK_MSG_PROMO_RE.search(txt):
-            return True, 0.85, "fallback heuristic: creator promo message"
-    bio = f"{profile.get('name', '')} {profile.get('bio', '')} {profile.get('website', '')}"
-    if _FALLBACK_BIO_MODEL_RE.search(bio) and (
-        _has_creator_profile_flags(profile) or profile["source"] == "creator_we_follow"
-    ):
-        return True, 0.80, "fallback heuristic: creator bio + profile flags"
-    if (
-        (profile["is_real_performer"] or profile["can_earn"])
-        and profile["posts_count"] >= 5
-        and (profile["photos_count"] + profile["videos_count"]) >= 5
-    ):
-        return True, 0.80, f"fallback heuristic: earning performer ({profile['posts_count']} posts)"
-    return False, 0.15, "fallback heuristic: no strong creator signals"
+def _stored_row_by_fan(r: Any) -> bool:
+    """A stored direction='in' row is the fan's only if its raw OF payload says
+    so. The scrape stores any message whose fromUser.id isn't ours as 'in' —
+    including our own outbound PPVs with an empty fromUser."""
+    if str(getattr(r, "direction", "in") or "") != "in":
+        return False
+    raw = getattr(r, "raw_json", None)
+    if raw:
+        try:
+            m = json.loads(raw)
+        except (TypeError, ValueError):
+            m = None
+        if isinstance(m, dict):
+            return _sent_by_fan(m, int(getattr(r, "fan_id")))
+    return bool(str(getattr(r, "sender_name", "") or "").strip())
 
 
 def _format_db_messages(rows: list[Any]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for r in reversed(rows[-MAX_MESSAGES_FOR_JEV:]):
-        raw_body = str(getattr(r, "body", "") or "")
-        text = _strip_html(raw_body)[:280]
-        price_cents = int(getattr(r, "price_cents", 0) or 0)
-        media_count = int(getattr(r, "media_count", 0) or 0)
-        if not text and price_cents <= 0 and media_count <= 0:
+        if not _stored_row_by_fan(r):
             continue
-        out.append({
-            "text": text,
-            "price_usd": round(price_cents / 100.0, 2),
-            "media_count": media_count,
-            "has_promo_formatting": bool(_PROMO_HTML_RE.search(raw_body)),
-            "has_strong_promo_html": bool(_PROMO_STRONG_HTML_RE.search(raw_body)),
-        })
+        v = _msg_view(
+            str(getattr(r, "body", "") or ""),
+            int(getattr(r, "price_cents", 0) or 0) / 100.0,
+            int(getattr(r, "media_count", 0) or 0),
+        )
+        if v:
+            out.append(v)
     return out
 
 
+def _is_tip(m: Any) -> bool:
+    return isinstance(m, dict) and (bool(m.get("isTip")) or num_price(m.get("tipAmount")) > 0)
+
+
 def _format_live_messages(msgs: list[dict[str, Any]], fan_id: int) -> list[dict[str, Any]]:
-    """Keep ONLY messages positively sent by `fan_id`. OF's `skip_users=all`
-    often omits `fromUser.id` on outbound messages — never treat an unattributed
-    message as inbound from the fan."""
+    """Keep ONLY messages positively sent by `fan_id` (see _sent_by_fan)."""
     out: list[dict[str, Any]] = []
     for m in reversed(msgs):
-        fu = m.get("fromUser") or {}
-        if fu.get("id") is None or str(fu.get("id")) != str(fan_id):
+        if not _sent_by_fan(m, fan_id):
             continue
-        raw_body = str(m.get("text") or m.get("rawText") or "")
-        text = _strip_html(raw_body)[:280]
-        price = _num_price(m.get("price"))
-        mc = _int_val(m.get("mediaCount") or len(m.get("media") or []))
-        if not text and price <= 0 and mc <= 0:
-            continue
-        out.append({
-            "text": text,
-            "price_usd": round(price, 2),
-            "media_count": mc,
-            "has_promo_formatting": bool(_PROMO_HTML_RE.search(raw_body)),
-            "has_strong_promo_html": bool(_PROMO_STRONG_HTML_RE.search(raw_body)),
-        })
+        v = _msg_view(
+            str(m.get("text") or m.get("rawText") or ""),
+            0.0 if _is_tip(m) else num_price(m.get("price")),
+            int_val(m.get("mediaCount") or len(m.get("media") or [])),
+        )
+        if v:
+            out.append(v)
         if len(out) >= MAX_MESSAGES_FOR_JEV:
             break
     return out
@@ -746,6 +539,13 @@ def _jev_message_view(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
+def _last_msg_key(lm: dict[str, Any] | None) -> str:
+    if not isinstance(lm, dict):
+        return ""
+    return str(lm.get("id") or lm.get("createdAt") or "")
+
+
+# ── persistence ─────────────────────────────────────────────────────────────
 async def _persist_verdict(
     account_id: str,
     fan_id: int,
@@ -754,8 +554,10 @@ async def _persist_verdict(
     status: str,
     is_muted: bool | None,
     meta: dict[str, Any],
-    write_skip: bool,
-) -> None:
+) -> bool:
+    """Upsert a verdict unless a newer decision outranks it (an operator override
+    beats everything; a sticky payer beats model / fan), then reconcile the
+    muted_creator skip for model / fan. False = not written."""
     now = datetime.utcnow()
     meta_blob = json.dumps(meta, ensure_ascii=False, separators=(",", ":"))[:2000]
     update_set: dict[str, Any] = {
@@ -768,19 +570,21 @@ async def _persist_verdict(
         update_set["of_username"] = str(user["username"])
     if user.get("name"):
         update_set["of_display_name"] = str(user["name"])
-    av = _avatar_url(user)
+    av = avatar_url(user)
     if av:
         update_set["avatar_url"] = av
     if is_muted is not None:
         update_set["is_muted"] = bool(is_muted)
 
-    src = (
-        "fan" if user.get("subscribedOn")
-        else "creator_we_follow" if user.get("subscribedBy")
-        else "onlyfans"
-    )
+    if status == "payer":
+        # Same rule as _stamp_check: a payer stamp never overwrites a model or an
+        # override (a muted model who later tips is an open owner decision).
+        allowed = or_(Fan.creator_check_status.is_(None), Fan.creator_check_status.in_(_STAMPABLE_STATUSES))
+    else:
+        allowed = or_(Fan.creator_check_status.is_(None),
+                      Fan.creator_check_status.notin_(("unmuted_override", "payer")))
     async with get_session() as s:
-        await s.execute(
+        res = await s.execute(
             sqlite_insert(Fan)
             .values(
                 account_id=str(account_id),
@@ -788,7 +592,7 @@ async def _persist_verdict(
                 of_username=user.get("username"),
                 of_display_name=user.get("name"),
                 avatar_url=av,
-                source=src,
+                source=fan_source(user),
                 is_muted=bool(is_muted) if is_muted is not None else False,
                 creator_check_status=status,
                 creator_check_at=now,
@@ -797,85 +601,251 @@ async def _persist_verdict(
             .on_conflict_do_update(
                 index_elements=["account_id", "fan_id"],
                 set_=update_set,
+                where=allowed,
             )
         )
-    if write_skip:
-        await mark_muted_creator_skip(account_id, fan_id, now=now)
+        if not res.rowcount:
+            return False
+        if status in ("model", "fan"):
+            row = (await s.execute(
+                select(Fan.is_muted, Fan.source).where(
+                    Fan.account_id == str(account_id), Fan.fan_id == int(fan_id))
+            )).first()
+            await reconcile_muted_creator_skip(s, account_id, fan_id,
+                                               is_muted_creator(row[0], row[1], status), now=now)
+    return True
 
 
+async def _stamp_check(account_id: str, fan_id: int, status: str, reason: str) -> None:
+    """Record a check outcome ('error' / 'not_found' / 'payer') so it is not
+    repeated on every message. Never overwrites model / payer / operator override."""
+    now = datetime.utcnow()
+    vals = {
+        "creator_check_status": status,
+        "creator_check_at": now,
+        "creator_check_json": json.dumps({"verdict": status, "reason": reason[:300]}),
+    }
+    async with get_session() as s:
+        # Upsert: a scan subscriber may have no Fan row yet, and a dropped stamp
+        # means the failed lookup repeats on every scan.
+        await s.execute(
+            sqlite_insert(Fan)
+            .values(account_id=str(account_id), fan_id=int(fan_id), **vals)
+            .on_conflict_do_update(
+                index_elements=["account_id", "fan_id"],
+                set_=vals,
+                where=or_(Fan.creator_check_status.is_(None),
+                          Fan.creator_check_status.in_(_STAMPABLE_STATUSES)),
+            )
+        )
+
+
+def _spent(fan: Any) -> bool:
+    return int(getattr(fan, "lifetime_spend_cents", 0) or 0) > 0
+
+
+async def _is_payer(account_id: str, fan_id: int, fan: Any, *, paid: bool | None = None) -> bool:
+    """Spend, sticky 'payer' status, or a tip / PPV unlock the spend rollup hasn't
+    caught up with. `paid` = a content_payer_fans answer the caller already has."""
+    if getattr(fan, "creator_check_status", None) == "payer":
+        return True
+    if paid is not None:
+        return _spent(fan) or paid
+    return await fan_has_paid(account_id, fan_id, getattr(fan, "lifetime_spend_cents", 0))
+
+
+async def _protection(
+    account_id: str, fan_id: int, fan: Any = None, *, persist: bool = True, paid: bool | None = None,
+) -> str | None:
+    """THE protected-fan check: 'payer' (_is_payer) or 'override' (operator
+    unmute), else None. Reads the Fan row fresh unless the caller just did; a
+    content buyer found here is stamped sticky 'payer' so he is not re-checked."""
+    aid, fid = str(account_id), int(fan_id)
+    if fan is None:
+        async with get_session() as s:
+            fan = await s.get(Fan, (aid, fid))
+    status = getattr(fan, "creator_check_status", None)
+    if status == "unmuted_override" and not _spent(fan):
+        return "override"
+    if await _is_payer(aid, fid, fan, paid=paid):
+        if persist and status != "payer" and not _spent(fan):
+            await _stamp_check(aid, fid, "payer", "content buyer (tip / PPV unlock)")
+        return "payer"
+    return None
+
+
+def _cooldown_active(status: str | None, at: datetime | None) -> bool:
+    if at is None:
+        return False
+    age = datetime.utcnow() - at
+    if status == "error":
+        return age < timedelta(seconds=ERROR_COOLDOWN_S)
+    if status == "not_found":
+        return age < timedelta(days=RECHECK_TTL_DAYS)
+    return False
+
+
+# ── one fan ─────────────────────────────────────────────────────────────────
 async def evaluate_and_automute_one(
     account_id: str,
     fan_id: int,
     client: Any,
     *,
     seed_user: dict[str, Any] | None = None,
-    db_fan: Any = None,
     db_messages: list[dict[str, Any]] | None = None,
     chat_muted: bool | None = None,
+    chat_seen_at: datetime | None = None,
+    content_paid: bool | None = None,
     chat_last_msg: dict[str, Any] | None = None,
     dry_run: bool = False,
     force_recheck: bool = False,
-    jev_sem: asyncio.Semaphore | None = None,
-    of_lock: asyncio.Lock | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Inspect one subscriber/user using profile info, page images, and messages,
-    call Jev when needed, and auto-mute on OF + DB if classified as a model."""
+    call Jev when needed, and auto-mute on OF + DB if classified as a model.
+    Undecided cases (lookup/Jev failure) return verdict 'error' and never mute.
+    `chat_seen_at` = when the list page carrying `chat_muted` was fetched;
+    `content_paid` = a preloaded content_payer_fans answer (None = look it up)."""
     t0 = time.monotonic()
     aid = str(account_id)
     fid = int(fan_id)
 
-    if db_fan is None:
-        async with get_session() as s:
-            db_fan = await s.get(Fan, (aid, fid))
+    # The one Fan read: a scan's candidate list can be minutes old.
+    async with get_session() as s:
+        db_fan = await s.get(Fan, (aid, fid))
 
     user: dict[str, Any] = dict(seed_user or {})
     local_spend_cents = int(getattr(db_fan, "lifetime_spend_cents", 0) or 0)
-    of_spend_cents = _of_spent_cents(user)
-    spend_cents = max(local_spend_cents, of_spend_cents)
-    source = str(getattr(db_fan, "source", "") or (
-        "fan" if user.get("subscribedOn")
-        else "creator_we_follow" if user.get("subscribedBy")
-        else "onlyfans"
-    ))
+    source = str(getattr(db_fan, "source", "") or fan_source(user))
     existing_status = getattr(db_fan, "creator_check_status", None)
     existing_at = getattr(db_fan, "creator_check_at", None)
-    already_muted = bool(chat_muted) if chat_muted is not None else bool(getattr(db_fan, "is_muted", False))
+    db_muted = bool(getattr(db_fan, "is_muted", False))
 
     def _base_item(**kw: Any) -> dict[str, Any]:
         return {
             "fan_id": fid,
             "username": user.get("username") or getattr(db_fan, "of_username", None),
             "name": user.get("name") or getattr(db_fan, "of_display_name", None),
-            "avatar": _avatar_url(user) or getattr(db_fan, "avatar_url", None),
+            "avatar": avatar_url(user) or getattr(db_fan, "avatar_url", None),
             "ms": int(round((time.monotonic() - t0) * 1000)),
             "at": datetime.utcnow().isoformat() + "Z",
             **kw,
         }
 
-    if spend_cents > 0:
-        return _base_item(
-            verdict="payer",
-            is_model=False,
-            muted_now=False,
-            method="guard:payer",
-            score=0.0,
-            jev_scores=None,
-            reason=f"paying fan (${spend_cents / 100:.2f}) — protected",
-            signals={"spend_usd": round(spend_cents / 100.0, 2), "source": source},
-            jev_error=None,
-        )
+    def _guard_item(verdict: str, method: str, reason: str, *, is_model: bool = False,
+                    spend_cents: int = 0, score: Any = None, **kw: Any) -> dict[str, Any]:
+        return _base_item(**{
+            "verdict": verdict,
+            "is_model": is_model,
+            "muted_now": False,
+            "method": method,
+            "score": score,
+            "jev_scores": None,
+            "reason": reason,
+            "signals": {"spend_usd": round(spend_cents / 100.0, 2), "source": source},
+            "jev_error": None,
+            **kw,
+        })
 
-    if existing_status == "unmuted_override" and not force_recheck:
-        return _base_item(
-            verdict="override",
-            is_model=False,
-            muted_now=False,
-            method="guard:unmuted_override",
-            score=None,
-            jev_scores=None,
-            reason="manually unmuted by operator — skipped",
-            signals={"spend_usd": 0.0, "source": source},
-            jev_error=None,
+    def _payer_item(spend_cents: int) -> dict[str, Any]:
+        why = f"paying fan (${spend_cents / 100:.2f}) — protected" if spend_cents > 0 else "paying fan — protected"
+        return _guard_item("payer", "guard:payer", why, spend_cents=spend_cents, score=0.0)
+
+    def _override_item() -> dict[str, Any]:
+        return _guard_item("override", "guard:unmuted_override", "manually unmuted by operator — skipped")
+
+    def _protected_item(why: str) -> dict[str, Any]:
+        """THE item for a _protection / mute-gate answer."""
+        if why == "cancelled":
+            return _guard_item("cancelled", "guard:cancelled", "scan stopped before mute")
+        return _payer_item(0) if why == "payer" else _override_item()
+
+    async def _outranked() -> dict[str, Any]:
+        # A verdict write was refused: a payer / override landed meanwhile.
+        return _protected_item(await _protection(aid, fid, persist=False) or "override")
+
+    async def _payer(spend_cents: int, why: str = "spend") -> dict[str, Any]:
+        # Sticky: the next check must not depend on this seed carrying the spend again.
+        if not dry_run and existing_status != "payer":
+            await _persist_verdict(
+                aid, fid, user=user, status="payer", is_muted=None,
+                meta={"verdict": "payer", "spend_cents": spend_cents, "reason": why},
+            )
+        return _payer_item(spend_cents)
+
+    async def _fetch_user() -> dict[str, Any] | None:
+        """get_user into `user`; an error item when OF gave no usable profile."""
+        try:
+            fetched = await _of_call(aid, client.get_user, fid)
+            bad = _of_error(fetched)
+            if bad is None and not isinstance(fetched, dict):
+                bad = f"unexpected profile body: {type(fetched).__name__}"
+            if bad is None and fetched.get("id") is not None and str(fetched.get("id")) != str(fid):
+                bad = f"profile for another user ({fetched.get('id')})"
+            if bad is not None:
+                raise RuntimeError(bad)
+            user.update(fetched)
+            return None
+        except Exception as e:  # noqa: BLE001
+            log.warning("creator_mute get_user failed account=%s fan=%s: %s", aid, fid, e)
+            err_s = str(e)
+            status_code = (
+                getattr(getattr(e, "response", None), "status_code", None)
+                or getattr(e, "status_code", None)
+                or getattr(e, "status", None)
+            )
+            is_404 = status_code == 404 or "404 " in err_s or "User not found" in err_s
+            reason = "user deleted / not found (404)" if is_404 else f"profile lookup failed: {err_s[:120]}"
+            # Fail closed: without the profile there is no spend data to protect a payer.
+            if not dry_run:
+                await _stamp_check(aid, fid, "not_found" if is_404 else "error", reason)
+            return _guard_item("error", "error:not_found" if is_404 else "error:get_user", reason)
+
+    async def _verified_spend() -> dict[str, Any] | None:
+        """Before any model write: OF's spend for this user (fetched when the seed
+        lacks subscribedOnData). An item = stop here (payer or lookup error)."""
+        if "subscribedOnData" not in user:
+            err = await _fetch_user()
+            if err is not None:
+                return err
+        spend = max(local_spend_cents, of_spent_cents(user))
+        return await _payer(spend) if spend > 0 else None
+
+    spend_cents = max(local_spend_cents, of_spent_cents(user))
+    if spend_cents > 0:
+        return await _payer(spend_cents)
+    if isinstance(chat_last_msg, dict) and _sent_by_fan(chat_last_msg, fid) and _is_tip(chat_last_msg):
+        return await _payer(0, "live tip")
+
+    reading = of_mute_reading(
+        chat_muted=chat_muted, db_is_muted=db_muted, source=getattr(db_fan, "source", None),
+        status=existing_status, check_at=existing_at, snapshot_at=chat_seen_at,
+    )
+    if reading == "stale":
+        chat_muted = None
+    elif reading == "unmute":
+        # The operator unmuted on OF after our mute: same transition as the UI toggle.
+        if not dry_run:
+            await _apply_mute_transition(aid, fid, muted=False)
+        return _override_item()
+    elif reading == "remute":
+        new_status = existing_status
+        if not dry_run:
+            new_status = await _apply_mute_transition(aid, fid, muted=True)
+        return _guard_item("already_muted", "already_muted", "re-muted on OnlyFans by operator",
+                           is_model=new_status == "model")
+    already_muted = bool(chat_muted) if chat_muted is not None else db_muted
+
+    # The override wins over everything, Re-check all included.
+    protected = await _protection(aid, fid, db_fan, persist=not dry_run, paid=content_paid)
+    if protected is not None:
+        return _protected_item(protected)
+
+    if not force_recheck and _cooldown_active(existing_status, existing_at):
+        return _guard_item(
+            "error", f"cooldown:{existing_status}",
+            "user not found (404) — retried later" if existing_status == "not_found"
+            else "last check failed — retried later",
         )
 
     if already_muted and not force_recheck:
@@ -885,46 +855,51 @@ async def evaluate_and_automute_one(
             quick_msgs = list(db_messages or [])
             if chat_last_msg and isinstance(chat_last_msg, dict):
                 quick_msgs = (quick_msgs + _format_live_messages([chat_last_msg], fid))[-MAX_MESSAGES_FOR_JEV:]
-            det_m, det_method, det_score, det_reason = _deterministic_rule(
-                quick_profile, quick_msgs, has_images=bool(_avatar_url(user) or _header_url(user)),
+            det_m, det_method, det_score, det_reason = deterministic_rule(
+                quick_profile, quick_msgs, has_images=bool(avatar_url(user) or header_url(user)),
             )
             if det_m is True:
+                # A model write + skip needs the same payer proof as a mute.
+                stop = await _verified_spend()
+                if stop is not None:
+                    return stop
+                protected = await _protection(aid, fid, persist=not dry_run)
+                if protected is not None:
+                    return _protected_item(protected)
                 known_model = True
-                if not dry_run:
-                    await _persist_verdict(
-                        aid, fid, user=user, status="model", is_muted=True,
-                        meta={"verdict": "already_muted", "method": det_method, "score": det_score, "reason": det_reason},
-                        write_skip=True,
-                    )
+                if not dry_run and not await _persist_verdict(
+                    aid, fid, user=user, status="model", is_muted=True,
+                    meta={"verdict": "already_muted", "method": det_method, "score": det_score, "reason": det_reason},
+                ):
+                    return await _outranked()
         elif not dry_run and known_model:
             await mark_muted_creator_skip(aid, fid)
-        return _base_item(
-            verdict="already_muted",
-            is_model=known_model,
-            muted_now=False,
-            method="already_muted",
-            score=None,
-            jev_scores=None,
-            reason="chat already muted on OnlyFans",
-            signals={"spend_usd": 0.0, "source": source},
-            jev_error=None,
+        return _guard_item(
+            "already_muted", "already_muted", "chat already muted on OnlyFans", is_model=known_model,
         )
 
     # Cached fresh fan verdict when no new inbound message arrived since last check.
+    cached_meta: dict[str, Any] = {}
+    if existing_status == "fan":
+        try:
+            cached_meta = json.loads(getattr(db_fan, "creator_check_json", None) or "{}") or {}
+        except Exception:  # noqa: BLE001
+            cached_meta = {}
     last_in_at = getattr(db_fan, "last_message_received_at", None)
+    new_live_inbound = bool(
+        chat_last_msg
+        and _format_live_messages([chat_last_msg], fid)
+        and (not _last_msg_key(chat_last_msg)
+             or _last_msg_key(chat_last_msg) != str(cached_meta.get("last_msg_key") or ""))
+    )
     if (
         not force_recheck
         and existing_status == "fan"
         and existing_at is not None
         and (datetime.utcnow() - existing_at) < timedelta(days=RECHECK_TTL_DAYS)
         and (last_in_at is None or last_in_at <= existing_at)
-        and not chat_last_msg
+        and not new_live_inbound
     ):
-        cached_meta: dict[str, Any] = {}
-        try:
-            cached_meta = json.loads(getattr(db_fan, "creator_check_json", None) or "{}") or {}
-        except Exception:
-            cached_meta = {}
         return _base_item(
             verdict="fan",
             is_model=False,
@@ -937,57 +912,16 @@ async def evaluate_and_automute_one(
             jev_error=None,
         )
 
-    # Fetch full OF profile when seed_user is missing profile-page fields.
-    if not _has_full_profile(user):
-        try:
-            if of_lock is not None:
-                async with of_lock:
-                    fetched = await asyncio.to_thread(client.get_user, fid)
-                    await asyncio.sleep(OF_PACE_S)
-            else:
-                fetched = await asyncio.to_thread(client.get_user, fid)
-            if isinstance(fetched, dict):
-                user.update(fetched)
-        except Exception as e:  # noqa: BLE001
-            log.warning("creator_mute get_user failed account=%s fan=%s: %s", aid, fid, e)
-            err_s = str(e)
-            is_404 = (
-                getattr(getattr(e, "response", None), "status_code", None) == 404
-                or "404 " in err_s
-                or "User not found" in err_s
-            )
-            if is_404 or not user:
-                return _base_item(
-                    verdict="error",
-                    is_model=False,
-                    muted_now=False,
-                    method="error:not_found" if is_404 else "error:get_user",
-                    score=None,
-                    jev_scores=None,
-                    reason=("user deleted / not found (404)" if is_404 else f"profile lookup failed: {err_s[:120]}"),
-                    signals={"spend_usd": 0.0, "source": source},
-                    jev_error=None,
-                )
+    # A list row can look like a full profile and still lack the spend field.
+    if not has_full_profile(user) or "subscribedOnData" not in user:
+        err = await _fetch_user()
+        if err is not None:
+            return err
 
     # Re-check OF spend after full profile fetch so paying fans are always protected.
-    spend_cents = max(local_spend_cents, _of_spent_cents(user))
+    spend_cents = max(local_spend_cents, of_spent_cents(user))
     if spend_cents > 0:
-        if not dry_run:
-            await _persist_verdict(
-                aid, fid, user=user, status="payer", is_muted=None,
-                meta={"verdict": "payer", "spend_cents": spend_cents}, write_skip=False,
-            )
-        return _base_item(
-            verdict="payer",
-            is_model=False,
-            muted_now=False,
-            method="guard:payer",
-            score=0.0,
-            jev_scores=None,
-            reason=f"paying fan (${spend_cents / 100:.2f}) — protected",
-            signals={"spend_usd": round(spend_cents / 100.0, 2), "source": source},
-            jev_error=None,
-        )
+        return await _payer(spend_cents)
 
     # Gather inbound messages (local DB + chat preview + optional live fallback).
     messages: list[dict[str, Any]] = list(db_messages or [])
@@ -1011,10 +945,10 @@ async def evaluate_and_automute_one(
             messages = (messages + live_one)[-MAX_MESSAGES_FOR_JEV:]
 
     profile = build_profile_summary(user, source=source)
-    has_img_urls = bool(_avatar_url(user) or _header_url(user))
+    has_img_urls = bool(avatar_url(user) or header_url(user))
 
     # Fast deterministic pass first.
-    det_model, method, score, reason = _deterministic_rule(profile, messages, has_images=has_img_urls)
+    det_model, method, score, reason = deterministic_rule(profile, messages, has_images=has_img_urls)
     jev_scores: dict[str, float] | None = None
     jev_error: str | None = None
     images_checked: list[str] = []
@@ -1024,48 +958,23 @@ async def evaluate_and_automute_one(
         # creator_we_follow or creator flags), grab one recent page from OF.
         if not messages and hasattr(client, "get_messages") and (
             source == "creator_we_follow"
-            or _has_creator_profile_flags(profile)
+            or has_creator_profile_flags(profile)
             or bool(user.get("lastSeen"))
         ):
             try:
-                if of_lock is not None:
-                    async with of_lock:
-                        mp = await asyncio.to_thread(client.get_messages, fid, limit=10)
-                        await asyncio.sleep(OF_PACE_S)
-                else:
-                    mp = await asyncio.to_thread(client.get_messages, fid, limit=10)
+                mp = await _of_call(aid, client.get_messages, fid, limit=10)
                 live_list = mp.get("list") if isinstance(mp, dict) else (mp if isinstance(mp, list) else [])
+                live_list = [m for m in (live_list or []) if isinstance(m, dict)]
+                if any(_sent_by_fan(m, fid) and _is_tip(m) for m in live_list):
+                    return await _payer(0, "live tip")
                 if live_list:
                     messages = _format_live_messages(live_list, fid)
                     # Re-check fast deterministic rules in case live DMs contain PPV/promo HTML.
-                    det_model, method, score, reason = _deterministic_rule(
+                    det_model, method, score, reason = deterministic_rule(
                         profile, messages, has_images=has_img_urls,
                     )
             except Exception:  # noqa: BLE001
                 log.debug("creator_mute get_messages failed account=%s fan=%s", aid, fid)
-
-    if det_model is None:
-        images = await fetch_profile_images(client, user)
-        if jev_sem is not None:
-            async with jev_sem:
-                jev_scores, _, jev_error, images_checked = await classify_with_jev(
-                    aid, fid, profile, _jev_message_view(messages), images,
-                )
-        else:
-            jev_scores, _, jev_error, images_checked = await classify_with_jev(
-                aid, fid, profile, _jev_message_view(messages), images,
-            )
-
-        if jev_scores is not None:
-            is_model, score, reason = _decide_from_jev(
-                profile, jev_scores, images_checked, len(messages),
-            )
-            method = "jev"
-        else:
-            is_model, score, reason = _fallback_heuristic(profile, messages)
-            method = "heuristic"
-    else:
-        is_model = det_model
 
     signals = {
         "subscribe_price": profile["subscribe_price_usd"],
@@ -1076,73 +985,101 @@ async def evaluate_and_automute_one(
         "is_performer": profile["is_performer"] or profile["is_real_performer"],
         "can_earn": profile["can_earn"],
         "messages_checked": len(messages),
-        "images_checked": [k.removeprefix("profile_") for k in images_checked],
+        "images_checked": [],
         "spend_usd": 0.0,
         "source": source,
     }
 
-    muted_now = False
-    verdict = "fan"
-    if is_model:
-        if dry_run:
-            verdict = "already_muted" if already_muted else "would_mute"
-        else:
-            if not already_muted:
-                try:
-                    if of_lock is not None:
-                        async with of_lock:
-                            await asyncio.to_thread(client.mute_chat, fid)
-                            await asyncio.sleep(OF_PACE_S)
-                    else:
-                        await asyncio.to_thread(client.mute_chat, fid)
-                    muted_now = True
-                except Exception as e:  # noqa: BLE001
-                    log.warning("creator_mute mute_chat failed account=%s fan=%s: %s", aid, fid, e)
-                    return _base_item(
-                        verdict="error",
-                        is_model=True,
-                        muted_now=False,
-                        method=method,
-                        score=score,
-                        jev_scores=jev_scores,
-                        reason=f"detected model ({reason}) but OF mute failed: {str(e)[:100]}",
-                        signals=signals,
-                        jev_error=jev_error,
-                    )
-            verdict = "muted" if muted_now else "already_muted"
-            await _persist_verdict(
-                aid, fid, user=user, status="model", is_muted=True,
-                meta={
-                    "verdict": verdict, "method": method, "score": score,
-                    "jev_scores": jev_scores, "reason": reason, "signals": signals,
-                },
-                write_skip=True,
+    if det_model is None:
+        images = await fetch_profile_images(aid, client, user)
+        async with _jev_sem():
+            jev_scores, _, jev_error, images_checked = await classify_with_jev(
+                aid, fid, jev_profile_view(profile), _jev_message_view(messages), images,
             )
+        signals["images_checked"] = [k.removeprefix("profile_") for k in images_checked]
+        if jev_scores is None:
+            # Jev unavailable: undecided — never mute on a regex, never cache 'fan'.
+            reason = f"Jev unavailable — not decided ({jev_error or 'unknown error'})"
+            if not dry_run:
+                await _stamp_check(aid, fid, "error", reason)
+            return _base_item(
+                verdict="error", is_model=False, muted_now=False, method="error:jev",
+                score=None, jev_scores=None, reason=reason, signals=signals, jev_error=jev_error,
+            )
+        is_model, score, reason = decide_from_jev(profile, jev_scores, images_checked, len(messages))
+        method = "jev"
     else:
-        verdict = "fan"
+        is_model = det_model
+
+    def _item(verdict: str, muted_now: bool = False, **kw: Any) -> dict[str, Any]:
+        return _base_item(**{
+            "verdict": verdict, "is_model": is_model, "muted_now": muted_now, "method": method,
+            "score": score, "jev_scores": jev_scores, "reason": reason, "signals": signals,
+            "jev_error": jev_error, **kw,
+        })
+
+    if not is_model:
         if not dry_run:
-            await _persist_verdict(
+            written = await _persist_verdict(
                 aid, fid, user=user, status="fan", is_muted=None,
                 meta={
                     "verdict": "fan", "method": method, "score": score,
                     "jev_scores": jev_scores, "reason": reason, "signals": signals,
+                    "last_msg_key": _last_msg_key(chat_last_msg),
                 },
-                write_skip=False,
             )
+            if not written:
+                return await _outranked()
+        return _item("fan")
 
-    return _base_item(
-        verdict=verdict,
-        is_model=is_model,
-        muted_now=muted_now,
-        method=method,
-        score=score,
-        jev_scores=jev_scores,
-        reason=reason,
-        signals=signals,
-        jev_error=jev_error,
-    )
+    if dry_run:
+        return _item("already_muted" if already_muted else "would_mute")
+
+    async def _gate() -> str | None:
+        # Runs under the OF lock right before dispatch: Jev, image fetches and the
+        # lock queue take seconds; a Stop, tip or unmute may have landed.
+        if cancel_check is not None and cancel_check():
+            return "cancelled"
+        return await _protection(aid, fid)
+
+    async def _mute_and_persist() -> dict[str, Any]:
+        muted_now = False
+        if already_muted:
+            why = await _gate()
+            if why is not None:
+                return _protected_item(why)
+        else:
+            try:
+                res = await _of_call(aid, client.mute_chat, fid, _gate=_gate)
+            except Exception as e:  # noqa: BLE001
+                res, err = None, str(e)[:100]
+            else:
+                if isinstance(res, _Blocked):
+                    return _protected_item(res.why)
+                err = None if of_ok(res) else f"OF answered {str(res)[:100]}"
+            if err is not None:
+                log.warning("creator_mute mute_chat failed account=%s fan=%s: %s", aid, fid, err)
+                await _stamp_check(aid, fid, "error", f"OF mute failed: {err}")
+                return _item("error", mute_failed=True,
+                             reason=f"detected model ({reason}) but OF mute failed: {err}")
+            muted_now = True
+        verdict = "muted" if muted_now else "already_muted"
+        written = await _persist_verdict(
+            aid, fid, user=user, status="model", is_muted=True,
+            meta={
+                "verdict": verdict, "method": method, "score": score,
+                "jev_scores": jev_scores, "reason": reason, "signals": signals,
+            },
+        )
+        if not written:
+            return await _outranked()
+        return _item(verdict, muted_now=muted_now)
+
+    # Shielded: a caller timeout must not land between the OF mute and the DB write.
+    return await asyncio.shield(_mute_and_persist())
 
 
+# ── scan ────────────────────────────────────────────────────────────────────
 def _page_items(resp: Any) -> tuple[list[dict[str, Any]], bool | None]:
     if isinstance(resp, list):
         return [r for r in resp if isinstance(r, dict)], None
@@ -1156,21 +1093,28 @@ def _page_items(resp: Any) -> tuple[list[dict[str, Any]], bool | None]:
     return [], False
 
 
-def _collect_candidates_blocking(
+async def _collect_candidates(
     client: Any,
-    limit: int,
+    cap: int,
     *,
+    account_id: str,
     cancel_check: Callable[[], bool] | None = None,
-) -> tuple[list[dict[str, Any]], dict[int, bool], dict[int, dict[str, Any]]]:
-    """Fetch up to `limit` (default 1000) most-recent subscribers from OF
+) -> tuple[list[dict[str, Any]], dict[int, bool], dict[int, datetime], dict[int, dict[str, Any]]]:
+    """Fetch up to `cap` (already clamped) most-recent subscribers from OF
     (`/subscriptions/subscribers/latest`, falling back to `/subscriptions/subscribers`),
     plus recent chat metadata (`isMutedNotifications` + `lastMessage`) and any
-    un-subbed inbox chats (such as `creator_we_follow` promo spammers) within the cap."""
-    cap = max(1, min(int(limit or DEFAULT_SUBS_CAP), MAX_SUBS_CAP))
+    un-subbed inbox chats (such as `creator_we_follow` promo spammers) within the cap.
+    Raises when OF listing failed and nothing was discovered."""
     candidates: list[dict[str, Any]] = []
     seen: set[int] = set()
     muted_by_id: dict[int, bool] = {}
+    seen_at_by_id: dict[int, datetime] = {}
     last_msg_by_id: dict[int, dict[str, Any]] = {}
+    by_id: dict[int, dict[str, Any]] = {}
+    failures: list[str] = []
+
+    async def call(fn: Callable[..., Any], **kw: Any) -> Any:
+        return await _of_call(account_id, fn, **kw)
 
     # 1. Most recent subscribers (prefer `/subscriptions/subscribers/latest`, which
     #    actually orders newest-first; `/subscriptions/subscribers` sorts ascending by id).
@@ -1182,20 +1126,26 @@ def _collect_candidates_blocking(
             break
         try:
             if use_latest:
-                page = client.latest_subscribers(limit=SUBS_PAGE_SIZE, offset=offset)
+                page = await call(client.latest_subscribers, limit=SUBS_PAGE_SIZE, offset=offset)
             else:
-                page = client.subscribers(
+                page = await call(
+                    client.subscribers,
                     type="active",
                     limit=SUBS_PAGE_SIZE,
                     offset=offset,
                     sort="-users.last_activity",
                 )
+            bad = _of_error(page)
+            if bad is not None:
+                raise RuntimeError(bad)
         except Exception as e:  # noqa: BLE001
             if use_latest and offset == 0:
                 log.debug("creator_mute latest_subscribers failed, falling back to subscribers: %s", e)
                 use_latest = False
                 continue
             log.warning("creator_mute subscribers page offset=%d failed: %s", offset, e)
+            if offset == 0:
+                failures.append(f"subscribers: {e}"[:150])
             break
         rows, has_more = _page_items(page)
         if not rows:
@@ -1216,13 +1166,13 @@ def _collect_candidates_blocking(
                 continue
             seen.add(fid)
             candidates.append(u)
+            by_id[fid] = u
             added += 1
             if len(candidates) >= cap:
                 break
         if added == 0 or has_more is False:
             break
         offset += len(rows)
-        time.sleep(OF_PACE_S)
 
     # 2. Recent chats for live `isMutedNotifications` + `lastMessage` and any
     #    peer-creators we follow who aren't in our subscribers list.
@@ -1233,15 +1183,22 @@ def _collect_candidates_blocking(
     for _ in range(chat_pages):
         if len(chat_seen) >= chat_cap or (cancel_check and cancel_check()):
             break
+        page_at = datetime.utcnow()
         try:
-            page = client.list_chats(
+            page = await call(
+                client.list_chats,
                 limit=SUBS_PAGE_SIZE,
                 offset=chat_offset,
                 order="recent",
                 skip_users=None,
             )
+            bad = _of_error(page)
+            if bad is not None:
+                raise RuntimeError(bad)
         except Exception as e:  # noqa: BLE001
             log.debug("creator_mute list_chats offset=%d failed: %s", chat_offset, e)
+            if chat_offset == 0:
+                failures.append(f"list_chats: {e}"[:150])
             break
         rows, has_more = _page_items(page)
         if not rows:
@@ -1260,11 +1217,16 @@ def _collect_candidates_blocking(
                 continue
             chat_seen.add(fid)
             added_chat += 1
-            if "isMutedNotifications" in ch:
+            if ch.get("isMutedNotifications") is not None:
                 muted_by_id[fid] = bool(ch.get("isMutedNotifications"))
+                seen_at_by_id[fid] = page_at
             lm = ch.get("lastMessage")
             if isinstance(lm, dict):
                 last_msg_by_id[fid] = lm
+            if fid in by_id and wu:
+                # The chat row may carry fields (subscribedOnData) the subscriber row lacks.
+                for k, v in wu.items():
+                    by_id[fid].setdefault(k, v)
             if fid not in seen:
                 if len(candidates) < cap:
                     seen.add(fid)
@@ -1278,29 +1240,23 @@ def _collect_candidates_blocking(
         if added_chat == 0 or has_more is False:
             break
         chat_offset += len(rows)
-        time.sleep(OF_PACE_S)
 
-    return candidates[:cap], muted_by_id, last_msg_by_id
+    if not candidates and failures:
+        raise RuntimeError("OnlyFans discovery failed: " + "; ".join(failures))
+    return candidates[:cap], muted_by_id, seen_at_by_id, last_msg_by_id
 
 
 async def _preload_db_context(
     account_id: str, fan_ids: list[int],
-) -> tuple[dict[int, Fan], dict[int, list[dict[str, Any]]]]:
+) -> tuple[dict[int, list[dict[str, Any]]], set[int]]:
     aid = str(account_id)
-    fans_map: dict[int, Fan] = {}
     msgs_map: dict[int, list[dict[str, Any]]] = {fid: [] for fid in fan_ids}
     if not fan_ids:
-        return fans_map, msgs_map
+        return msgs_map, set()
 
     async with get_session() as s:
         for i in range(0, len(fan_ids), 200):
             chunk = fan_ids[i:i + 200]
-            frows = (await s.execute(
-                select(Fan).where(Fan.account_id == aid, Fan.fan_id.in_(chunk))
-            )).scalars().all()
-            for f in frows:
-                fans_map[int(f.fan_id)] = f
-
             mrows = (await s.execute(
                 select(Message)
                 .where(
@@ -1318,7 +1274,10 @@ async def _preload_db_context(
             for fid, rows in grouped.items():
                 msgs_map[fid] = _format_db_messages(rows)
 
-    return fans_map, msgs_map
+    paid_ids: set[int] = set()
+    for i in range(0, len(fan_ids), 200):
+        paid_ids |= await content_payer_fans(aid, fan_ids[i:i + 200])
+    return msgs_map, paid_ids
 
 
 @dataclass
@@ -1339,6 +1298,7 @@ class AutoMuteJob:
     skipped_payer: int = 0
     skipped_override: int = 0
     errors: int = 0
+    mute_failed: int = 0
     jev_calls: int = 0
     error: str | None = None
     started_at: str = field(default_factory=lambda: datetime.utcnow().isoformat() + "Z")
@@ -1347,6 +1307,17 @@ class AutoMuteJob:
     _items: list[dict[str, Any]] = field(default_factory=list)
     _cancel: bool = False
     _task: asyncio.Task | None = None
+
+    @property
+    def last_seq(self) -> int:
+        return self._seq
+
+    async def wait(self) -> dict[str, Any]:
+        """Final snapshot once the scan task finishes."""
+        if self._task is not None:
+            # Shielded: a cancelled waiter (HTTP client gone) must not kill the scan.
+            return await asyncio.shield(self._task)
+        return self.snapshot()
 
     def push_item(self, item: dict[str, Any]) -> None:
         self._seq += 1
@@ -1370,8 +1341,21 @@ class AutoMuteJob:
             self.skipped_override += 1
         elif v == "error":
             self.errors += 1
+        if item.get("mute_failed"):
+            self.mute_failed += 1
         if item.get("method") == "jev":
             self.jev_calls += 1
+
+    def mark_unmuted(self, fan_id: int) -> None:
+        """An operator unmuted a fan this job muted: show it as an override."""
+        for it in self._items:
+            if int(it.get("fan_id") or 0) == int(fan_id) and it.get("verdict") == "muted":
+                it["verdict"] = "override"
+                it["muted_now"] = False
+                it["reason"] = "unmuted by operator (override saved)"
+                if self.muted > 0:
+                    self.muted -= 1
+                self.skipped_override += 1
 
     def snapshot(self, since: int = 0) -> dict[str, Any]:
         items = [it for it in self._items if int(it.get("seq", 0)) > since]
@@ -1382,7 +1366,8 @@ class AutoMuteJob:
             "dry_run": self.dry_run,
             "force_recheck": self.force_recheck,
             "status": self.status,
-            "phase": self.phase,
+            "phase": "stopping" if (self._cancel and self.status == "running") else self.phase,
+            "cancel_requested": self._cancel,
             "total_candidates": self.total_candidates,
             "checked": self.checked,
             "muted": self.muted,
@@ -1392,6 +1377,7 @@ class AutoMuteJob:
             "skipped_payer": self.skipped_payer,
             "skipped_override": self.skipped_override,
             "errors": self.errors,
+            "mute_failed": self.mute_failed,
             "jev_calls": self.jev_calls,
             "error": self.error,
             "started_at": self.started_at,
@@ -1431,47 +1417,48 @@ def get_latest_job_for_account(account_id: str) -> AutoMuteJob | None:
 
 
 def cancel_job(job_id: str, *, account_id: str | None = None) -> AutoMuteJob | None:
+    """Request a stop. The job stays 'running' (phase 'stopping') until its
+    in-flight workers drain; no mute is written after the request."""
     j = get_job(job_id, account_id=account_id)
     if j is None:
         return None
     j._cancel = True
-    if j.status == "running":
-        j.status = "cancelled"
-        j.phase = "done"
-        j.finished_at = datetime.utcnow().isoformat() + "Z"
     return j
 
 
-async def run_scan(
+def new_job(
     account_id: str,
-    client: Any,
     *,
-    limit: int | None = None,
+    limit: Any = None,
     dry_run: bool = False,
     force_recheck: bool = False,
-    job: AutoMuteJob | None = None,
-) -> dict[str, Any]:
-    """Scan up to `limit` (default 1000) recent subscribers + recent chats,
+) -> AutoMuteJob:
+    """A fresh, unregistered scan job; the only place the limit is clamped."""
+    return AutoMuteJob(
+        job_id=f"am_{uuid.uuid4().hex[:10]}",
+        account_id=str(account_id),
+        limit=clamp_limit(limit),
+        dry_run=bool(dry_run),
+        force_recheck=bool(force_recheck),
+    )
+
+
+async def run_scan(job: AutoMuteJob, client: Any) -> dict[str, Any]:
+    """Scan up to `job.limit` (default 1000) recent subscribers + recent chats,
     evaluate each with profile info + page images + messages + Jev, and mute
     every detected model/creator."""
-    aid = str(account_id)
-    cap = DEFAULT_SUBS_CAP if (limit is None or int(limit) <= 0) else min(int(limit), MAX_SUBS_CAP)
-    if job is None:
-        job = AutoMuteJob(
-            job_id=f"am_{uuid.uuid4().hex[:10]}",
-            account_id=aid,
-            limit=cap,
-            dry_run=dry_run,
-            force_recheck=force_recheck,
-        )
+    aid = job.account_id
+    cap = job.limit
+    dry_run = job.dry_run
+    force_recheck = job.force_recheck
+
+    def _cancelled() -> bool:
+        return job._cancel
 
     try:
         job.phase = "fetching_subs"
-        candidates, muted_by_id, last_msg_by_id = await asyncio.to_thread(
-            _collect_candidates_blocking,
-            client,
-            cap,
-            cancel_check=lambda: job._cancel,
+        candidates, muted_by_id, seen_at_by_id, last_msg_by_id = await _collect_candidates(
+            client, cap, account_id=aid, cancel_check=_cancelled,
         )
         if job._cancel:
             job.status = "cancelled"
@@ -1479,7 +1466,7 @@ async def run_scan(
             job.finished_at = datetime.utcnow().isoformat() + "Z"
             return job.snapshot()
 
-        # Fallback to local DB fans if OF returned 0 candidates.
+        # Fallback to local DB fans only when OF listing succeeded but was empty.
         if not candidates:
             async with get_session() as s:
                 frows = (await s.execute(
@@ -1502,10 +1489,7 @@ async def run_scan(
         job.phase = "scanning"
 
         fan_ids = [int(u["id"]) for u in candidates if u.get("id") is not None]
-        fans_map, msgs_map = await _preload_db_context(aid, fan_ids)
-
-        jev_sem = asyncio.Semaphore(JEV_CONCURRENCY)
-        of_lock = asyncio.Lock()
+        msgs_map, paid_ids = await _preload_db_context(aid, fan_ids)
 
         # Run in bounded windows so items stream into the popup in real time while
         # still keeping Jev calls parallelized up to JEV_CONCURRENCY.
@@ -1522,14 +1506,14 @@ async def run_scan(
                     fid,
                     client,
                     seed_user=u,
-                    db_fan=fans_map.get(fid),
                     db_messages=msgs_map.get(fid),
                     chat_muted=muted_by_id.get(fid),
+                    chat_seen_at=seen_at_by_id.get(fid),
+                    content_paid=fid in paid_ids,
                     chat_last_msg=last_msg_by_id.get(fid),
                     dry_run=dry_run,
                     force_recheck=force_recheck,
-                    jev_sem=jev_sem,
-                    of_lock=of_lock,
+                    cancel_check=_cancelled,
                 )
 
             tasks = [asyncio.create_task(_one(u)) for u in batch]
@@ -1554,16 +1538,25 @@ async def run_scan(
                         "ms": 0,
                         "at": datetime.utcnow().isoformat() + "Z",
                     }
-                job.push_item(item)
+                if item.get("verdict") != "cancelled":
+                    job.push_item(item)
 
         if job.muted > 0 and not dry_run:
             relay_cache.invalidate("list_chats", aid)
             relay_cache.invalidate("roster_count", aid)
 
         job.status = "cancelled" if job._cancel else "done"
+        if not job._cancel and job.mute_failed and job.muted == 0:
+            job.status = "error"
+            job.error = f"OnlyFans refused all {job.mute_failed} mutes"
         job.phase = "done"
         job.finished_at = datetime.utcnow().isoformat() + "Z"
         return job.snapshot()
+    except asyncio.CancelledError:
+        job.status = "cancelled"
+        job.phase = "done"
+        job.finished_at = datetime.utcnow().isoformat() + "Z"
+        raise
     except Exception as e:  # noqa: BLE001
         log.warning("creator_mute scan failed account=%s: %s", aid, e, exc_info=True)
         job.status = "error"
@@ -1571,6 +1564,21 @@ async def run_scan(
         job.error = f"{type(e).__name__}: {e}"[:300]
         job.finished_at = datetime.utcnow().isoformat() + "Z"
         return job.snapshot()
+
+
+def _running_scan(account_id: str) -> AutoMuteJob | None:
+    """The account's scan that is really still running (a task that died
+    without finalizing its status does not count)."""
+    j = get_latest_job_for_account(account_id)
+    if j is None or j.status != "running" or (j._task is not None and j._task.done()):
+        return None
+    return j
+
+
+class ScanAlreadyRunning(Exception):
+    def __init__(self, job: AutoMuteJob):
+        super().__init__("an auto-mute scan with different settings is already running")
+        self.job = job
 
 
 def start_scan_job(
@@ -1581,149 +1589,160 @@ def start_scan_job(
     dry_run: bool = False,
     force_recheck: bool = False,
 ) -> AutoMuteJob:
-    aid = str(account_id)
-    existing = get_latest_job_for_account(aid)
-    if existing is not None and existing.status == "running":
-        return existing
+    """Start a scan, or reconnect to the account's running one when the settings
+    match. Raises ScanAlreadyRunning when a scan with other settings is running."""
+    job = new_job(account_id, limit=limit, dry_run=dry_run, force_recheck=force_recheck)
+    existing = _running_scan(job.account_id)
+    if existing is not None:
+        if (existing.limit, existing.dry_run, existing.force_recheck) == (job.limit, job.dry_run, job.force_recheck):
+            return existing
+        raise ScanAlreadyRunning(existing)
 
-    cap = DEFAULT_SUBS_CAP if (limit is None or int(limit) <= 0) else min(int(limit), MAX_SUBS_CAP)
-    job = AutoMuteJob(
-        job_id=f"am_{uuid.uuid4().hex[:10]}",
-        account_id=aid,
-        limit=cap,
-        dry_run=bool(dry_run),
-        force_recheck=bool(force_recheck),
-    )
     _jobs[job.job_id] = job
-    _latest_by_account[aid] = job.job_id
+    _latest_by_account[job.account_id] = job.job_id
     _prune_jobs()
-    job._task = asyncio.create_task(
-        run_scan(
-            aid,
-            client,
-            limit=cap,
-            dry_run=job.dry_run,
-            force_recheck=job.force_recheck,
-            job=job,
-        )
-    )
+    job._task = asyncio.create_task(run_scan(job, client))
     return job
 
 
-_inbound_inflight: set[tuple[str, int]] = set()
+# ── inbound ─────────────────────────────────────────────────────────────────
+_inbound_inflight: dict[tuple[str, int], tuple[Any, asyncio.Future]] = {}
+# Per-fan "don't retry before" (monotonic) after a timeout behind a running scan,
+# which writes no cooldown stamp.
+_inbound_retry_after: dict[tuple[str, int], float] = {}
+INBOUND_RETRY_FLOOR_S = 60.0
 
 
 async def maybe_auto_mute_on_inbound(account_id: str, fan_id: int) -> bool:
     """Real-time guard called on inbound DMs for unchecked $0 senders.
-    Returns True if the sender was detected as a model and auto-muted. Never raises."""
+    Returns True only when the sender is a confirmed, muted model. Never raises."""
     aid = str(account_id)
     fid = int(fan_id)
     key = (aid, fid)
-    if key in _inbound_inflight:
-        return False
+    loop = asyncio.get_running_loop()
+    # A burst of messages costs one lookup, and every caller waits for its
+    # verdict: a False here lets the welcome / AI reply go out to a model.
+    cur = _inbound_inflight.get(key)
+    if cur is None or cur[0] is not loop:
+        fut = asyncio.ensure_future(_inbound_guarded(aid, fid))
+        _inbound_inflight[key] = (loop, fut)
 
+        def _done(f: asyncio.Future, k: tuple[str, int] = key) -> None:
+            if _inbound_inflight.get(k, (None, None))[1] is f:
+                _inbound_inflight.pop(k, None)
+
+        fut.add_done_callback(_done)
+        cur = (loop, fut)
+    return await asyncio.shield(cur[1])
+
+
+async def _inbound_guarded(aid: str, fid: int) -> bool:
     try:
-        async with get_session() as s:
-            fan = await s.get(Fan, (aid, fid))
-        if fan is None:
-            return False
-        if int(getattr(fan, "lifetime_spend_cents", 0) or 0) > 0:
-            return False
-        status = getattr(fan, "creator_check_status", None)
-        if status == "unmuted_override":
-            return False
-        if getattr(fan, "is_muted", False) and status == "model":
-            await mark_muted_creator_skip(aid, fid)
-            return True
-        if status == "fan":
-            # Only re-check a previously-cleared fan if their newest message looks promotional.
-            async with get_session() as s:
-                latest_body = (await s.execute(
-                    select(Message.body)
-                    .where(
-                        Message.account_id == aid,
-                        Message.fan_id == fid,
-                        Message.direction == "in",
-                    )
-                    .order_by(Message.created_at.desc())
-                    .limit(1)
-                )).scalar_one_or_none()
-            if not (latest_body and (
-                _PROMO_HTML_RE.search(latest_body) or _FALLBACK_MSG_PROMO_RE.search(_strip_html(latest_body))
-            )):
+        until = _inbound_retry_after.get((aid, fid))
+        if until is not None:
+            if time.monotonic() < until:
                 return False
-
-        import automation_executor as ax
-        try:
-            client = await asyncio.to_thread(ax._make_client, aid)
-        except Exception:
-            # No live OF session in this process (or unit test without session) → skip silently.
-            return False
-
-        _inbound_inflight.add(key)
-        try:
-            res = await asyncio.wait_for(
-                evaluate_and_automute_one(
-                    aid,
-                    fid,
-                    client,
-                    db_fan=fan,
-                    dry_run=False,
-                    force_recheck=(status == "fan"),
-                ),
-                timeout=15.0,
-            )
-            if res.get("muted_now"):
-                relay_cache.invalidate("list_chats", aid)
-                relay_cache.invalidate("roster_count", aid)
-                log.info(
-                    "inbound_auto_muted_model account=%s fan=%s method=%s reason=%s",
-                    aid, fid, res.get("method"), res.get("reason"),
-                )
-            return bool(res.get("is_model"))
-        finally:
-            _inbound_inflight.discard(key)
+            _inbound_retry_after.pop((aid, fid), None)
+        return await _inbound_check(aid, fid)
     except Exception:  # noqa: BLE001
         log.debug("maybe_auto_mute_on_inbound failed account=%s fan=%s", aid, fid, exc_info=True)
         return False
 
 
-async def record_manual_mute_state(account_id: str, fan_id: int, *, muted: bool) -> None:
-    """Keep local Fan.is_muted, SkipList('muted_creator'), and operator override
-    in sync immediately when an operator toggles mute in the UI."""
-    from automations._common import clear_muted_creator_skip
-    aid = str(account_id)
-    fid = int(fan_id)
-    now = datetime.utcnow()
+async def _inbound_check(aid: str, fid: int) -> bool:
     async with get_session() as s:
         fan = await s.get(Fan, (aid, fid))
-        if fan is not None:
-            fan.is_muted = bool(muted)
-            fan.updated_at = now
-            if not muted and (fan.creator_check_status or "") == "model":
-                fan.creator_check_status = "unmuted_override"
-                fan.creator_check_at = now
-            should_skip = bool(
-                muted and (
-                    (fan.source or "") == "creator_we_follow"
-                    or (fan.creator_check_status or "") == "model"
+        skip_reason = (await s.execute(
+            select(SkipList.reason).where(SkipList.account_id == aid, SkipList.fan_id == fid)
+        )).scalar_one_or_none()
+    if fan is None:
+        return False
+    status = getattr(fan, "creator_check_status", None)
+    if _cooldown_active(status, getattr(fan, "creator_check_at", None)):
+        return False
+    if status == "fan":
+        # Only re-check a previously-cleared fan if his newest message is priced
+        # (a PPV) or carries creator-only promo-editor markup (a fan can type
+        # "unlock this" too).
+        async with get_session() as s:
+            latest = (await s.execute(
+                select(Message.body, Message.price_cents)
+                .where(
+                    Message.account_id == aid,
+                    Message.fan_id == fid,
+                    Message.direction == "in",
                 )
-            )
+                .order_by(Message.created_at.desc())
+                .limit(1)
+            )).first()
+        latest_body, latest_price = (latest or (None, 0))
+        if not (int(latest_price or 0) > 0 or (latest_body and PROMO_STRONG_HTML_RE.search(latest_body))):
+            return False
+    if await _protection(aid, fid, fan) is not None:
+        return False
+    if getattr(fan, "is_muted", False) and status == "model":
+        if skip_reason is None:
+            await mark_muted_creator_skip(aid, fid)
+        return True
+
+    import automation_executor as ax
+    try:
+        client = await asyncio.to_thread(ax._make_client, aid)
+    except Exception:  # noqa: BLE001
+        # No live OF session in this process (or unit test without session) → skip silently.
+        return False
+
+    try:
+        res = await asyncio.wait_for(
+            evaluate_and_automute_one(
+                aid,
+                fid,
+                client,
+                content_paid=False,
+                dry_run=False,
+                force_recheck=(status == "fan"),
+            ),
+            timeout=INBOUND_TIMEOUT_S,
+        )
+    except asyncio.TimeoutError:
+        # Behind a running scan the wait is the OF queue, not this fan: no cooldown,
+        # his next message retries.
+        if _running_scan(aid) is None:
+            await _stamp_check(aid, fid, "error", f"inbound check timed out after {INBOUND_TIMEOUT_S:.0f}s")
         else:
-            should_skip = False
-    if muted and should_skip:
-        await mark_muted_creator_skip(aid, fid, now=now)
-    elif not muted:
-        await clear_muted_creator_skip(aid, fid)
+            now_m = time.monotonic()
+            for k in [k for k, v in _inbound_retry_after.items() if v <= now_m]:
+                _inbound_retry_after.pop(k, None)
+            _inbound_retry_after[(aid, fid)] = now_m + INBOUND_RETRY_FLOOR_S
+        return False
+    if res.get("muted_now"):
+        relay_cache.invalidate("list_chats", aid)
+        relay_cache.invalidate("roster_count", aid)
+        log.info(
+            "inbound_auto_muted_model account=%s fan=%s method=%s reason=%s",
+            aid, fid, res.get("method"), res.get("reason"),
+        )
+    return bool(res.get("is_model")) and res.get("verdict") in ("muted", "already_muted")
+
+
+# ── operator toggles ────────────────────────────────────────────────────────
+async def _apply_mute_transition(account_id: str, fan_id: int, *, muted: bool) -> str | None:
+    async with get_session() as s:
+        return await apply_mute_transition(s, account_id, fan_id, muted=muted)
+
+
+async def record_manual_mute_state(account_id: str, fan_id: int, *, muted: bool) -> None:
+    """Keep local Fan.is_muted, SkipList('muted_creator'), and operator override
+    in sync immediately when an operator toggles mute in the UI. Any manual
+    unmute saves the override and remembers the status it replaced
+    (creator_check_json.override_of); a manual re-mute restores that status —
+    'model' (and so the skip) only for a non-paying confirmed model."""
+    aid = str(account_id)
+    fid = int(fan_id)
+    await _apply_mute_transition(aid, fid, muted=muted)
+    if not muted:
         latest = get_latest_job_for_account(aid)
         if latest is not None:
-            for it in latest._items:
-                if int(it.get("fan_id") or 0) == fid and it.get("verdict") == "muted":
-                    it["verdict"] = "override"
-                    it["muted_now"] = False
-                    it["reason"] = "unmuted by operator (override saved)"
-                    if latest.muted > 0:
-                        latest.muted -= 1
-                    latest.skipped_override += 1
+            latest.mark_unmuted(fid)
     relay_cache.invalidate("list_chats", aid)
     relay_cache.invalidate("roster_count", aid)

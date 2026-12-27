@@ -1,17 +1,18 @@
 """Does this turn owe the fan an apology, and WHICH one?
 
-One question, one entry point (`decide`), three detectors behind it:
+One question, one entry point (`decide`), four detectors behind it:
 
     upsell.is_content_dispute   regex   he says we charged him for what was already
                                         his, or for what is free on the public page
     upsell.classify_decline     regex   chargeback / report / unsubscribe words
     _judge                      LLM     the same complaint in words nobody wrote down
+    make_right.no_nudity_owed   Jev     his latest bot set held no nude and he minds
 
 They are ordered by cost, and the first hit wins. The answer is an `Objection` —
 a `make_right` apology frame plus how hard to brake the selling — or None for "he
 did not complain", which is the overwhelming majority of turns.
 
-WHY THIS IS ONE FUNCTION AND NOT THREE CHECKS IN THE SWEEP. Every one of these
+WHY THIS IS ONE FUNCTION AND NOT FOUR CHECKS IN THE SWEEP. Every one of these
 detectors ends in the same SHAPE of consequence — brake the selling, send one
 apology — differing only in the words and the length of the brake. Left inline they
 were a bool, a verdict string, a re-binding of both, and a nested try/except
@@ -23,8 +24,9 @@ Same reasoning as `_leash.py`, and the same narrow seam: `ObjectionCand` below i
 everything this module needs from a candidate, so the policy can be read and tested
 without the sweep around it.
 
-THE COST DISCIPLINE. `_judge` is the only gate in the chat engine that spends an
-LLM call. It fires only inside the post-purchase window — his first few replies
+THE COST DISCIPLINE. Two model calls live here. `make_right.no_nudity_owed` asks Jev
+once per purchase and message, and only when the set he bought held nothing explicit.
+`_judge` spends an LLM call. It fires only inside the post-purchase window — his first few replies
 after he actually paid — because that is where a miss is a chargeback and a false
 positive is nearly free. Volume is bounded by PURCHASES, not by traffic: measured
 at ~19 calls/day roster-wide, ~$0.005/month on deepseek-v4-flash.
@@ -50,7 +52,7 @@ import llm_client
 from db.engine import get_session
 from db.models import Fan, Message
 
-from . import upsell
+from . import make_right, upsell
 from ._common import is_qualifying_inbound
 from .fan_state import fan_state, set_fan_state
 
@@ -160,6 +162,9 @@ async def decide(account_id: str, fan_id: int, fan: Fan | None, c: ObjectionCand
          sentence the regexes already recognise never costs anything. It is the only
          source of `content_letdown`, which brakes for 24h rather than 72h: a man
          who is disappointed is not a man who was cheated.
+      4. `no_nudity_owed` — one Jev call, and only when his latest unlock was a
+         fully tiered bot set with nothing explicit in it. No word floor: "lame"
+         is a whole complaint. make_right asks again and reads the cached verdict.
 
     Never raises. A detector that breaks must cost us a verdict, not the turn.
 
@@ -196,11 +201,18 @@ async def decide(account_id: str, fan_id: int, fan: Fan | None, c: ObjectionCand
                                last_paid_at=last_paid_at, cfg=cfg, model=model,
                                now=now, dry_run=dry_run)
     except llm_client.LLMCapExceeded:
-        return None          # out of budget ⇒ the regexes above stand alone
+        verdict = None       # out of budget ⇒ the regexes above stand alone
     except Exception:
         log.warning("post-purchase judge failed account=%s fan=%s",
                     account_id, fan_id, exc_info=True)
-        return None
+        verdict = None
+    if not verdict and last_paid_at is not None:
+        try:
+            if await make_right.no_nudity_owed(account_id, fan_id, now):
+                verdict = CONTENT_LETDOWN
+        except Exception:
+            log.warning("no-nudity check failed account=%s fan=%s",
+                        account_id, fan_id, exc_info=True)
     # Outside the try ON PURPOSE. A verdict with no _SEVERITY row is OUR bug, not the
     # provider's, and swallowing it here would log a provider failure and drop the
     # apology — the two most misleading things it could do.
