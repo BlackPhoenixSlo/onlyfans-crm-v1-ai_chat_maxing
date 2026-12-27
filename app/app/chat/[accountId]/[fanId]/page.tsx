@@ -18,12 +18,10 @@ import Link from "next/link";
 import { ChatSurface } from "@/components/chat/ChatSurface";
 import { useAccountLabel } from "@/hooks/useAccounts";
 import { useDocumentTitle } from "@/hooks/useDocumentTitle";
-import { relay, type OFChatItem, type OFMessage, type OFUserMini } from "@/lib/relay";
+import { useInboxRealtime } from "@/hooks/useInboxRealtime";
+import { useOFUser } from "@/hooks/useOFUser";
+import { type OFChatItem, type OFMessage } from "@/lib/relay";
 import { fanIdFromParam, sameUserId, type FanId } from "@/lib/fanId";
-
-interface UserListResp { [id: string]: OFUserMini & {
-  avatarThumbs?: { c50?: string; c144?: string };
-} }
 
 export default function ChatPopoutPage({
   params,
@@ -31,7 +29,7 @@ export default function ChatPopoutPage({
   const { accountId, fanId: fanIdStr } = use(params);
   // Keep the id EXACTLY as the URL spelled it. This was `Number(fanIdStr)`,
   // which silently corrupted every Fansly fan: a snowflake exceeds JS's 2^53,
-  // so `Number("900404711209099264")` is 900404711209099300 — a fan id that
+  // so `Number("951404711209099264")` is 951404711209099300 — a fan id that
   // does not exist. The popout then asked the relay for that ghost, which is
   // why "↗ pop out" landed on an empty thread reading "Couldn't refresh:
   // observe-only" while the inbox row it was opened from worked fine.
@@ -45,31 +43,12 @@ export default function ChatPopoutPage({
   // too large for float64 as the exact string.
   const fanId = useMemo(() => fanIdFromParam(fanIdStr), [fanIdStr]);
   const accountLabel = useAccountLabel(accountId);
+  useInboxRealtime({ roster: false });
 
-  // Fetch the fan profile so the header shows a name/avatar instead of
-  // "fan 12345". Falls back gracefully if /users/list fails.
-  const userQ = useQuery<OFUserMini | null>({
-    queryKey: ["of-user", accountId, fanId],
-    queryFn: async () => {
-      const resp = await relay.get<UserListResp>(
-        `/api/of/v2/users/list?ids=${fanId}&view=m`,
-        { accountId },
-      );
-      const u = resp?.[String(fanId)];
-      if (!u) return null;
-      return {
-        // Non-null inside the queryFn: `enabled: fanId != null` gates it.
-        id: fanId as FanId,
-        name: u.name,
-        username: u.username,
-        avatar: u.avatarThumbs?.c50 || u.avatarThumbs?.c144 || u.avatar || null,
-        customNickname: u.customNickname ?? null,
-      };
-    },
-    enabled: fanId != null,
-    staleTime: 5 * 60_000,
-    refetchOnWindowFocus: false,
-  });
+  // Use the full profile hook directly instead of a competing /users/list query
+  // on the same ["of-user", accountId, fanId] key — avoids poisoning FanDrawer
+  // with a slim stub and eliminates a duplicate OF request on popout open.
+  const userQ = useOFUser(accountId, fanId);
 
   // Observe-only subscription to the messages cache. ChatSurface's
   // useChatMessages drives the actual fetch; we just want to react to
@@ -176,14 +155,17 @@ export default function ChatPopoutPage({
       name: userQ.data?.name,
       username: userQ.data?.username,
       avatar: userQ.data?.avatar ?? null,
-      customNickname: userQ.data?.customNickname ?? null,
+      customNickname: (userQ.data?.customNickname as string | null | undefined) ?? null,
+      displayName: userQ.data?.displayName ?? null,
+      notice: userQ.data?.notice ?? null,
     },
     __accountId: accountId,
     hasUnread: false,
-  }), [accountId, fanId, userQ.data?.name, userQ.data?.username, userQ.data?.avatar, userQ.data?.customNickname]);
+  }), [accountId, fanId, userQ.data?.name, userQ.data?.username, userQ.data?.avatar, userQ.data?.customNickname, userQ.data?.displayName, userQ.data?.notice]);
 
   const label =
-    userQ.data?.customNickname
+    userQ.data?.displayName
+    || (userQ.data?.customNickname as string | null | undefined)
     || userQ.data?.name
     || (userQ.data?.username ? `@${userQ.data.username}` : null)
     || `fan ${fanId}`;

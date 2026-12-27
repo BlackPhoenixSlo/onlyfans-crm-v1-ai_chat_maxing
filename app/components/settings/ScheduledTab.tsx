@@ -16,6 +16,7 @@ import { Button, Card } from "@/components/ui/primitives";
 import { useActiveAccounts } from "@/hooks/useAccounts";
 import { useCancelScheduled, useScheduledMessages } from "@/hooks/useScheduledMessages";
 import type { OFScheduledMessage } from "@/lib/relay";
+import { markNextRefresh } from "@/lib/refreshBypass";
 import { cn } from "@/lib/utils";
 
 export default function ScheduledTab() {
@@ -24,7 +25,10 @@ export default function ScheduledTab() {
   const { rows, isLoading, isFetching, error, queries } = useScheduledMessages(accountIds);
   const cancelM = useCancelScheduled();
 
-  const refresh = () => queries.forEach((q) => q.refetch());
+  const refresh = () => {
+    accountIds.forEach((aid) => markNextRefresh(`scheduled:${aid}`));
+    queries.forEach((q) => q.refetch());
+  };
 
   // Account id → nickname for the row label. Tiny lookup so the body
   // doesn't need to thread `accounts` through every row.

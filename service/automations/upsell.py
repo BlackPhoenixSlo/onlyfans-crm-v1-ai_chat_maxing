@@ -109,7 +109,8 @@ OF_PRICE_MAX_CENTS = 20_000     # ...and over $200. A HARD INVARIANT, enforced i
 # nothing never trips a spend cap — so the caps are on asks, not on dollars alone.
 RUNG_GAP_S = 180                 # minimum seconds between two rungs
 RESEND_AFTER_M = 90              # unpaid this long ⇒ one discount resend
-STOP_AFTER_UNPAID_RUNGS = 1      # then the ladder taps out. No begging.
+HARD_DECLINE_PAUSE_H = 12        # no offers after a bank dispute / "stop" (owner)
+STOP_AFTER_UNPAID_RUNGS = 1      # unpaid asks before the win-back discount is off
 MAX_ASKS_PER_FAN_PER_DAY = 8     # the hot window CANNOT lift this
 DAILY_ASK_CEILING_CENTS = 25_000
 LADDER_OFFERS_PER_HOUR_MAX = 20  # per ACCOUNT: burst shape is what flags an OF session
@@ -133,7 +134,6 @@ COLD_ACTIVE_TTL_S = 24 * 3600    # ...or this recently for a cold open
 AFTERCARE_SILENCE_M = 45         # a PAID rung gone silent this long → one free warm bubble
 SPEND_VELOCITY_CAP_7D = 30_000   # $300/7d paid ⇒ downgrade to companion (spend brake, not
                                  # a buy-COUNT stop, which is dead). Operator-editable VALUE.
-MULTIBUY_COOLDOWN_H = (12, 18)   # after a session with >=3 paid rungs, ease off this long
 PENDING_OFFER_TTL_D = 14
 ARM_RATE = 0.20                  # 20% of QUOTES get an exploration multiplier
 ARM_MULTS = (0.7, 0.85, 1.0, 1.2, 1.4)
@@ -178,14 +178,14 @@ _HARD_STOP_RE = re.compile(
     # ── The DECEIVED-BUYER exit (prod incident, 2026-07-31) ────────────────────
     # He asked three times whether the unlock was what he wanted, paid, got something
     # else, and left: "Goodbye, you stupid liar; keep my 4s for that fucking photo 🖕".
-    # That scored None on every detector, so no 72h offers-pause and no make_right
+    # That scored None on every detector, so no offers-pause and no make_right
     # apology fired — the seller's next line was "thought u were smarter than that".
     # A man who believes he was lied to about what he BOUGHT is the highest-value
     # hard stop there is: he is a chargeback and a deleted account, in that order.
     #
     # Deliberately NOT a bare \bliar\b, and not a bare "you liar" either. "liar!",
     # "liar lol" and the VOCATIVE "you liar 😏" are ordinary flirty banter, and a
-    # false hit here costs a 72h selling blackout PLUS an apology for a mistake that
+    # false hit here costs a 12h selling blackout PLUS an apology for a mistake that
     # never happened. So an accusation only counts when it is DECLARATIVE (a copula:
     # "you're a liar") or carries an intensifier ("you stupid liar"). Same discipline
     # as `broke`-the-adjective vs `broke`-the-verb below.
@@ -199,7 +199,7 @@ _HARD_STOP_RE = re.compile(
     # Writing off money already handed over. The amount needs an EXPLICIT currency
     # mark: a bare `\d+` here matched "keep the 5 photos coming" — a fan ASKING FOR
     # MORE CONTENT — and eight other ordinary lines, every one of which would have
-    # bought a 72h selling blackout plus an apology for a mistake that never happened.
+    # bought a 12h selling blackout plus an apology for a mistake that never happened.
     # "keep my 4s" (the corpus line) is not lost: it is already carried by `liar`.
     r"keep (?:my|the) (?:money|cash|[\$€£]\d+)|"
     r"unsubscrib\w*|stop messaging|blocked you|blocking you)\b", re.I)
@@ -211,7 +211,7 @@ _HARD_STOP_RE = re.compile(
 #     public page, so why was he charged for them?
 #
 # Every detector above scored that None, because he never reached for an insult —
-# he stated a fact. So no 72h offers-pause and no make_right apology fired: the
+# he stated a fact. So no offers-pause and no make_right apology fired: the
 # seller ARGUED WITH HIM four times ("no, that set really is different") through
 # a video he sent as evidence, and then priced him a fresh $10 PPV twelve minutes
 # later. Same shape as the deceived-buyer exit documented above, one
@@ -222,7 +222,7 @@ _HARD_STOP_RE = re.compile(
 # ordinary conversation, measured on 6,712 real inbounds:
 #   • REPEAT alone → 198 hits, and they are fans being NICE: telling her they
 #     already own it, or ASKING whether a piece is on the page or has to be
-#     bought. Firing a 72h
+#     bought. Firing a 12h
 #     selling blackout on those is the expensive error, and a fan who owns it but
 #     isn't angry belongs to `make_right`'s dup_charge detector, not to a decline.
 #   • PAYMENT alone → 1 hit, and it was a complaint about QUALITY, not a
@@ -277,14 +277,14 @@ def is_content_dispute(text: str | None) -> bool:
     return bool(_DISPUTE_PAYMENT_RE.search(t)) and bool(_DISPUTE_REPEAT_RE.search(t))
 
 
-# SOFT — a poverty plea. Stop SELLING for 24h. KEEP TALKING. This is the highest-value
+# SOFT — a poverty plea. A kind line, no price on that turn. This is the highest-value
 # moment to be a person: he is still here, he is just broke this week.
 # `broke` must be the ADJECTIVE, never the past-tense verb: a bare \bbroke\b also eats
 # "i broke my phone screen", "we broke up last year", "you broke me lol" — all of which
 # are conversation, not refusal. So it is anchored to a copula.
 _SOFT_BROKE_RE = re.compile(
     # FIRST PERSON only. `is|are` matched "my brother is broke" and "the printer is
-    # broke" (dialectal "is broken") — each one a 24h selling blackout on a fan who
+    # broke" (dialectal "is broken") — each one a "no worries" line to a fan who
     # said nothing about his own wallet.
     r"\b(?:(?:i'?m|im|i am|feeling)\s+broke|"
     r"can'?t afford|cant afford|no money|lost my job|out of (?:money|cash)|"
@@ -342,7 +342,7 @@ def classify_decline(text: str | None) -> str | None:
         return None
     if _HARD_STOP_RE.search(t):
         return DECLINE_HARD
-    # Same consequence as the words above (72h offers-pause + apology), reached by
+    # Same consequence as the words above (12h offers-pause + apology), reached by
     # a man who never raised his voice. See _DISPUTE_PAYMENT_RE for why it takes
     # two tokens. Checked before SOFT: "why did you make me pay for these, i cant
     # afford to be buying the same set twice" is a dispute first, a poverty plea
@@ -360,12 +360,12 @@ def classify_decline(text: str | None) -> str | None:
 # v1's _SOFT_BROKE_RE caught ~3 of 19 real distress lines, and the affordability path
 # routed them into a DISCOUNT (another priced ask at a man saying stop). This detector
 # is DELIBERATELY OVER-INCLUSIVE: a false stop costs one unsent ask; a false negative
-# charges a man who told us he's out of money. On a hit we ALWAYS soft-stop (talk, don't
-# sell) for 24h and he is NEVER discount-eligible. Red-line: ≥85% recall on the labelled
+# charges a man who told us he's out of money. On a hit that TURN carries no price and he
+# is NOT discount-eligible; offers carry on after it. Red-line: ≥85% recall on the labelled
 # distress corpus before ship.
 # ⚠️ "Over-inclusive by design" is NOT a licence to match ordinary English. A false stop
-# is not free: it is a 24h selling blackout, and the review found this pattern blacking
-# out the exact men we most want to sell to —
+# is not free: it kills that turn's ask, and the review found this pattern hitting
+# the exact men we most want to sell to —
 #     "that's enough teasing, show me"              → a man BEGGING to buy
 #     "i have too much money and nothing to spend"  → a whale opening his wallet
 #     "got bills paid off finally, feeling generous"→ the opposite of broke
@@ -393,7 +393,7 @@ _SPEND_REGRET_RE = re.compile(
     r"(next|til|till|until|wait for|after) (my )?(pay ?check|paycheque|payday)|"
     r"can'?t (swing|justify|afford) (that|this|it|spending)|"
     # "too expensive FOR ME" is a refusal; bare "its too expensive" is a haggle that
-    # belongs on the discount path, not a 24h blackout — deliberately NOT matched here.
+    # belongs on the discount path — deliberately NOT matched here.
     # `much` is excluded — "too much for me" is handled by the lookahead clause below so
     # it doesn't eat "too much for me to handle 😈".
     r"too (expensive|pricey) for me\b|too (rich|pricey) for my|"
@@ -415,7 +415,7 @@ _SPEND_REGRET_RE = re.compile(
     r"i can'?t (pay|tip)( (more|any ?more|for it|that))?|i cant (pay|tip)|"
     # A refusal is about the PRICE. "that's too much for me to handle 😈" and "you're too
     # much babe" are dirty talk — the lookahead is what separates them, and without it a
-    # man mid-scene got a 24h selling blackout.
+    # man mid-scene lost his offer.
     r"(that'?s|thats|that'?ll be|thatll be) too much(?! for me to (handle|take))"
     r"(?= ?(money|for me|for my|,|\.|!|$))|"
     r"too (much|expensive) for me right now|"
@@ -435,7 +435,7 @@ _SPEND_REGRET_RE = re.compile(
 
 def detect_spend_regret(text: str | None) -> bool:
     """He is signalling he is out of money / done spending. Over-inclusive by design.
-    A hit ⇒ unconditional 24h soft stop + COOLDOWN, never a discount. Distinct from a
+    A hit ⇒ no price on that turn, never a discount. Distinct from a
     bare haggle ("can you do $30"), which alone may reach the discount path.
 
     norm_text FIRST — `can'?t` never matched the curly apostrophe a phone keyboard
@@ -465,10 +465,9 @@ def detect_companion_intent(text: str | None) -> bool:
 #     "been up for 18 hours babe im exhausted"  -> cap = $18
 #     "i worked for 12 hours today"             -> cap = $12
 # And detect_stated_cap feeds _fan_pull(), which in qualify() is the ONE thing that lifts
-# `offers_paused_until` — the 24h pause the POVERTY BRAKE writes. So: he says "my wallet
-# is tapped out" at 14:00 (pause written, correctly), mentions at 14:20 that he's been up
-# for 18 hours, and the gate re-opens and prices him. The single worst thing this system
-# can do, reachable from a man saying he's tired.
+# `offers_paused_until` — the dispute pause. So: he threatens a
+# chargeback at 14:00 (pause written), mentions at 14:20 that he's been up for 18 hours,
+# and the gate re-opens and prices him.
 # `for` now requires a currency marker; the bare-number frames must name a cap explicitly.
 _STATED_CAP_RE = re.compile(
     r"(?:can you (?:do|make it)|could you do|would you do|how about|i can (?:do|pay|afford)|"
@@ -741,7 +740,7 @@ def may_discount(ctx: DiscountCtx) -> tuple[bool, str]:
     backwards (discounted fans later haggle LESS) — so we do NOT penalise a haggle;
     we gate on an ask and rate-limit the REINFORCER, not the price."""
     if ctx.spend_regret:
-        return False, "distress"           # a broke man is soft-stopped, never discounted
+        return False, "distress"           # a broke man is never discounted
     # 1. ASK REQUIRED — a voiced affordability objection (soft decline, stated cap, or a
     #    haggle line). No voiced objection ⇒ no cut; the answer is a PIVOT to a cheaper item.
     has_objection = bool(
@@ -844,13 +843,9 @@ def qualify(ctx: GateCtx, now: datetime) -> tuple[bool, str]:
     if ctx.status == STATUS_TAPPED:
         return False, "tapped"
     if ctx.offers_paused_until and ctx.offers_paused_until > now and not ctx.fan_pull:
-        # He said he's broke → we don't PUSH. But the "broke" line is real distress only
-        # ~85% of the time: measured, 11% of fans who say it still buy within 24h, 18%
-        # within 7d. The realness test is whether HE comes back PULLING — an explicit
-        # "send it" / content-ask / a named price. We never proactively re-offer during
-        # the pause, but if he initiates a buy himself, we honour it (that is not farming
-        # a broke man — that is a man telling us the "broke" wasn't final).
-        return False, "offers_paused"        # he said he's broke. Talk, don't sell.
+        # The pause after a bank dispute / "stop". HE may lift it — an explicit "send
+        # it" / content-ask / a named price — but we never re-offer first.
+        return False, "offers_paused"
 
     if not ctx.fan_spoke_last:
         return False, "we_spoke_last"        # never stack an offer on our own message

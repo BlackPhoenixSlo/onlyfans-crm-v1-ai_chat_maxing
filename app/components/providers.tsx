@@ -62,7 +62,8 @@ import { registerImageSW } from "@/lib/registerImageSW";
 // showing pre-regen "<name>/Whale" + old notes across reloads.
 // v3.4: evict persisted caches that may hold a poisoned, principal-agnostic
 // ["accounts"] full-registry list (see useAccounts.ts — fixed to key by user).
-const CACHE_BUSTER = "v3.4";
+// v3.5: evict old untagged slim ["of-user"] stubs persisted before _slim tagging.
+const CACHE_BUSTER = "v3.5";
 // Snapshot-level cap — if the user is inactive for this long, the whole
 // localStorage cache gets dropped. Bumped to 30d so a 2-week vacation
 // doesn't nuke everything; the per-query sliding window below handles

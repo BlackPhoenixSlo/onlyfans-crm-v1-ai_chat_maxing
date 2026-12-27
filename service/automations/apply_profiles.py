@@ -374,6 +374,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
         try:
             import relay_cache  # noqa: PLC0415 — lazy, optional in-process dep
             relay_cache.invalidate("list_chats", account_id)
+            relay_cache.invalidate("get_user", account_id)
         except Exception:
             log.debug("apply_profiles relay_cache invalidate skipped", exc_info=True)
 

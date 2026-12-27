@@ -20,7 +20,7 @@ import type { QueryClient } from "@tanstack/react-query";
 
 import { useScope } from "@/contexts/ScopeContext";
 import { useActiveAccounts } from "@/hooks/useAccounts";
-import { useDeferredMount } from "@/hooks/useDeferredMount";
+import { isSlimOFUser } from "@/hooks/useOFUser";
 import { useNotificationSettings } from "@/hooks/useNotificationSettings";
 import { chatTabName, openChatTab } from "@/lib/chatPopout";
 import { eventBus, type EventEnvelope } from "@/lib/events";
@@ -155,15 +155,20 @@ async function resolveUsernameId(
       const id = u?.id;
       if (!isValidFanId(id)) return null;
       resolvedIdByUsername.set(key, id);
-      qc.setQueryData(["of-user", accountId, id], (prev: { customNickname?: string | null } | undefined) => ({
-        id,
-        name: u.name,
-        username: u.username,
-        avatar: u.avatar ?? null,
-        // Preserve a previously-stitched team nickname so a notification
-        // resolve doesn't wipe what enrichWithUsers populated.
-        customNickname: prev?.customNickname ?? null,
-      }));
+      qc.setQueryData<Record<string, unknown> | undefined>(
+        ["of-user", accountId, id],
+        (prev) => ({
+          ...(prev && !isSlimOFUser(prev) ? prev : { _slim: true }),
+          id,
+          name: u.name,
+          username: u.username,
+          avatar: u.avatar ?? null,
+          // Preserve a previously-stitched team nickname so a notification
+          // resolve doesn't wipe what enrichWithUsers populated.
+          customNickname:
+            (prev as { customNickname?: string | null } | undefined)?.customNickname ?? null,
+        }),
+      );
       return id;
     } catch {
       return null;
@@ -312,7 +317,6 @@ function NotificationDeltaPoller() {
   const { accountId } = useScope();
   const active = useActiveAccounts();
   const { settings } = useNotificationSettings();
-  const ready = useDeferredMount(1_500);
   const qc = useQueryClient();
 
   const targetIds = useMemo<string[]>(
@@ -329,7 +333,6 @@ function NotificationDeltaPoller() {
   // popups must not make those go deaf. `enabled` gates the pings below
   // (toast + badge + OS), not the pipeline.
   useEffect(() => {
-    if (!ready) return;
     const off = eventBus.on("toasts", (env: EventEnvelope) => {
       const aid = env.__account_id;
       if (!aid || !targetIds.includes(aid)) return;
@@ -404,13 +407,18 @@ function NotificationDeltaPoller() {
         };
 
         if (user.id != null) {
-          qc.setQueryData(["of-user", aid, user.id], (prev: { customNickname?: string | null } | undefined) => ({
-            id: user.id,
-            name: user.name,
-            username: user.username,
-            avatar: user.avatar ?? null,
-            customNickname: prev?.customNickname ?? null,
-          }));
+          qc.setQueryData<Record<string, unknown> | undefined>(
+            ["of-user", aid, user.id],
+            (prev) => ({
+              ...(prev && !isSlimOFUser(prev) ? prev : { _slim: true }),
+              id: user.id,
+              name: user.name,
+              username: user.username,
+              avatar: user.avatar ?? null,
+              customNickname:
+                (prev as { customNickname?: string | null } | undefined)?.customNickname ?? null,
+            }),
+          );
         }
         const text = renderText(rawText, repl ?? (t.replacePairs as Record<string, string> | undefined));
         const createdMs = typeof t.createdAt === "string"
@@ -459,7 +467,7 @@ function NotificationDeltaPoller() {
       }
     });
     return off;
-  }, [qc, settings, ready, targetIds]);
+  }, [qc, settings, targetIds]);
 
   // SSE: inbound chat messages — OF's native `toasts` feed does NOT carry
   // DMs (those arrive on `api2_chat_message`, consumed by useInboxRealtime
@@ -471,7 +479,6 @@ function NotificationDeltaPoller() {
   useEffect(() => {
     // Same as the `toasts` handler: the mirror keeps running with the master
     // toggle off; only the pings below are gated.
-    if (!ready) return;
     const off = eventBus.on("api2_chat_message", (env: EventEnvelope) => {
       const target: ChatTarget | null = resolveChatTarget(
         env as unknown as Parameters<typeof resolveChatTarget>[0],
@@ -494,13 +501,18 @@ function NotificationDeltaPoller() {
         avatar: fromUser.avatar,
       };
       if (user.id != null) {
-        qc.setQueryData(["of-user", aid, user.id], (prev: { customNickname?: string | null } | undefined) => ({
-          id: user.id,
-          name: user.name,
-          username: user.username,
-          avatar: user.avatar ?? null,
-          customNickname: prev?.customNickname ?? null,
-        }));
+        qc.setQueryData<Record<string, unknown> | undefined>(
+          ["of-user", aid, user.id],
+          (prev) => ({
+            ...(prev && !isSlimOFUser(prev) ? prev : { _slim: true }),
+            id: user.id,
+            name: user.name,
+            username: user.username,
+            avatar: user.avatar ?? null,
+            customNickname:
+              (prev as { customNickname?: string | null } | undefined)?.customNickname ?? null,
+          }),
+        );
       }
 
       const rawText = (typeof msg.text === "string" ? msg.text : "").trim();
@@ -529,7 +541,7 @@ function NotificationDeltaPoller() {
       if (pinged) qc.invalidateQueries({ queryKey: ["notif-list", aid], exact: false });
     });
     return off;
-  }, [qc, settings, ready, targetIds]);
+  }, [qc, settings, targetIds]);
 
   // SSE: a PPV unlock. The ONLY money event with no push path of its own —
   // OF sends no purchase frame and no purchase toast (verified against the
@@ -547,7 +559,6 @@ function NotificationDeltaPoller() {
   // live ping and the eventual feed row collapse into ONE row instead of
   // showing the sale twice.
   useEffect(() => {
-    if (!ready) return;
     const off = eventBus.on("purchase_notified", (env: EventEnvelope) => {
       const aid = env.__account_id;
       if (!aid || !targetIds.includes(aid)) return;
@@ -598,7 +609,7 @@ function NotificationDeltaPoller() {
       if (pinged) qc.invalidateQueries({ queryKey: ["notif-list", aid], exact: false });
     });
     return off;
-  }, [qc, settings, ready, targetIds]);
+  }, [qc, settings, targetIds]);
 
   // Request OS permission lazily once the user has flipped osPing on.
   useEffect(() => {

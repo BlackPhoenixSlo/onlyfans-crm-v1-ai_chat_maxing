@@ -1112,17 +1112,11 @@ async def _candidates(account_id: str, client, payload: dict, *,
 @register("send_welcome")
 async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     payload = payload or {}
-    _wv = (await load_voice_blocks(account_id)).voice
     dry_run = bool_knob(payload, "dry_run", False)
     with_image = bool_knob(payload, "with_image", True)
     limit = int(payload.get("limit") or _DEFAULT_NOTIF_LIMIT)
     max_welcomes = int(payload.get("max_welcomes") or _DEFAULT_MAX_WELCOMES)
 
-    cfg = await _load_ai_config(account_id)
-    strip_emoji_on = await load_strip_emojis(account_id)  # account-wide emoji strip
-    model = await resolve_model(account_id, "welcome", payload.get("model"))
-    typing_wpm = await load_typing_wpm(account_id)       # per-bubble "typing" pacing
-    typing_on = await load_typing_indicator(account_id)  # live "...is typing" frames
     restyle = bool_knob(payload, "restyle", True)         # AI-restyle the activity bubble
     # Bubble 2 says only the day / time of day / location — no activity.
     #
@@ -1238,18 +1232,6 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
 
     client = await asyncio.to_thread(ax._make_client, account_id)
 
-    # Time-of-day vault image. Deterministic per hour, identical for every fan this
-    # tick, so resolve ONCE — not per fan. Skipped on dry runs. Prefer the account's
-    # configured per-slot image id (time_images); fall back to the legacy folder
-    # picker when no slot id is set.
-    hour = _model_hour(_clock_hours(cfg))
-    bot_media_id: int | None = None
-    if with_image and not dry_run:
-        bot_media_id = _slot_image_id(cfg, hour)
-        if bot_media_id is None:
-            bot_media_id = await asyncio.to_thread(
-                _bot_folder_media_id, client, hour, await denied_ids(account_id))
-
     cands = await _candidates(account_id, client, payload, limit=limit)
     new_subs = cands.new_subs
     new_total = len(new_subs)
@@ -1264,73 +1246,93 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
 
     t = _Tally()
 
-    # Fans who already texted us get a FRESH per-fan restyle (never the cached
-    # slot line); everyone else shares one cached rewrite per slot.
-    texted_ids: set[int] = set()
-    if restyle and new_subs:
-        texted_ids = await _fans_with_inbound(account_id, [s["id"] for s in new_subs])
+    if new_subs:
+        _wv = (await load_voice_blocks(account_id)).voice
+        cfg = await _load_ai_config(account_id)
+        strip_emoji_on = await load_strip_emojis(account_id)  # account-wide emoji strip
+        model = await resolve_model(account_id, "welcome", payload.get("model"))
+        typing_wpm = await load_typing_wpm(account_id)       # per-bubble "typing" pacing
+        typing_on = await load_typing_indicator(account_id)  # live "...is typing" frames
 
-    # The per-slot restyle is ONE paid call shared by every fan in the run — a
-    # contract that "check the cache, else call the LLM" only keeps while the
-    # fans are serial. Concurrently, six cache MISSES race and six calls are paid
-    # for one line. This lock makes the miss path one-at-a-time so the first call
-    # populates the cache and the rest read it, exactly as today. The per-fan
-    # FRESH path (a fan who already texted us) deliberately does not take it —
-    # it has nothing to share, so serialising it would only cost latency.
-    restyle_lock = asyncio.Lock()
+        # Time-of-day vault image. Deterministic per hour, identical for every fan this
+        # tick, so resolve ONCE — not per fan. Skipped on dry runs and empty ticks.
+        # Prefer the account's configured per-slot image id (time_images); fall back to
+        # the legacy folder picker when no slot id is set.
+        hour = _model_hour(_clock_hours(cfg))
+        bot_media_id: int | None = None
+        if with_image and not dry_run:
+            bot_media_id = _slot_image_id(cfg, hour)
+            if bot_media_id is None:
+                bot_media_id = await asyncio.to_thread(
+                    _bot_folder_media_id, client, hour, await denied_ids(account_id))
 
-    # Everything above, frozen and handed to each fan's coroutine (see _RunCtx).
-    ctx = _RunCtx(
-        account_id=account_id, voice=_wv, cfg=MappingProxyType(cfg), hour=hour,
-        client=client, bot_media_id=bot_media_id, tally=t,
-        texted_ids=frozenset(texted_ids), restyle_lock=restyle_lock,
-        dry_run=dry_run, restyle=restyle, time_only=time_only,
-        skip_time_bubble=skip_time_bubble, question=question, gif_id=gif_id,
-        follow_back=follow_back, follow_back_gate=follow_back_gate,
-        paced=paced, stop_on_reply=stop_on_reply, early_mark=early_mark,
-        pace_open_quiet=pace_open_quiet, pace_gap_quiet=pace_gap_quiet,
-        model=model, typing_wpm=typing_wpm, typing_on=typing_on,
-        strip_emoji_on=strip_emoji_on)
+        # Fans who already texted us get a FRESH per-fan restyle (never the cached
+        # slot line); everyone else shares one cached rewrite per slot.
+        texted_ids: set[int] = set()
+        if restyle:
+            texted_ids = await _fans_with_inbound(account_id, [s["id"] for s in new_subs])
 
-    if not paced:
-        # TODAY'S SHAPE, byte-identical: one fan at a time, no jitter, no budget,
-        # no gather. The run pins its executor slot for the SUM of its bursts —
-        # deliberately not repaired here, because repairing it would move timing
-        # on every account with every flag off.
-        for sub in new_subs:
-            await _welcome_one(ctx, sub)
-    else:
-        # ── The concurrent shape (§A3). Several fans at once turns an hour of
-        # pinned slot back into minutes without adding a new concurrency class:
-        # OF/Fansly clients are already shared across concurrent `to_thread`
-        # sends today (client_pool pins one client per account, curl_cffi keeps
-        # a handle PER THREAD, and of_client keeps every per-request value in
-        # locals for exactly this reason). The pool is `_run_pool.run_paced`;
-        # what is welcome-specific is the worker, the start jitter (its own
-        # seeded stream, so it cannot shift the burst's own draws) and what a
-        # deferred fan means — no `welcome_sent` claim, so the next tick
-        # re-serves him off the same feed.
-        pool = await run_paced(
-            new_subs, lambda sub: _welcome_one(ctx, sub),
-            concurrency=_PACE_CONCURRENCY, wall_budget_s=_RUN_WALL_BUDGET_S,
-            started_at=run_started, clock=time.monotonic,
-            jitter_for=lambda sub: Random(
-                f"wstart:{account_id}:{sub['id']}").uniform(*_PACE_START_JITTER_S))
-        t.deferred_budget = pool.deferred
-        if pool.deferred:
-            log.warning("send_welcome wall budget spent account=%s — deferring "
-                        "%d fan(s) to the next tick", account_id, pool.deferred)
-        for exc in pool.errors:
-            # ⚠️ DELIBERATELY DIFFERENT FROM THE SERIAL PATH: there, a per-fan
-            # crash propagates out of run() and the executor requeues the job.
-            # Here it is counted and the run still finalises `ok` — one fan's
-            # escape must never kill five other bursts mid-flight (§A3), and the
-            # requeue is worth little now that `welcome_sent` is claimed at
-            # bubble 0: the next scheduled tick re-serves the crashed fan either
-            # way. `errors` is the signal.
-            t.errors += 1
-            log.warning("send_welcome paced fan failed account=%s",
-                        account_id, exc_info=exc)
+        # The per-slot restyle is ONE paid call shared by every fan in the run — a
+        # contract that "check the cache, else call the LLM" only keeps while the
+        # fans are serial. Concurrently, six cache MISSES race and six calls are paid
+        # for one line. This lock makes the miss path one-at-a-time so the first call
+        # populates the cache and the rest read it, exactly as today. The per-fan
+        # FRESH path (a fan who already texted us) deliberately does not take it —
+        # it has nothing to share, so serialising it would only cost latency.
+        restyle_lock = asyncio.Lock()
+
+        # Everything above, frozen and handed to each fan's coroutine (see _RunCtx).
+        ctx = _RunCtx(
+            account_id=account_id, voice=_wv, cfg=MappingProxyType(cfg), hour=hour,
+            client=client, bot_media_id=bot_media_id, tally=t,
+            texted_ids=frozenset(texted_ids), restyle_lock=restyle_lock,
+            dry_run=dry_run, restyle=restyle, time_only=time_only,
+            skip_time_bubble=skip_time_bubble, question=question, gif_id=gif_id,
+            follow_back=follow_back, follow_back_gate=follow_back_gate,
+            paced=paced, stop_on_reply=stop_on_reply, early_mark=early_mark,
+            pace_open_quiet=pace_open_quiet, pace_gap_quiet=pace_gap_quiet,
+            model=model, typing_wpm=typing_wpm, typing_on=typing_on,
+            strip_emoji_on=strip_emoji_on)
+
+        if not paced:
+            # TODAY'S SHAPE, byte-identical: one fan at a time, no jitter, no budget,
+            # no gather. The run pins its executor slot for the SUM of its bursts —
+            # deliberately not repaired here, because repairing it would move timing
+            # on every account with every flag off.
+            for sub in new_subs:
+                await _welcome_one(ctx, sub)
+        else:
+            # ── The concurrent shape (§A3). Several fans at once turns an hour of
+            # pinned slot back into minutes without adding a new concurrency class:
+            # OF/Fansly clients are already shared across concurrent `to_thread`
+            # sends today (client_pool pins one client per account, curl_cffi keeps
+            # a handle PER THREAD, and of_client keeps every per-request value in
+            # locals for exactly this reason). The pool is `_run_pool.run_paced`;
+            # what is welcome-specific is the worker, the start jitter (its own
+            # seeded stream, so it cannot shift the burst's own draws) and what a
+            # deferred fan means — no `welcome_sent` claim, so the next tick
+            # re-serves him off the same feed.
+            pool = await run_paced(
+                new_subs, lambda sub: _welcome_one(ctx, sub),
+                concurrency=_PACE_CONCURRENCY, wall_budget_s=_RUN_WALL_BUDGET_S,
+                started_at=run_started, clock=time.monotonic,
+                jitter_for=lambda sub: Random(
+                    f"wstart:{account_id}:{sub['id']}").uniform(*_PACE_START_JITTER_S))
+            t.deferred_budget = pool.deferred
+            if pool.deferred:
+                log.warning("send_welcome wall budget spent account=%s — deferring "
+                            "%d fan(s) to the next tick", account_id, pool.deferred)
+            for exc in pool.errors:
+                # ⚠️ DELIBERATELY DIFFERENT FROM THE SERIAL PATH: there, a per-fan
+                # crash propagates out of run() and the executor requeues the job.
+                # Here it is counted and the run still finalises `ok` — one fan's
+                # escape must never kill five other bursts mid-flight (§A3), and the
+                # requeue is worth little now that `welcome_sent` is claimed at
+                # bubble 0: the next scheduled tick re-serves the crashed fan either
+                # way. `errors` is the signal.
+                t.errors += 1
+                log.warning("send_welcome paced fan failed account=%s",
+                            account_id, exc_info=exc)
 
     return {
         "subscribers_seen": cands.seen,

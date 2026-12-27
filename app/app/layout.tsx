@@ -9,6 +9,7 @@ import { ImpersonationBanner } from "@/components/ImpersonationBanner";
 import { NotificationToaster } from "@/components/NotificationToaster";
 import { MoneyRail } from "@/components/MoneyRail";
 import { AssistantWidget } from "@/components/assistant/AssistantWidget";
+import { CHUNK_ERROR_BOOT_SCRIPT } from "@/lib/chunkReload";
 
 import "./globals.css";
 
@@ -105,30 +106,6 @@ const PINCH_BLOCK_BOOT_SCRIPT = `
   document.addEventListener('gesturestart',  block, { passive: false });
   document.addEventListener('gesturechange', block, { passive: false });
   document.addEventListener('gestureend',    block, { passive: false });
-})();
-`;
-
-// Stale-chunk recovery. Must be an inline script (not a React component)
-// because the chunk that most often goes stale after a Turbopack restart
-// is the layout chunk itself — if the React tree can't boot, a component-
-// based handler never registers its listener and the tab just sits blank
-// until the user manually reloads. This script runs while HTML parses,
-// before any chunk is requested, so it survives a missing layout chunk.
-//
-// Same guard semantics as before: ≤3 reloads per session, 60s cooldown,
-// bail if sessionStorage is blocked (better a blank tab than a 1000 req/s
-// reload loop).
-const CHUNK_ERROR_BOOT_SCRIPT = `
-(function(){
-  var GUARD='chatterly:chunk-reload-attempted',COUNT='chatterly:chunk-reload-count',MAX=3,COOL=60000;
-  function stale(e){if(!e)return false;if(e.name==='ChunkLoadError')return true;var m=e.message||'';
-    return m.indexOf('Loading chunk')>=0||m.indexOf('Failed to fetch dynamically imported module')>=0||m.indexOf('error loading dynamically imported module')>=0;}
-  function reload(){try{var s=sessionStorage.getItem(GUARD);if(s&&Date.now()-Number(s)<COOL)return;
-    var c=Number(sessionStorage.getItem(COUNT)||'0');if(c>=MAX){console.warn('[chunk-reloader] reload cap reached');return;}
-    sessionStorage.setItem(GUARD,String(Date.now()));sessionStorage.setItem(COUNT,String(c+1));}catch(_){return;}
-    location.reload();}
-  addEventListener('error',function(ev){if(stale(ev.error)||stale({message:ev.message}))reload();});
-  addEventListener('unhandledrejection',function(ev){if(stale(ev.reason))reload();});
 })();
 `;
 

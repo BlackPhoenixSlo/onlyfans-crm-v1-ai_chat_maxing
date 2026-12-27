@@ -35,12 +35,13 @@ from contextvars import ContextVar
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
+from typing import Mapping, NamedTuple
 
 log = logging.getLogger("of-relay.auth")
 
 from fastapi import APIRouter, Body, HTTPException, Request, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy import delete, func, select, true, union_all, update
 from sqlalchemy.exc import IntegrityError
 
 from db.engine import get_session
@@ -276,6 +277,15 @@ def allow_anonymous_account_access() -> bool:
         in ("1", "true", "yes", "on")
 
 
+def assert_principal() -> frozenset[str] | None:
+    """401 unless a User/Chatter principal is present or anonymous access is
+    allowed. Returns the principal's account_ids (None = anonymous allowed)."""
+    ids = _actor_account_ids()
+    if ids is None and not allow_anonymous_account_access():
+        raise HTTPException(status_code=401, detail="sign in required")
+    return ids
+
+
 def assert_account_owned(account_id: str | None) -> None:
     """Raise 403 if the current principal doesn't own this account_id, and 401
     if there is no principal at all.
@@ -301,11 +311,9 @@ def assert_account_owned(account_id: str | None) -> None:
     """
     if not account_id:
         return
-    ids = _actor_account_ids()
+    ids = assert_principal()
     if ids is None:
-        if allow_anonymous_account_access():
-            return
-        raise HTTPException(status_code=401, detail="sign in required")
+        return
     if account_id not in ids:
         raise HTTPException(status_code=403, detail="not your account")
 
@@ -596,20 +604,21 @@ async def _load_user_and_accounts(s, user_id: str) -> tuple[str, str, datetime, 
     regular owner and 403'd a rules DELETE for the live master on 2026-08-19).
     Recomputed each request so permission/revocation changes stay instant.
     """
-    rows = (await s.execute(
-        select(
-            User.id,
-            User.username,
-            User.last_seen_at,
-            User.is_admin,
-            UserAccount.account_id,
-        )
-        .outerjoin(
-            UserAccount,
-            or_(User.is_admin.is_(True), UserAccount.user_id == User.id),
-        )
+    cols = (User.id, User.username, User.last_seen_at, User.is_admin, UserAccount.account_id)
+    # Two UNION ALL arms, not one OR'd join: an `is_admin OR user_id = ...` ON
+    # clause can't use the user_accounts PK, so SQLite scanned the whole table
+    # for every owner request. The admin arm only scans for an admin row.
+    own = (
+        select(*cols)
+        .outerjoin(UserAccount, UserAccount.user_id == User.id)
         .where(User.id == user_id)
-    )).all()
+    )
+    every = (
+        select(*cols)
+        .join(UserAccount, true())
+        .where(User.id == user_id, User.is_admin.is_(True))
+    )
+    rows = (await s.execute(union_all(own, every))).all()
     if not rows:
         return None
     uid, username, last_seen_at, is_admin_raw, _ = rows[0]
@@ -623,6 +632,62 @@ async def _load_user_and_accounts(s, user_id: str) -> tuple[str, str, datetime, 
     return uid, username, last_seen_at, is_admin, account_ids
 
 
+class SessionLookup(NamedTuple):
+    """What the session cookies resolve to right now."""
+    user: AuthedUser | None = None
+    impersonation: Impersonation | None = None
+    expired: bool = False
+    clear_impersonate: bool = False
+    # Set when the cookie owner's `last_seen_at` is due a bump.
+    stale_user_id: str | None = None
+
+
+async def lookup_session(cookies: Mapping[str, str]) -> SessionLookup:
+    """Validate the session (+ impersonation) cookies against the DB. Read
+    only. Shared by the HTTP middleware and the event streams: a websocket
+    never passes through HTTP middleware."""
+    user_id = _parse_cookie(cookies.get(COOKIE_NAME) or "")
+    if not user_id:
+        return SessionLookup()
+    async with get_session() as s:
+        loaded = await _load_user_and_accounts(s, user_id)
+        if loaded is None:
+            return SessionLookup()
+        uid, uname, last_seen_at, is_admin, account_ids = loaded
+        now = datetime.utcnow()
+        age = (now - last_seen_at).total_seconds()
+        if age > SESSION_INACTIVITY_SECONDS:
+            return SessionLookup(expired=True)
+        found = SessionLookup(
+            user=AuthedUser(uid, uname, account_ids, is_admin),
+            stale_user_id=uid if age > 300 else None,
+        )
+
+        imp_cookie = cookies.get(IMPERSONATE_COOKIE_NAME)
+        if not imp_cookie:
+            return found
+        parsed = _parse_impersonate_cookie(imp_cookie)
+        if parsed is None:
+            return found._replace(clear_impersonate=True)
+        imp_uid, founder_uid, issued = parsed
+        age_imp = int(now.timestamp()) - issued
+        if age_imp > IMPERSONATE_TTL_SECONDS or founder_uid != uid:
+            return found._replace(clear_impersonate=True)
+        imp_loaded = await _load_user_and_accounts(s, imp_uid)
+        if imp_loaded is None:
+            return found._replace(clear_impersonate=True)
+        i_uid, i_uname, _i_seen, i_admin, i_accts = imp_loaded
+        return found._replace(
+            user=AuthedUser(i_uid, i_uname, i_accts, i_admin),
+            impersonation=Impersonation(
+                real_user_id=uid,
+                real_username=uname,
+                impersonated_user_id=i_uid,
+                impersonated_username=i_uname,
+            ),
+        )
+
+
 async def session_middleware(request: Request, call_next):
     """Read the session cookie, load the user + their account_ids, stash
     on the ContextVar, then call the route. Idle-too-long users get their
@@ -633,65 +698,22 @@ async def session_middleware(request: Request, call_next):
     requests reach this layer. /auth/* endpoints are exempt from the
     share-token gate via the existing allowlist below.
     """
-    cookie = request.cookies.get(COOKIE_NAME)
-    expired = False
-    clear_impersonate = False
-    if cookie:
-        user_id = _parse_cookie(cookie)
-        if user_id:
+    found = await lookup_session(request.cookies)
+    if found.stale_user_id:
+        # A cosmetic activity stamp must NEVER fail the request it rides on.
+        # Swallowing lock timeouts breaks the retry storm that surfaced as
+        # 500s on 2026-08-21 when a busy writer held the 30 s busy_timeout.
+        try:
             async with get_session() as s:
-                loaded = await _load_user_and_accounts(s, user_id)
-                if loaded is not None:
-                    uid, uname, last_seen_at, is_admin, account_ids = loaded
-                    now = datetime.utcnow()
-                    age = (now - last_seen_at).total_seconds()
-                    if age > SESSION_INACTIVITY_SECONDS:
-                        expired = True
-                    else:
-                        if age > 300:
-                            # A cosmetic activity stamp must NEVER fail the
-                            # request it rides on. Its own session avoids
-                            # poisoning `s` (impersonation still reads on it),
-                            # and swallowing lock timeouts breaks the retry
-                            # storm that surfaced as 500s on 2026-08-21 when
-                            # a busy writer held the 30 s busy_timeout.
-                            try:
-                                async with get_session() as s2:
-                                    await s2.execute(update(User).where(
-                                        User.id == user_id
-                                    ).values(last_seen_at=now))
-                            except Exception:
-                                log.debug("last_seen_at bump skipped "
-                                          "(non-fatal)", exc_info=True)
-                        _request_user.set(
-                            AuthedUser(uid, uname, account_ids, is_admin)
-                        )
-
-                        imp_cookie = request.cookies.get(IMPERSONATE_COOKIE_NAME)
-                        if imp_cookie:
-                            parsed = _parse_impersonate_cookie(imp_cookie)
-                            if parsed is None:
-                                clear_impersonate = True
-                            else:
-                                imp_uid, founder_uid, issued = parsed
-                                age_imp = int(now.timestamp()) - issued
-                                if age_imp > IMPERSONATE_TTL_SECONDS or founder_uid != uid:
-                                    clear_impersonate = True
-                                else:
-                                    imp_loaded = await _load_user_and_accounts(s, imp_uid)
-                                    if imp_loaded is None:
-                                        clear_impersonate = True
-                                    else:
-                                        i_uid, i_uname, _i_seen, i_admin, i_accts = imp_loaded
-                                        _request_user.set(AuthedUser(
-                                            i_uid, i_uname, i_accts, i_admin,
-                                        ))
-                                        _impersonation.set(Impersonation(
-                                            real_user_id=uid,
-                                            real_username=uname,
-                                            impersonated_user_id=i_uid,
-                                            impersonated_username=i_uname,
-                                        ))
+                await s.execute(update(User).where(
+                    User.id == found.stale_user_id
+                ).values(last_seen_at=datetime.utcnow()))
+        except Exception:
+            log.debug("last_seen_at bump skipped (non-fatal)", exc_info=True)
+    if found.user is not None:
+        _request_user.set(found.user)
+    if found.impersonation is not None:
+        _impersonation.set(found.impersonation)
 
     # Impersonation is READ-ONLY. Any mutation while a valid impersonate
     # cookie is in effect is rejected, except the exit endpoint (DELETE
@@ -711,9 +733,9 @@ async def session_middleware(request: Request, call_next):
             )
 
     response = await call_next(request)
-    if expired:
+    if found.expired:
         _clear_session_cookie(response)
-    if clear_impersonate:
+    if found.clear_impersonate:
         _clear_impersonate_cookie(response)
     return response
 

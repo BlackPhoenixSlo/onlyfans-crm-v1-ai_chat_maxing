@@ -345,6 +345,7 @@ function ModelAvatar({ src, alt }: { src: string; alt: string }) {
   return (
     // eslint-disable-next-line @next/next/no-img-element
     <img
+      key={src}
       src={src}
       alt={alt}
       className="w-10 h-10 rounded-full object-cover shrink-0 bg-bg-elev-1"

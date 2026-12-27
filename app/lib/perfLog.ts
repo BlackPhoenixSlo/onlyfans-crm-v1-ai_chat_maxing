@@ -341,7 +341,7 @@ const INGEST_URL = "/admin/perflog/ingest";
 const FLUSH_INTERVAL_MS = 10_000;
 const FLUSH_MAX = 50;
 const pendingForIngest: PerfEvent[] = [];
-let flushTimer: ReturnType<typeof setInterval> | null = null;
+let flushTimer: ReturnType<typeof setTimeout> | null = null;
 let ingestDisabled =
   typeof window !== "undefined" &&
   Boolean((window as Window & { __perfLogNoIngest?: boolean }).__perfLogNoIngest);
@@ -361,7 +361,23 @@ function buildIngestBody(events: PerfEvent[]): string {
   });
 }
 
+function clearFlushTimer(): void {
+  if (flushTimer != null) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+}
+
+function scheduleFlush(): void {
+  if (flushTimer != null || ingestDisabled || pendingForIngest.length === 0) return;
+  flushTimer = setTimeout(() => {
+    flushTimer = null;
+    flushNow(false);
+  }, FLUSH_INTERVAL_MS);
+}
+
 function flushNow(useBeacon = false): void {
+  clearFlushTimer();
   if (ingestDisabled) {
     pendingForIngest.length = 0;
     return;
@@ -398,6 +414,8 @@ function queueForIngest(evt: PerfEvent): void {
     // Don't block emit() on the flush — schedule on a microtask so the
     // caller's synchronous control flow returns first.
     queueMicrotask(() => flushNow(false));
+  } else {
+    scheduleFlush();
   }
 }
 
@@ -470,13 +488,6 @@ if (typeof window !== "undefined" && TAB_CTX.tabId !== "ssr") {
       ...navMeta,
     },
   });
-
-  // Periodic flush. Idle tabs still ship pending events on the timer so
-  // a chatter who leaves the tab open all day doesn't lose the last
-  // batch when their laptop sleeps and never sends a pagehide.
-  if (flushTimer == null) {
-    flushTimer = setInterval(() => flushNow(false), FLUSH_INTERVAL_MS);
-  }
 
   // pagehide is the reliable unload signal (fires even on back/forward-
   // cache evict where unload doesn't). visibilitychange catches tab

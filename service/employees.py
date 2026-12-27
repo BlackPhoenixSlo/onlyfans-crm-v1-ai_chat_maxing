@@ -357,7 +357,7 @@ async def list_employee_actions(
                     "action": a.action,
                     "target_type": a.target_type,
                     "target_id": a.target_id,
-                    "payload": _safe_loads(a.payload_json),
+                    "payload": _audit_payload(a),
                     "at": a.at.isoformat() if a.at else None,
                 }
                 for a in rows
@@ -506,7 +506,7 @@ async def list_audit(
                     "action": a.action,
                     "target_type": a.target_type,
                     "target_id": a.target_id,
-                    "payload": _safe_loads(a.payload_json),
+                    "payload": _audit_payload(a),
                     "at": a.at.isoformat() if a.at else None,
                 }
                 for a in rows
@@ -555,21 +555,38 @@ async def resolve_outbound_employee_id(
     Used by the chat-send, mass-send, and queue-create handlers — anywhere
     a write needs `sent_by_employee_id` and the audit-middleware path
     isn't the writer (those handlers explicitly persist a `messages` row
-    via service/attribution.py).
+    via service/attribution.py) — and by `audit_middleware` itself. A send
+    and its `actions` row share one lookup when both pass the same
+    account_id; handlers pass the resolved account and audit the raw
+    header/query, so they can resolve separately when those differ.
 
     Resolution order:
       1. `X-Employee-Id` header — owner UI picks an employee from the
-         roster and sends it on every relay call.
+         roster and sends it on every relay call. Must be the owner's own
+         employee (any employee for an admin); otherwise None.
       2. Chatter session — header is empty (chatters don't pick); look
          up or lazy-create the per-(chatter, account_owner) mirror
          Employee. Header from a chatter client is dropped (logged once)
          to keep audit attribution single-sourced.
       3. None — caller falls through to its Automation fallback.
+
+    Memoized per request and account_id (None included), so the handler and
+    the audit post-block share one lookup and one rejection warning.
     """
+    memo = getattr(request.state, "_outbound_emp_memo", None)
+    if memo is None:
+        memo = request.state._outbound_emp_memo = {}
+    if account_id not in memo:
+        memo[account_id] = await _resolve_outbound_employee_id_uncached(request, account_id)
+    return memo[account_id]
+
+
+async def _resolve_outbound_employee_id_uncached(
+    request: Request,
+    account_id: str | None,
+) -> int | None:
     emp_id_raw = request.headers.get("x-employee-id")
     user = get_request_user()
-    # Owner session: trust the header (the audit middleware re-validates
-    # ownership before writing to `actions`; we mirror that gate here).
     if user is not None and emp_id_raw and emp_id_raw.isdigit():
         emp_id = int(emp_id_raw)
         async with get_session() as s:
@@ -578,31 +595,30 @@ async def resolve_outbound_employee_id(
         # legitimate — let them attribute a send to ANY existing employee
         # (mirrors the is_admin scoping bypass at employees.py:118/472).
         # A non-admin owner may only attribute to their OWN employees.
-        resolved = emp_id if (owned is not None and (owned.user_id == user.id or user.is_admin)) else None
-        if resolved is not None:
-            _st = getattr(request, "state", None)
-            if _st is not None:
-                _st._nsq_resolved_emp = (account_id, resolved)
-        return resolved
-    # Chatter session: ignore the header (defensive), resolve mirror.
+        # Stops friend A from writing sends/actions under friend B's employee.
+        if owned is not None and (owned.user_id == user.id or user.is_admin):
+            return emp_id
+        url = getattr(request, "url", None)
+        log.warning(
+            "x-employee-id=%s rejected: not owned by user=%s (path=%s)",
+            emp_id, user.id, getattr(url, "path", "?"),
+        )
+        return None
+    # Chatter session: ignore the header (defensive), resolve mirror. The
+    # User cookie takes precedence when both are present.
     if user is None:
         from chatters import get_request_chatter as _grc
         chatter = _grc()
         if chatter is not None:
             if emp_id_raw:
                 _warn_chatter_header_ignored_once()
-            resolved = await resolve_chatter_employee_id(
+            return await resolve_chatter_employee_id(
                 chatter_id=chatter.id,
                 owner_user_ids=chatter.owner_user_ids,
                 account_id=account_id,
                 display_name=chatter.display_name or chatter.username,
                 color=chatter.color,
             )
-            if resolved is not None:
-                _st = getattr(request, "state", None)
-                if _st is not None:
-                    _st._nsq_resolved_emp = (account_id, resolved)
-            return resolved
     # Unauthed (internal curl / cron) — caller's Automation fallback wins.
     if emp_id_raw and emp_id_raw.isdigit():
         return int(emp_id_raw)
@@ -793,6 +809,11 @@ _AUDIT_SKIP_PREFIXES = (
 # handled by the static-UI mount which only serves GET anyway.
 
 
+# Master-only, and the row lands on whatever account the master had selected,
+# where that account's owner can read it.
+_WEBHOOKS_PATH = "/admin/webhooks"
+
+
 async def audit_middleware(request: Request, call_next):
     """FastAPI HTTP middleware. Wraps every request so:
       • if method is mutating (POST / PATCH / PUT / DELETE) and the
@@ -839,59 +860,11 @@ async def audit_middleware(request: Request, call_next):
 
     if should_audit and 200 <= response.status_code < 300:
         try:
-            emp_id_raw = request.headers.get("x-employee-id")
-            emp_id: int | None = None
-            if emp_id_raw and emp_id_raw.isdigit():
-                emp_id = int(emp_id_raw)
             account_id = (
                 request.headers.get("x-account-id")
                 or request.query_params.get("account_id")
             )
-            _st = getattr(request, "state", None)
-            _cached_emp = getattr(_st, "_nsq_resolved_emp", None) if _st is not None else None
-            if _cached_emp is not None and _cached_emp[0] == account_id and _cached_emp[1] is not None:
-                emp_id = _cached_emp[1]
-            else:
-                user = get_request_user()
-                # Chatter principal: the X-Employee-Id header is meaningless
-                # (the chatter doesn't pick from /admin/employees and we want
-                # one canonical per-owner mirror Employee anyway). Drop it
-                # outright, then auto-resolve (chatter, account.owner_id) →
-                # Employee, materialising the row on first hit. The User
-                # cookie takes precedence — if a founder happens to be both
-                # owner-signed-in AND chatter-signed-in (testing on the same
-                # browser), the request still attributes to their User-owned
-                # Employee via the existing spoof guard below.
-                if user is None:
-                    from chatters import get_request_chatter as _grc
-                    chatter = _grc()
-                    if chatter is not None:
-                        if emp_id is not None:
-                            _warn_chatter_header_ignored_once()
-                            emp_id = None
-                        emp_id = await resolve_chatter_employee_id(
-                            chatter_id=chatter.id,
-                            owner_user_ids=chatter.owner_user_ids,
-                            account_id=account_id,
-                            display_name=chatter.display_name or chatter.username,
-                            color=chatter.color,
-                        )
-                # Cross-user spoof guard: if a signed-in friend passes an
-                # X-Employee-Id, the chatter MUST belong to them. Otherwise
-                # drop the attribution to NULL (or Automation downstream for
-                # /api/of/* paths). Stops friend A from writing actions under
-                # friend B's chatter.
-                if emp_id is not None and user is not None:
-                    async with get_session() as _vs:
-                        owned = await _vs.get(Employee, emp_id)
-                    # Admins/master may act as ANY existing employee (full-registry
-                    # scope); a non-admin friend may only use their own employees.
-                    if owned is None or (owned.user_id != user.id and not user.is_admin):
-                        log.warning(
-                            "x-employee-id=%s rejected: not owned by user=%s (path=%s)",
-                            emp_id, user.id, path,
-                        )
-                        emp_id = None
+            emp_id = await resolve_outbound_employee_id(request, account_id)
             # Header-less fallback for OF proxy paths only. When no human
             # pressed send (mass-message, scheduled jobs, automation that
             # happens to round-trip through HTTP), we attribute to the
@@ -916,7 +889,11 @@ async def audit_middleware(request: Request, call_next):
                 employee_id=emp_id,
                 account_id=account_id,
                 action=f"{method} {path}",
-                payload_json=binary_payload_snapshot if binary_payload_snapshot is not None else _safe_snapshot(body_bytes),
+                payload_json=(
+                    None if path.rstrip("/") == _WEBHOOKS_PATH
+                    else binary_payload_snapshot if binary_payload_snapshot is not None
+                    else _safe_snapshot(body_bytes)
+                ),
                 target_type=None,
                 target_id=_extract_target_id(path),
             )
@@ -979,6 +956,15 @@ def _extract_target_id(path: str) -> str | None:
                 "proxies", "sessions"}:
         return None
     return last
+
+
+def _audit_payload(a: Action) -> Any:
+    """Rows written before webhook bodies were left out still hold the URL."""
+    user = get_request_user()
+    if (user is not None and not user.is_admin
+            and a.action.rstrip("/").endswith(f" {_WEBHOOKS_PATH}")):
+        return None
+    return _safe_loads(a.payload_json)
 
 
 def _safe_loads(s: str | None) -> Any:

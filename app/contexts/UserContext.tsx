@@ -28,6 +28,7 @@ import {
 import { useQueryClient } from "@tanstack/react-query";
 
 import { clearAuthSnapshot, readAuthSnapshot, writeAuthSnapshot } from "@/lib/authSnapshot";
+import { CHUNK_RELOAD_COUNT_KEY, CHUNK_RELOAD_GUARD_KEY } from "@/lib/chunkReload";
 
 // localStorage / sessionStorage keys to PRESERVE across identity switches.
 // Anything else under the `chatterly:` or `chatterly-` prefix is wiped on
@@ -42,8 +43,8 @@ import { clearAuthSnapshot, readAuthSnapshot, writeAuthSnapshot } from "@/lib/au
 const IDENTITY_PRESERVE_KEYS = new Set<string>([
   "chatterly:theme",                            // UI preference
   "chatterly:share_token",                      // share-link gate
-  "chatterly:chunk-reload-attempted",           // chunk-load retry guard
-  "chatterly:chunk-reload-count",
+  CHUNK_RELOAD_GUARD_KEY,                       // chunk-load retry guard
+  CHUNK_RELOAD_COUNT_KEY,
   "chatterly:lockedText-default-changed-seen",  // one-time notice
   "chatterly:emoji_recents",                    // UI preference
   "chatterly:chat-sort-mode",                   // UI preference

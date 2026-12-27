@@ -16,12 +16,29 @@ import { useMutation, useQueryClient, type InfiniteData } from "@tanstack/react-
 
 import { Button } from "@/components/ui/primitives";
 import { PostCard } from "@/components/messages/PostCard";
-import EditPostModal from "@/components/messages/EditPostModal";
-import { PostComposer } from "@/components/compose/PostComposer";
 import { useActiveAccounts } from "@/hooks/useAccounts";
-import { useMyFeed, type FeedMediaType, type OFPost } from "@/hooks/usePosts";
+import { myFeedQueryKey, useMyFeed, type FeedMediaType, type OFPost } from "@/hooks/usePosts";
+import { createLazyOverlay } from "@/lib/lazyOverlay";
 import { relay } from "@/lib/relay";
 import { cn } from "@/lib/utils";
+
+const postComposerOverlay = createLazyOverlay(() =>
+  import("@/components/compose/PostComposer").then((m) => m.PostComposer),
+);
+const editPostModalOverlay = createLazyOverlay(() =>
+  import("@/components/messages/EditPostModal").then((m) => m.default),
+);
+
+const MODAL_ERROR_CLASS =
+  "fixed inset-x-2 top-14 z-50 mx-auto max-w-md rounded-lg border border-border bg-panel px-3 py-2 text-xs text-fg-dim shadow-xl flex items-center justify-between gap-2";
+
+function ModalErrorClose({ onClose }: { onClose: () => void }) {
+  return (
+    <button type="button" onClick={onClose} className="text-fg-dim hover:text-fg font-medium shrink-0">
+      Close
+    </button>
+  );
+}
 
 // Mirror of useMyFeed's page shape, for typing the optimistic cache edits.
 interface FeedPage {
@@ -41,11 +58,18 @@ export default function MyFeedTab() {
   const [accountId, setAccountId] = useState<string | null>(null);
   const [type, setType] = useState<FeedMediaType>("all");
   const [newPostOpen, setNewPostOpen] = useState(false);
-  const [editingPost, setEditingPost] = useState<OFPost | null>(null);
+  // The account is captured with the post: the selector stays usable while
+  // the modal chunk loads, and the edit must save through the post's owner.
+  const [editing, setEditing] = useState<{ post: OFPost; accountId: string } | null>(null);
 
   useEffect(() => {
     if (accountId == null && accounts.length > 0) setAccountId(accounts[0].id);
   }, [accounts, accountId]);
+
+  useEffect(() => {
+    void postComposerOverlay.preload();
+    void editPostModalOverlay.preload();
+  }, []);
 
   const q = useMyFeed(accountId, type);
   const posts = useMemo(
@@ -54,12 +78,12 @@ export default function MyFeedTab() {
   );
 
   const qc = useQueryClient();
-  const queryKey = useMemo(() => ["my-feed", accountId, type], [accountId, type]);
   const ctx = { accountId: accountId ?? undefined };
 
-  // Helper: rewrite the matching post across every cached page.
-  const patchCache = (postId: number, fn: (p: OFPost) => OFPost) =>
-    qc.setQueryData<InfiniteData<FeedPage>>(queryKey, (old) => {
+  // Helper: rewrite the matching post across every cached page of every type
+  // filter for the account, so a later edit never starts from a stale price.
+  const patchCache = (feedAccountId: string | null, postId: number, fn: (p: OFPost) => OFPost) =>
+    qc.setQueriesData<InfiniteData<FeedPage>>({ queryKey: ["my-feed", feedAccountId] }, (old) => {
       if (!old) return old;
       return {
         ...old,
@@ -74,7 +98,7 @@ export default function MyFeedTab() {
     mutationFn: (postId: number) => relay.delete(`/api/of/v2/posts/${postId}`, ctx),
     // Optimistically drop the row from every cached page; no refetch needed.
     onSuccess: (_data, postId) => {
-      qc.setQueryData<InfiniteData<FeedPage>>(queryKey, (old) => {
+      qc.setQueryData<InfiniteData<FeedPage>>(myFeedQueryKey(accountId, type), (old) => {
         if (!old) return old;
         return {
           ...old,
@@ -92,7 +116,7 @@ export default function MyFeedTab() {
       const path = `/api/of/v2/posts/${post.id}/pin`;
       return post.isPinned ? relay.delete(path, ctx) : relay.post(path, undefined, ctx);
     },
-    onSuccess: (_data, post) => patchCache(post.id, (p) => ({ ...p, isPinned: !post.isPinned })),
+    onSuccess: (_data, post) => patchCache(accountId, post.id, (p) => ({ ...p, isPinned: !post.isPinned })),
   });
 
   const sentinelRef = useRef<HTMLDivElement | null>(null);
@@ -160,6 +184,9 @@ export default function MyFeedTab() {
             type="button"
             variant="primary"
             size="sm"
+            onMouseEnter={() => { void postComposerOverlay.preload(); }}
+            onFocus={() => { void postComposerOverlay.preload(); }}
+            onTouchStart={() => { void postComposerOverlay.preload(); }}
             onClick={() => setNewPostOpen(true)}
           >
             + New post
@@ -200,7 +227,7 @@ export default function MyFeedTab() {
               accountId={accountId}
               onDelete={(id) => del.mutate(id)}
               deleting={del.isPending && del.variables === p.id}
-              onEdit={(post) => setEditingPost(post)}
+              onEdit={(post) => setEditing({ post, accountId })}
               onTogglePin={(post) => pin.mutate(post)}
               pinning={pin.isPending && pin.variables?.id === p.id}
             />
@@ -231,26 +258,32 @@ export default function MyFeedTab() {
       )}
 
       {newPostOpen && (
-        <PostComposer
+        <postComposerOverlay.Overlay
           open={newPostOpen}
           onClose={() => setNewPostOpen(false)}
           onSuccess={() => q.refetch()}
+          errorMessage="Couldn't load the post composer."
+          errorClassName={MODAL_ERROR_CLASS}
+          errorExtra={<ModalErrorClose onClose={() => setNewPostOpen(false)} />}
         />
       )}
 
-      {editingPost && accountId && (
-        <EditPostModal
-          post={editingPost}
-          accountId={accountId}
-          onClose={() => setEditingPost(null)}
+      {editing && (
+        <editPostModalOverlay.Overlay
+          post={editing.post}
+          accountId={editing.accountId}
+          onClose={() => setEditing(null)}
           onSaved={(patch) =>
-            patchCache(editingPost.id, (p) => ({
+            patchCache(editing.accountId, editing.post.id, (p) => ({
               ...p,
               rawText: patch.text,
               text: patch.text,
               price: patch.price,
             }))
           }
+          errorMessage="Couldn't load the post editor."
+          errorClassName={MODAL_ERROR_CLASS}
+          errorExtra={<ModalErrorClose onClose={() => setEditing(null)} />}
         />
       )}
     </div>

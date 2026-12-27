@@ -48,6 +48,7 @@ import { renderWithProviders } from "@/test-utils";
 import {
   DEFAULT_SETTINGS,
   SETTINGS_KEY,
+  writeDock,
   writeSettings,
   type NotificationItem,
   type RailSettings,
@@ -206,6 +207,122 @@ describe("MoneyRail surface gate", () => {
 
     await waitFor(() => expect(callsTo(OF_NOTIFICATIONS)).toHaveLength(FANOUT));
     expect(await screen.findByText("Jim")).toBeInTheDocument();
+  });
+
+  it("gates mount and fetches at the exact 767/768px breakpoint", async () => {
+    let width = 767;
+    const listeners = new Set<{ query: string; fn: (e: MediaQueryListEvent) => void }>();
+    const evalQuery = (q: string) => {
+      const m = q.match(/min-width:\s*(\d+)px/);
+      return m ? width >= Number(m[1]) : false;
+    };
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((q: string) => ({
+      get matches() {
+        return evalQuery(q);
+      },
+      media: q,
+      addEventListener: (_ev: string, fn: (e: MediaQueryListEvent) => void) => {
+        listeners.add({ query: q, fn });
+      },
+      removeEventListener: (_ev: string, fn: (e: MediaQueryListEvent) => void) => {
+        for (const item of listeners) {
+          if (item.query === q && item.fn === fn) listeners.delete(item);
+        }
+      },
+    }));
+    const setWidth = (next: number) => {
+      width = next;
+      Object.defineProperty(window, "innerWidth", { value: next, configurable: true, writable: true });
+      act(() => {
+        for (const item of listeners) {
+          item.fn({ matches: evalQuery(item.query), media: item.query } as MediaQueryListEvent);
+        }
+      });
+    };
+    try {
+      route.pathname = "/inbox";
+      const { container } = renderWithProviders(<MoneyRail />);
+      await flush();
+      expect(relayGet).not.toHaveBeenCalled();
+      expect(container).toBeEmptyDOMElement();
+
+      setWidth(768);
+      await waitFor(() => expect(callsTo(OF_NOTIFICATIONS)).toHaveLength(FANOUT));
+      expect(await screen.findByText("Jim")).toBeInTheDocument();
+
+      setWidth(767);
+      expect(container).toBeEmptyDOMElement();
+    } finally {
+      window.matchMedia = origMatchMedia;
+    }
+  });
+
+  it("clamps a saved off-screen position on mount after widening from phone to narrower desktop", async () => {
+    let width = 700;
+    const listeners = new Set<{ query: string; fn: (e: MediaQueryListEvent) => void }>();
+    const evalQuery = (q: string) => {
+      const m = q.match(/min-width:\s*(\d+)px/);
+      return m ? width >= Number(m[1]) : false;
+    };
+    const origMatchMedia = window.matchMedia;
+    const origInnerWidth = window.innerWidth;
+    const origInnerHeight = window.innerHeight;
+    Object.defineProperty(window, "innerWidth", { value: 700, configurable: true, writable: true });
+    Object.defineProperty(window, "innerHeight", { value: 900, configurable: true, writable: true });
+    window.matchMedia = vi.fn().mockImplementation((q: string) => ({
+      get matches() {
+        return evalQuery(q);
+      },
+      media: q,
+      addEventListener: (_ev: string, fn: (e: MediaQueryListEvent) => void) => {
+        listeners.add({ query: q, fn });
+      },
+      removeEventListener: (_ev: string, fn: (e: MediaQueryListEvent) => void) => {
+        for (const item of listeners) {
+          if (item.query === q && item.fn === fn) listeners.delete(item);
+        }
+      },
+    }));
+    try {
+      writeDock("inbox", { open: false, x: 1400, y: 100, anchor: "top" });
+      route.pathname = "/inbox";
+      const { container } = renderWithProviders(<MoneyRail />);
+      await flush();
+      expect(container).toBeEmptyDOMElement();
+
+      width = 1000;
+      Object.defineProperty(window, "innerWidth", { value: 1000, configurable: true, writable: true });
+      act(() => {
+        for (const item of listeners) {
+          item.fn({ matches: evalQuery(item.query), media: item.query } as MediaQueryListEvent);
+        }
+      });
+
+      const panel = await waitFor(() => {
+        const el = container.querySelector<HTMLElement>("[style*='left']");
+        expect(el).not.toBeNull();
+        return el!;
+      });
+      const leftPx = parseFloat(panel.style.left);
+      expect(leftPx).toBeGreaterThanOrEqual(0);
+      expect(leftPx).toBeLessThanOrEqual(1000 - 290);
+    } finally {
+      window.matchMedia = origMatchMedia;
+      Object.defineProperty(window, "innerWidth", { value: origInnerWidth, configurable: true, writable: true });
+      Object.defineProperty(window, "innerHeight", { value: origInnerHeight, configurable: true, writable: true });
+    }
+  });
+
+  it("tags notification fan-out calls as background priority", async () => {
+    route.pathname = "/inbox";
+    renderWithProviders(<MoneyRail />);
+    await flush();
+    const notifCalls = relayGet.mock.calls.filter((c) => String(c[0]).startsWith(OF_NOTIFICATIONS));
+    expect(notifCalls).toHaveLength(FANOUT);
+    for (const call of notifCalls) {
+      expect((call[1] as { priority?: string })?.priority).toBe("background");
+    }
   });
 });
 

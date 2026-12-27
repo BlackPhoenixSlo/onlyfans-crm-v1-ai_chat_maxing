@@ -15,6 +15,8 @@
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { eventBus, type Scope as EventScope } from "@/lib/events";
+import { useChatter } from "@/contexts/ChatterContext";
+import { useUser } from "@/contexts/UserContext";
 
 const LS_KEY = "chatterly:scope";
 
@@ -48,6 +50,11 @@ function parse(raw: string | null): Scope {
 export function ScopeProvider({ children }: { children: React.ReactNode }) {
   const [scope, setScopeState] = useState<Scope>({ kind: "all" });
   const [hydrated, setHydrated] = useState(false);
+  const { user } = useUser();
+  const { chatter } = useChatter();
+  // Same precedence as the relay: user, else chatter.
+  const principal = user ? `user:${user.user_id}`
+    : chatter ? `chatter:${chatter.chatter_id}` : null;
 
   // Hydrate from localStorage. Same pattern as EmployeeContext —
   // browser-only so we do it in an effect, not lazy state.
@@ -66,8 +73,8 @@ export function ScopeProvider({ children }: { children: React.ReactNode }) {
   // never the initial "all" placeholder before the read lands.
   useEffect(() => {
     if (!hydrated) return;
-    eventBus.setScope(serialize(scope) as EventScope);
-  }, [scope, hydrated]);
+    eventBus.setScope(serialize(scope) as EventScope, principal);
+  }, [scope, hydrated, principal]);
 
   const setScope = useCallback((s: Scope) => {
     setScopeState(s);

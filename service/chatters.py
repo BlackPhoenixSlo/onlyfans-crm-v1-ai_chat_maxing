@@ -33,6 +33,7 @@ from contextvars import ContextVar
 from datetime import datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
+from typing import Mapping
 
 log = logging.getLogger("of-relay.chatters")
 
@@ -728,6 +729,7 @@ _CHATTER_BLOCKED_ADMIN_PREFIXES: tuple[str, ...] = (
     "/admin/rev",          # drift detection — owner-only
     "/admin/audit",        # multi-tenant audit log
     "/admin/secrets",      # the SERVER's house keys — founder-only
+    "/admin/webhooks",     # relay-wide event forwarding — master-only
     "/admin/my-llm-keys",  # an agency's own LLM keys — the OWNER's, never a chatter's
 )
 
@@ -765,6 +767,25 @@ def _chatter_allowed_admin(path: str, method: str) -> bool:
     return True
 
 
+async def lookup_session(
+    cookies: Mapping[str, str],
+) -> tuple["ChatterIdentity | None", bool, float]:
+    """Validate the chatter cookie against the DB. Read only. Returns
+    `(identity, expired, idle_seconds)`; the chatter twin of
+    `auth.lookup_session`."""
+    chatter_id = _parse_cookie(cookies.get(COOKIE_NAME) or "")
+    if not chatter_id:
+        return None, False, 0.0
+    async with get_session() as s:
+        identity, last_seen_at = await _load_identity_and_seen(s, chatter_id)
+    if identity is None:
+        return None, True, 0.0
+    age = (datetime.utcnow() - last_seen_at).total_seconds() if last_seen_at else 0.0
+    if age > SESSION_INACTIVITY_SECONDS:
+        return None, True, age
+    return identity, False, age
+
+
 async def chatter_session_middleware(request: Request, call_next):
     """Read the chatter cookie, hydrate ChatterIdentity, stash on the
     ContextVar, then call the route. Wipes the cookie on the response if
@@ -785,31 +806,18 @@ async def chatter_session_middleware(request: Request, call_next):
     Resetting would hide the chatter from the audit middleware's
     post-block — the whole reason for setting it in the first place.
     """
-    cookie = request.cookies.get(COOKIE_NAME)
-    expired = False
-    if cookie:
-        chatter_id = _parse_cookie(cookie)
-        if chatter_id:
-            async with get_session() as s:
-                identity, last_seen_at = await _load_identity_and_seen(s, chatter_id)
-            if identity is None:
-                expired = True
-            else:
-                now = datetime.utcnow()
-                age = (now - last_seen_at).total_seconds() if last_seen_at else 0.0
-                if age > SESSION_INACTIVITY_SECONDS:
-                    expired = True
-                else:
-                    if age > 300:
-                        try:
-                            async with get_session() as s2:
-                                await s2.execute(update(Chatter).where(
-                                    Chatter.id == chatter_id,
-                                ).values(last_seen_at=now))
-                        except Exception:
-                            log.debug("chatter last_seen_at bump skipped "
-                                      "(non-fatal)", exc_info=True)
-                    _request_chatter.set(identity)
+    identity, expired, age = await lookup_session(request.cookies)
+    if identity is not None:
+        if age > 300:
+            try:
+                async with get_session() as s:
+                    await s.execute(update(Chatter).where(
+                        Chatter.id == identity.id,
+                    ).values(last_seen_at=datetime.utcnow()))
+            except Exception:
+                log.debug("chatter last_seen_at bump skipped "
+                          "(non-fatal)", exc_info=True)
+        _request_chatter.set(identity)
 
     # Admin gate: chatter-only sessions are 403'd from owner-only
     # /admin/* surfaces (managed user/proxy/account/etc. mgmt). Per-

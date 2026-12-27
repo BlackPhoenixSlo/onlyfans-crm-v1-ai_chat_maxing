@@ -654,7 +654,7 @@ async def pick_convo_teaser(client, account_id: str, fan_id: int, *, tcfg: dict,
     Both paths obey tcfg['videos'] ("Videos too" for this ladder): off = photos only,
     on = clips ride and cost slots off the ask (see `cost` below).
 
-    ADAPTIVE (tcfg['adaptive'] on): the ladder ($0/$10/$40/$80/$120/$160/$200)
+    ADAPTIVE (tcfg['adaptive'] on): the ladder ($0/$10/$16/$26/$40/$80/$120/$160/$200)
     moves on WHAT HAPPENED to the last teaser — climb one rung if it SOLD (or was a
     free tease he received), else JITTER: usually a cut to 40–60% of the last ask
     down to the floor `convo_teaser_floors` resolves, one roll in four a raise of

@@ -24,7 +24,7 @@
  * without nesting <button>s — that's a hydration error in React DOM.
  */
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Users } from "lucide-react";
 
 import { useAccountAvatar, pickAvatarUrl } from "@/hooks/useAccountAvatar";
@@ -122,6 +122,7 @@ export function AccountAvatarSlot({
   const rawUrl = pickAvatarUrl(q.data);
   const url = proxyImage(rawUrl, account.id);
   const [broken, setBroken] = useState(false);
+  useEffect(() => setBroken(false), [url]);
 
   const initial = (account.nickname || account.id || "?").trim().slice(0, 1).toUpperCase();
   const ringColor = tierColor || account.color || "#666";

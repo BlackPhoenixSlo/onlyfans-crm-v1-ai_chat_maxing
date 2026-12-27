@@ -68,7 +68,7 @@ _QUEUE_MAX = 256
 _HEARTBEAT_S = 20
 
 # Subscriber registry: scope → set of queues.
-_subs: dict[str, set[asyncio.Queue]] = {}
+_subs: dict[str, set["_SubscriberQueue"]] = {}
 _subs_lock = asyncio.Lock()
 
 
@@ -92,8 +92,40 @@ _persist_drops = 0
 
 # ── Subscriber lifecycle ─────────────────────────────────────────────
 
-async def subscribe(scope: str) -> asyncio.Queue:
+class Audience:
+    """The accounts one subscriber may receive; None = unrestricted.
+
+    Mutable, so a long-lived stream picks up granted and removed accounts.
+    An event without an account is refused to a restricted audience: every
+    emitter tags its events, so an untagged one has no known owner.
+    """
+    __slots__ = ("account_ids",)
+
+    def __init__(self, account_ids: frozenset[str] | None = None):
+        self.account_ids = account_ids
+
+    def allows(self, event: object) -> bool:
+        if self.account_ids is None:
+            return True
+        aid = event.get("__account_id") if isinstance(event, dict) else None
+        return aid is not None and str(aid) in self.account_ids
+
+
+class _SubscriberQueue(asyncio.Queue):
+    def __init__(self, audience: Audience):
+        super().__init__(maxsize=_QUEUE_MAX)
+        self.audience = audience
+
+
+class EventFrame(bytes):
+    """SSE bytes of one event, which it keeps so the route can check the
+    audience again right before sending."""
+    event: object
+
+
+async def subscribe(scope: str, audience: Audience | None = None) -> asyncio.Queue:
     """Return a fresh queue subscribed to `scope`. Caller MUST unsubscribe.
+    `audience` narrows the scope to the accounts the subscriber may see.
 
     Scope grammar:
       • "all"               — every event
@@ -102,7 +134,7 @@ async def subscribe(scope: str) -> asyncio.Queue:
     Unknown scopes are accepted (registered but never matched), so the
     browser doesn't 500 on a typo — it just sees no traffic and reconnects.
     """
-    q: asyncio.Queue = asyncio.Queue(maxsize=_QUEUE_MAX)
+    q = _SubscriberQueue(audience or Audience())
     async with _subs_lock:
         _subs.setdefault(scope, set()).add(q)
     return q
@@ -205,12 +237,15 @@ async def broadcast(event: dict) -> int:
     keeps "who would receive this" from drifting away from who actually did.
     """
     account_id = event.get("__account_id") if isinstance(event, dict) else None
-    targets: list[asyncio.Queue] = []
+    targets: list[_SubscriberQueue] = []
     async with _subs_lock:
         targets.extend(_subs.get("all", set()))
         if account_id:
             targets.extend(_subs.get(f"model:{account_id}", set()))
 
+    # Filtered here, not in the reader, so another tenant's traffic can neither
+    # fill this queue, hold back its idle heartbeat, nor count as delivered.
+    targets = [q for q in targets if q.audience.allows(event)]
     for q in targets:
         try:
             q.put_nowait(event)
@@ -411,9 +446,67 @@ class _suppress_queue_empty:
         return exc_type is asyncio.QueueEmpty
 
 
+_SSE_MSG_KEYS = (
+    "id", "text", "createdAt", "changedAt", "mediaCount", "price",
+    "isFree", "isTip", "tipAmount", "isOpened", "lockedText", "giphyId",
+    "previews", "isLiked", "isPinned", "replyToMessageId", "replyToMessage",
+    "releaseForms",
+)
+_SSE_USER_KEYS = ("id", "name", "username", "avatar")
+_SSE_MEDIA_KEYS = ("id", "type", "url", "canView", "hasError", "width", "height")
+_SSE_FILE_VARIANTS = ("thumb", "squarePreview", "preview", "full", "source")
+
+
+def _slim_sse_user(u: object) -> dict | None:
+    if not isinstance(u, dict):
+        return None
+    return {k: u[k] for k in _SSE_USER_KEYS if k in u and u[k] is not None}
+
+
+def _slim_sse_media_item(m: object) -> object:
+    if not isinstance(m, dict):
+        return m
+    out = {k: m[k] for k in _SSE_MEDIA_KEYS if k in m and m[k] is not None}
+    files = m.get("files")
+    if isinstance(files, dict):
+        slim_files = {}
+        for vk in _SSE_FILE_VARIANTS:
+            v = files.get(vk)
+            if isinstance(v, dict) and v.get("url"):
+                slim_files[vk] = {"url": v["url"]}
+        if slim_files:
+            out["files"] = slim_files
+    return out
+
+
+def _slim_sse_event(event: object) -> object:
+    """Project `api2_chat_message` to the fields browser SSE listeners read.
+    event_inbox persistence and event_transcoder still receive the full raw event."""
+    if not isinstance(event, dict) or "api2_chat_message" not in event:
+        return event
+    msg = event.get("api2_chat_message")
+    if not isinstance(msg, dict):
+        return event
+    slim_msg = {k: msg[k] for k in _SSE_MSG_KEYS if k in msg and msg[k] is not None}
+    from_user = _slim_sse_user(msg.get("fromUser"))
+    if from_user is not None:
+        slim_msg["fromUser"] = from_user
+    to_user = msg.get("toUser")
+    if isinstance(to_user, dict) and "id" in to_user:
+        slim_msg["toUser"] = {"id": to_user["id"]}
+    media = msg.get("media")
+    if isinstance(media, list):
+        slim_msg["media"] = [_slim_sse_media_item(m) for m in media]
+    out = {k: v for k, v in event.items() if k != "api2_chat_message"}
+    out["api2_chat_message"] = slim_msg
+    return out
+
+
 # ── SSE generator (FastAPI StreamingResponse body) ──────────────────
 
-async def sse_stream(request: Request, scope: str) -> AsyncIterator[bytes]:
+async def sse_stream(
+    request: Request, scope: str, audience: Audience | None = None,
+) -> AsyncIterator[bytes]:
     """Yield SSE-formatted bytes for one subscriber. Handles:
       • Initial `: connected` comment so the browser's onopen fires.
       • Heartbeat comments every _HEARTBEAT_S seconds.
@@ -429,9 +522,10 @@ async def sse_stream(request: Request, scope: str) -> AsyncIterator[bytes]:
         data: <json>\\n
         \\n
     """
-    q = await subscribe(scope)
+    q = await subscribe(scope, audience)
     try:
-        yield b": connected\n\n"
+        ts = json.dumps({"ts": time.time()}, separators=(",", ":"))
+        yield b": connected\n\n" + f"event: ping\ndata: {ts}\n\n".encode("utf-8")
         last_beat = time.monotonic()
         while True:
             if await request.is_disconnected():
@@ -445,7 +539,7 @@ async def sse_stream(request: Request, scope: str) -> AsyncIterator[bytes]:
                     # so isConnected() degrades when the OF-WS pump stalls
                     # while the SSE socket itself stays open. Intentionally
                     # not logged — fires every 20 s per subscriber.
-                    ts = json.dumps({"ts": time.time()})
+                    ts = json.dumps({"ts": time.time()}, separators=(",", ":"))
                     yield (
                         b": ping\n\n"
                         + f"event: ping\ndata: {ts}\n\n".encode("utf-8")
@@ -458,10 +552,12 @@ async def sse_stream(request: Request, scope: str) -> AsyncIterator[bytes]:
             # We never use the `id:` line yet — that's wired in phase B
             # alongside Last-Event-ID replay.
             try:
-                data = json.dumps(event, default=str)
+                data = json.dumps(_slim_sse_event(event), default=str, separators=(",", ":"))
             except Exception:
-                data = json.dumps({"error": "serialize_failed", "type": event_type})
-            yield f"event: {event_type}\ndata: {data}\n\n".encode("utf-8")
+                data = json.dumps({"error": "serialize_failed", "type": event_type}, separators=(",", ":"))
+            frame = EventFrame(f"event: {event_type}\ndata: {data}\n\n".encode("utf-8"))
+            frame.event = event
+            yield frame
             last_beat = time.monotonic()
     finally:
         await unsubscribe(scope, q)

@@ -46,6 +46,7 @@ async function openPanel() {
   renderWithProviders(<AssistantWidget />);
   const bubble = await screen.findByRole("button", { name: "Help assistant" });
   await userEvent.click(bubble);
+  await screen.findByTitle("Close");
   return bubble;
 }
 

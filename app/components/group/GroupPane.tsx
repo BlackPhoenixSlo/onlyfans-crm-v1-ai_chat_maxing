@@ -19,12 +19,14 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
+import { deriveNumericOwnerId, readAccountPlatform } from "@/lib/ownerId";
 import { useAccountLabel } from "@/hooks/useAccounts";
 import { useChatMessages } from "@/hooks/useChatMessages";
+import { isSlimOFUser } from "@/hooks/useOFUser";
 import { useSendMessage } from "@/hooks/useSendMessage";
 import { describeLoadError, relay, type OFChatItem, type OFMessage, type OFUserMini } from "@/lib/relay";
 import { proxyImage } from "@/lib/mediaUrl";
-import { type FanId } from "@/lib/fanId";
+import { isValidFanId, type FanId } from "@/lib/fanId";
 import { cn, decodeHtmlEntities, fmtRelTime } from "@/lib/utils";
 import { isPhoneViewport } from "@/lib/isPhone";
 
@@ -65,7 +67,9 @@ export function GroupPane({
       );
       const u = resp?.[String(fanId)];
       if (!u) return null;
+      const prev = qc.getQueryData<Record<string, unknown>>(["of-user", accountId, fanId]);
       return {
+        ...(prev && !isSlimOFUser(prev) ? prev : { _slim: true }),
         id: fanId,
         name: u.name,
         username: u.username,
@@ -75,14 +79,17 @@ export function GroupPane({
         notice: u.notice ?? null,
       };
     },
-    enabled: Number.isFinite(fanId),
+    enabled: isValidFanId(fanId),
     staleTime: 5 * 60_000,
     refetchOnWindowFocus: false,
   });
 
+  const accountLabel = useAccountLabel(accountId);
+  const derivedOwnerId = deriveNumericOwnerId(accountId, readAccountPlatform(qc, accountId));
   const meQ = useQuery<MeResp>({
     queryKey: ["of-me", accountId],
     queryFn: () => relay.get<MeResp>("/api/of/v2/users/me", { accountId }),
+    enabled: derivedOwnerId == null,
     staleTime: 60 * 60 * 1000,
     refetchOnWindowFocus: false,
   });
@@ -112,8 +119,8 @@ export function GroupPane({
   const sender = useSendMessage({
     accountId,
     fanId,
-    fromUserId: meQ.data?.id,
-    fromUserName: meQ.data?.name ?? meQ.data?.username ?? "you",
+    fromUserId: derivedOwnerId ?? meQ.data?.id,
+    fromUserName: meQ.data?.name ?? meQ.data?.username ?? accountLabel ?? "you",
     hookHandle: handle,
   });
 
@@ -153,7 +160,7 @@ export function GroupPane({
     return all.slice(Math.max(0, all.length - MESSAGE_DISPLAY_CAP));
   }, [handle.data]);
 
-  const ownerId = meQ.data?.id ?? null;
+  const ownerId = derivedOwnerId ?? meQ.data?.id ?? null;
 
   const headerName = decodeHtmlEntities(
     userQ.data?.displayName ||
@@ -163,7 +170,6 @@ export function GroupPane({
     `fan ${fanId}`,
   );
   const headerAvatar = proxyImage(userQ.data?.avatar ?? null, accountId);
-  const accountLabel = useAccountLabel(accountId);
 
   // Composer state — local, the parent doesn't care.
   const [text, setText] = useState("");

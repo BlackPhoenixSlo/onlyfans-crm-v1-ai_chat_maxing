@@ -1,53 +1,21 @@
 "use client";
 
-/**
- * TagCreatorsPicker — popover for @-tagging other creators in a chat
- * message. Mirrors the desktop app's TagUserPicker: GETs OF's
- * /self/tagged-friend-users, searches by debounced query, multi-selects
- * via row click. Selected ids are owned by the parent (Composer) so the
- * chip row above the textarea can render them outside this popover.
- *
- * OnlyFans rejects userTags ids that aren't on the caller's tagged-friend
- * list with 400, so the picker IS the contract — never let users type
- * arbitrary ids.
- */
-
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { useQuery } from "@tanstack/react-query";
 
-import { cn } from "@/lib/utils";
 import { isPhoneViewport } from "@/lib/isPhone";
-import { relay, type TaggedFriendUser, type TaggedFriendUsersResp } from "@/lib/relay";
-import { proxyImage } from "@/lib/mediaUrl";
+import { createLazyOverlay } from "@/lib/lazyOverlay";
+import { cn } from "@/lib/utils";
 
-const PAGE = 20;
-const DEBOUNCE_MS = 250;
+export const tagCreatorsOverlay = createLazyOverlay(() =>
+  import("./TagCreatorsPopover").then((m) => m.TagCreatorsPopover),
+);
 
 export interface TaggedCreatorChoice {
   id: number;
   name: string;
   username: string;
   avatar: string | null;
-}
-
-function toChoice(u: TaggedFriendUser): TaggedCreatorChoice {
-  // OF returns id/name at both the top level and nested under `user`.
-  // The nested block has the avatar; the top-level id is what /posts and
-  // chat send endpoints expect in `userTags`. Prefer nested for display
-  // but fall back to top-level so a partial response still renders.
-  const id = u.user?.id ?? u.id;
-  const name = u.user?.name ?? u.name ?? u.user?.username ?? `user${id}`;
-  return {
-    id,
-    name,
-    username: u.user?.username ?? "",
-    avatar:
-      u.user?.avatarThumbs?.c50 ||
-      u.user?.avatarThumbs?.c144 ||
-      u.user?.avatar ||
-      null,
-  };
 }
 
 export interface TagCreatorsPickerProps {
@@ -62,7 +30,6 @@ export function TagCreatorsPicker({
 }: TagCreatorsPickerProps) {
   const [open, setOpen] = useState(false);
   const [rawSearch, setRawSearch] = useState("");
-  const [debounced, setDebounced] = useState("");
   const rootRef = useRef<HTMLDivElement | null>(null);
   const buttonRef = useRef<HTMLButtonElement | null>(null);
   const popRef = useRef<HTMLDivElement | null>(null);
@@ -78,11 +45,6 @@ export function TagCreatorsPicker({
   } | null>(null);
 
   useEffect(() => {
-    const id = window.setTimeout(() => setDebounced(rawSearch.trim()), DEBOUNCE_MS);
-    return () => window.clearTimeout(id);
-  }, [rawSearch]);
-
-  useEffect(() => {
     if (!open) return;
     const onClick = (e: MouseEvent) => {
       const t = e.target as Node;
@@ -90,8 +52,15 @@ export function TagCreatorsPicker({
       if (popRef.current?.contains(t)) return;
       setOpen(false);
     };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
     document.addEventListener("pointerdown", onClick);
-    return () => document.removeEventListener("pointerdown", onClick);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onClick);
+      document.removeEventListener("keydown", onKey);
+    };
   }, [open]);
 
   useLayoutEffect(() => {
@@ -122,42 +91,22 @@ export function TagCreatorsPicker({
   }, [open]);
 
   useEffect(() => {
-    if (open && !isPhoneViewport()) setTimeout(() => inputRef.current?.focus(), 0);
+    if (open && !isPhoneViewport()) {
+      const t = setTimeout(() => inputRef.current?.focus(), 0);
+      return () => clearTimeout(t);
+    }
   }, [open]);
 
-  const q = useQuery<TaggedFriendUsersResp>({
-    queryKey: ["tagged-friend-users", accountId, debounced],
-    enabled: open && !!accountId,
-    queryFn: async () => {
-      const params = new URLSearchParams();
-      params.set("limit", String(PAGE));
-      params.set("offset", "0");
-      if (debounced) params.set("search", debounced);
-      return relay.get<TaggedFriendUsersResp>(
-        `/api/of/v2/posts/tagged-friend-users?${params.toString()}`,
-        { accountId: accountId ?? undefined },
-      );
-    },
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
-  });
-
-  const selectedIds = useMemo(() => new Set(selected.map((c) => c.id)), [selected]);
-  const rows: TaggedCreatorChoice[] = (q.data?.items ?? []).map(toChoice);
-
-  function toggle(c: TaggedCreatorChoice) {
-    if (selectedIds.has(c.id)) {
-      onChange(selected.filter((x) => x.id !== c.id));
-    } else {
-      onChange([...selected, c]);
-    }
-  }
+  const preload = () => { void tagCreatorsOverlay.preload(); };
 
   return (
     <div ref={rootRef} className="relative">
       <button
         ref={buttonRef}
         type="button"
+        onMouseEnter={preload}
+        onFocus={preload}
+        onTouchStart={preload}
         onClick={() => setOpen((v) => !v)}
         disabled={disabled || !accountId}
         title="Tag other creators in this message"
@@ -185,7 +134,7 @@ export function TagCreatorsPicker({
           }}
           className="w-80 overflow-hidden flex flex-col bg-panel border border-border rounded-lg shadow-xl z-[60]"
         >
-          <div className="px-3 py-2 border-b border-border">
+          <div className="px-3 pt-2 pb-1">
             <input
               ref={inputRef}
               type="text"
@@ -194,76 +143,15 @@ export function TagCreatorsPicker({
               placeholder="Search creators to tag…"
               className="w-full bg-bg border border-border rounded-md px-2 py-1 text-base md:text-sm focus:outline-none focus:border-accent"
             />
-            <div className="mt-1 text-[10px] text-fg-dim">
-              {q.isFetching ? "Searching…" : `${rows.length} result${rows.length === 1 ? "" : "s"}`}
-            </div>
           </div>
-          <div className="flex-1 overflow-y-auto">
-            {q.error && (
-              <div className="px-3 py-2 text-xs text-err">
-                {(q.error as Error).message || "Failed to load"}
-              </div>
-            )}
-            {!q.isFetching && rows.length === 0 && !q.error && (
-              <div className="px-3 py-6 text-xs text-fg-dim text-center">
-                {debounced
-                  ? "No creators match your search."
-                  : "No taggable creators. OF only allows tagging mutual creators you've added."}
-              </div>
-            )}
-            {rows.map((c) => {
-              const isSel = selectedIds.has(c.id);
-              const avatar = proxyImage(c.avatar, accountId);
-              return (
-                <button
-                  key={c.id}
-                  type="button"
-                  onClick={() => toggle(c)}
-                  className={cn(
-                    "w-full flex items-center gap-2 px-3 py-1.5 border-b border-border/40 hover:bg-bg-elev-1 transition-colors text-left",
-                    isSel && "bg-accent/10",
-                  )}
-                >
-                  <div className="w-7 h-7 rounded-full bg-bg-elev-1 overflow-hidden grid place-items-center text-[10px] text-fg-dim shrink-0">
-                    {avatar ? (
-                      <img src={avatar} alt="" className="w-full h-full object-cover" />
-                    ) : (
-                      <span>{(c.name[0] || "?").toUpperCase()}</span>
-                    )}
-                  </div>
-                  <div className="flex-1 min-w-0">
-                    <div className="text-xs font-medium text-fg truncate">{c.name}</div>
-                    {c.username && (
-                      <div className="text-[10px] text-fg-dim truncate">@{c.username}</div>
-                    )}
-                  </div>
-                  <span
-                    className={cn(
-                      "w-4 h-4 rounded grid place-items-center text-[10px] font-bold border",
-                      isSel
-                        ? "bg-accent border-accent text-bg"
-                        : "border-border text-transparent",
-                    )}
-                    aria-hidden
-                  >
-                    ✓
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-          {selected.length > 0 && (
-            <div className="px-3 py-1.5 border-t border-border bg-bg/60 flex items-center justify-between text-[11px]">
-              <span className="text-fg-dim">{selected.length} selected</span>
-              <button
-                type="button"
-                onClick={() => onChange([])}
-                className="px-3 py-3 -my-1.5 -mr-3 md:px-0 md:py-0 md:my-0 md:mr-0 text-fg-dim hover:text-fg underline underline-offset-2"
-              >
-                Clear all
-              </button>
-            </div>
-          )}
+          <tagCreatorsOverlay.Overlay
+            accountId={accountId}
+            rawSearch={rawSearch}
+            selected={selected}
+            onChange={onChange}
+            errorMessage="Couldn't load creators."
+            errorClassName="px-3 py-2 text-xs text-fg-dim flex items-center justify-between gap-2"
+          />
         </div>,
         document.body,
       )}
@@ -271,8 +159,6 @@ export function TagCreatorsPicker({
   );
 }
 
-/** Chip row used by the Composer above the textarea so users see who's
- *  tagged without opening the popover. Click ✕ to drop one. */
 export function TaggedCreatorChips({
   selected, onChange,
 }: { selected: TaggedCreatorChoice[]; onChange: (next: TaggedCreatorChoice[]) => void }) {

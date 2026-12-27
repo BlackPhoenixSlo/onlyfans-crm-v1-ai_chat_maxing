@@ -1,42 +1,166 @@
 "use client";
 
-/**
- * LinesPicker — composer button that surfaces a fan's saved questions + teases
- * (gen_info's Q1-3 / Tease1-3). Clicking a line INSERTS it into the composer (the
- * chatter can tweak before sending); the composer consumes (deletes) that line from
- * the DB once the message is actually sent, so it's never offered twice.
- *
- * Opens UPWARD (the composer sits at the bottom of the chat). Closes on outside
- * click. Fetches only while open.
- */
-
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { useFanLines, type FanLine } from "@/hooks/useFanLines";
 import type { FanId } from "@/lib/fanId";
+import { createLazyOverlay } from "@/lib/lazyOverlay";
+
+export const linesPickerOverlay = createLazyOverlay(() =>
+  import("./LinesPickerPopover").then((m) => m.LinesPickerPopover),
+);
+
+const POLL_MS = 4_000;
+const CAP_MS = 120_000;
+const FINAL_WAIT_MS = 15_000;
+
+interface PendingGen {
+  token: number;
+  deadline: number;
+  // Lines present before the batch, taken from settled data only (null until a
+  // refetch in flight at click time lands).
+  baseline: Set<string> | null;
+  // Set once the deadline's final GET starts; past it the entry is dropped even
+  // if that GET never settles.
+  finalizeBy: number | null;
+}
+
+// Keyed by `${accountId}:${fanId}` at module scope so switching chats (which
+// remounts ChatSurface/LinesPicker) preserves a running batch for fan A without
+// leaking the disabled state onto fan B. Each POST /lines/generate is a paid
+// job, so an entry is only cleared by the generation (token) that created it.
+const pendingGens = new Map<string, PendingGen>();
+const pendingListeners = new Set<() => void>();
+let nextToken = 0;
+
+function notifyPending() {
+  for (const fn of pendingListeners) fn();
+}
+
+function subscribePending(fn: () => void): () => void {
+  pendingListeners.add(fn);
+  return () => { pendingListeners.delete(fn); };
+}
+
+function clearPending(key: string, token: number) {
+  if (pendingGens.get(key)?.token !== token) return;
+  pendingGens.delete(key);
+  notifyPending();
+}
+
+function pruneExpired(now: number) {
+  for (const [key, e] of pendingGens) {
+    if (now >= (e.finalizeBy ?? e.deadline)) pendingGens.delete(key);
+  }
+}
+
+export function resetLinesPickerPendingForTest() {
+  pendingGens.clear();
+  notifyPending();
+}
+
+export function pendingGenCountForTest(): number {
+  return pendingGens.size;
+}
+
+function lineKeys(d: { questions: FanLine[]; teases: FanLine[] }): Set<string> {
+  return new Set([...d.questions, ...d.teases].map((l) => `${l.slot}:${l.text}`));
+}
 
 export interface LinesPickerProps {
   accountId: string | null;
   fanId: FanId | null;
-  /** Insert this line's text into the composer + arm its slot for consume-on-send. */
   onPick: (line: FanLine) => void;
-}
-
-/** A stable fingerprint of the current batch — lets the poller tell when a freshly
- *  generated batch has actually landed (text differs from the pre-generate snapshot). */
-function batchSig(d?: { questions: FanLine[]; teases: FanLine[] }): string {
-  if (!d) return "";
-  return [...d.questions, ...d.teases].map((l) => `${l.slot}:${l.text}`).join("|");
 }
 
 export function LinesPicker({ accountId, fanId, onPick }: LinesPickerProps) {
   const [open, setOpen] = useState(false);
-  const [generating, setGenerating] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
-  // The batch fingerprint captured the moment "Generate" was clicked, so the
-  // poller knows what "new lines arrived" looks like.
-  const preGenSigRef = useRef<string>("");
   const q = useFanLines(accountId, fanId, open);
+
+  const fanKey = accountId && fanId != null ? `${accountId}:${fanId}` : null;
+  const pending = useSyncExternalStore(
+    subscribePending,
+    () => (fanKey ? pendingGens.get(fanKey) : undefined),
+    () => undefined,
+  );
+  const generating = pending != null;
+  const token = pending?.token;
+
+  // While a batch is generating, refetch /lines every 4s until the click-time
+  // 120s deadline. At the deadline the entry stays (Generate disabled) until
+  // the final GET settles, at most FINAL_WAIT_MS. Depend on q.refetch (stable),
+  // not q (new object per render).
+  const refetch = q.refetch;
+  useEffect(() => {
+    if (token == null || !fanKey) return;
+    const entry = pendingGens.get(fanKey);
+    if (!entry || entry.token !== token || entry.finalizeBy != null) return;
+    const tick = () => {
+      const now = Date.now();
+      if (now >= entry.deadline) {
+        if (pendingGens.get(fanKey) === entry) {
+          pendingGens.set(fanKey, { ...entry, finalizeBy: now + FINAL_WAIT_MS });
+          notifyPending();
+        }
+        setTimeout(() => clearPending(fanKey, token), FINAL_WAIT_MS);
+        void refetch().finally(() => clearPending(fanKey, token));
+        return true;
+      }
+      void refetch();
+      return false;
+    };
+    if (Date.now() >= entry.deadline) {
+      tick();
+      return;
+    }
+    const id = setInterval(() => {
+      if (tick()) clearInterval(id);
+    }, POLL_MS);
+    return () => clearInterval(id);
+  }, [token, fanKey, refetch]);
+
+  // Stop the spinner once a line not in the settled pre-generate baseline shows
+  // up (force_ids replaces the lines, so a non-trivial regen always adds one).
+  // A line consumed meanwhile only removes lines, so it never counts.
+  const settled = !q.isFetching;
+  useEffect(() => {
+    if (token == null || !fanKey || !settled || !q.data) return;
+    const entry = pendingGens.get(fanKey);
+    if (!entry || entry.token !== token) return;
+    const cur = lineKeys(q.data);
+    if (!entry.baseline) {
+      entry.baseline = cur;
+      return;
+    }
+    for (const k of cur) {
+      if (!entry.baseline.has(k)) {
+        clearPending(fanKey, token);
+        return;
+      }
+    }
+  }, [token, fanKey, q.data, settled]);
+
+  const onGenerate = useCallback(async () => {
+    // Without loaded lines there is no "before" snapshot, so old lines arriving
+    // would look like a landed batch and re-enable Generate mid-job.
+    if (!fanKey || !q.data || pendingGens.has(fanKey)) return;
+    const now = Date.now();
+    pruneExpired(now);
+    const genToken = ++nextToken;
+    pendingGens.set(fanKey, {
+      token: genToken,
+      deadline: now + CAP_MS,
+      baseline: q.isFetching ? null : lineKeys(q.data),
+      finalizeBy: null,
+    });
+    notifyPending();
+    try {
+      await q.generate();
+    } catch {
+      clearPending(fanKey, genToken); // enqueue failed — drop the spinner so it's retryable
+    }
+  }, [fanKey, q]);
 
   useEffect(() => {
     if (!open) return;
@@ -44,65 +168,28 @@ export function LinesPicker({ accountId, fanId, onPick }: LinesPickerProps) {
       if (rootRef.current?.contains(e.target as Node)) return;
       setOpen(false);
     };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
     document.addEventListener("pointerdown", onClick);
-    return () => document.removeEventListener("pointerdown", onClick);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onClick);
+      document.removeEventListener("keydown", onKey);
+    };
   }, [open]);
 
-  // While a batch is generating, refetch /lines every 4s. The job runs on the
-  // executor's ~30s tick + an LLM call, so give the spinner a generous ~120s cap
-  // before giving up (the new batch shows up on the next manual open regardless).
-  useEffect(() => {
-    if (!generating) return;
-    let elapsed = 0;
-    const id = setInterval(() => {
-      elapsed += 4000;
-      void q.refetch();
-      if (elapsed >= 120_000) setGenerating(false);
-    }, 4000);
-    return () => clearInterval(id);
-  }, [generating, q]);
-
-  // Stop the spinner once the batch fingerprint changes from the pre-generate
-  // snapshot (force_ids replaces the lines, so a non-trivial regen always differs).
-  useEffect(() => {
-    if (!generating) return;
-    const cur = batchSig(q.data);
-    if (cur && cur !== preGenSigRef.current) setGenerating(false);
-  }, [generating, q.data]);
-
-  async function onGenerate() {
-    preGenSigRef.current = batchSig(q.data);
-    setGenerating(true);
-    try {
-      await q.generate();
-    } catch {
-      setGenerating(false); // enqueue failed — drop the spinner so it's retryable
-    }
-  }
-
-  const questions = q.data?.questions ?? [];
-  const teases = q.data?.teases ?? [];
-  const empty = !q.isLoading && questions.length === 0 && teases.length === 0;
-
-  const item = (l: FanLine) => (
-    <button
-      key={l.slot}
-      type="button"
-      onClick={() => {
-        onPick(l);
-        setOpen(false);
-      }}
-      className="block w-full text-left px-2 py-1.5 rounded hover:bg-bg-elev-1 whitespace-pre-wrap leading-snug"
-    >
-      {l.text}
-    </button>
-  );
+  const handleClose = useCallback(() => setOpen(false), []);
+  const preload = () => { void linesPickerOverlay.preload(); };
 
   return (
     <div ref={rootRef} className="relative">
       <button
         type="button"
         disabled={!fanId}
+        onMouseEnter={preload}
+        onFocus={preload}
+        onTouchStart={preload}
         onClick={() => setOpen((o) => !o)}
         title="Saved questions + teases for this fan"
         className="px-2 py-1 rounded-md text-xs border border-border text-fg-dim hover:text-fg hover:border-accent disabled:opacity-40 disabled:cursor-not-allowed"
@@ -110,45 +197,20 @@ export function LinesPicker({ accountId, fanId, onPick }: LinesPickerProps) {
         Lines
       </button>
       {open && (
-        <div className="absolute bottom-full mb-2 left-0 w-80 max-h-80 overflow-y-auto bg-panel border border-border rounded-lg shadow-2xl p-2 z-50 text-xs">
-          {q.isLoading && <div className="text-fg-dim p-2">Loading…</div>}
-          {empty && (
-            <div className="text-fg-dim p-2">
-              No saved lines yet — hit “Generate new batch” below.
+        <linesPickerOverlay.Overlay
+          q={q}
+          generating={generating}
+          onGenerate={onGenerate}
+          onPick={onPick}
+          onClose={handleClose}
+          fallback={
+            <div className="absolute bottom-full mb-2 left-0 w-80 bg-panel border border-border rounded-lg shadow-2xl p-2 z-50 text-xs text-fg-dim">
+              Loading…
             </div>
-          )}
-          {questions.length > 0 && (
-            <div className="text-fg-dim uppercase tracking-wide text-[10px] px-1 pt-1 pb-0.5">
-              Questions
-            </div>
-          )}
-          {questions.map(item)}
-          {teases.length > 0 && (
-            <div className="text-fg-dim uppercase tracking-wide text-[10px] px-1 pt-2 pb-0.5">
-              Teases
-            </div>
-          )}
-          {teases.map(item)}
-          {/* Generate a fresh batch on demand (force_ids gen_info). Lines land
-              async on the executor tick, so we poll + show a generating state. */}
-          {!q.isLoading && (
-            <div className="border-t border-border mt-1 pt-1">
-              <button
-                type="button"
-                disabled={generating}
-                onClick={onGenerate}
-                className="block w-full text-left px-2 py-1.5 rounded text-accent hover:bg-bg-elev-1 disabled:opacity-60 disabled:cursor-default"
-              >
-                {generating ? "Generating new batch…" : "↻ Generate new batch"}
-              </button>
-              {generating && (
-                <div className="text-fg-dim px-2 pb-1 text-[10px] leading-snug">
-                  Mining the latest messages — new lines appear here shortly.
-                </div>
-              )}
-            </div>
-          )}
-        </div>
+          }
+          errorMessage="Couldn't load lines."
+          errorClassName="absolute bottom-full mb-2 left-0 w-64 rounded-lg border border-border bg-panel px-3 py-2 text-xs text-fg-dim shadow-2xl z-50 flex items-center justify-between gap-2"
+        />
       )}
     </div>
   );

@@ -24,7 +24,7 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 
 import { useEmployee } from "@/contexts/EmployeeContext";
 import { relay, type VaultMedia } from "@/lib/relay";
-import { sanitizePriceInput } from "@/components/chat/Composer";
+import { sanitizePriceInput } from "@/lib/priceInput";
 import { VaultPicker } from "@/components/chat/VaultPicker";
 import { useActiveAccounts } from "@/hooks/useAccounts";
 import { useAllModelsInclude } from "@/hooks/useAllModelsInclude";

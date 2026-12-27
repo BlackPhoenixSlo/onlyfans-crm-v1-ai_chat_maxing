@@ -233,7 +233,13 @@ export default function TipRewardTab({ accountId }: { accountId: string | null }
 
   function buildConfig(): TipRewardConfig {
     const askAmtTrim = askAmount.trim();
+    // The PUT replaces the whole blob, so keys this form doesn't render (breaker
+    // knobs, brakes, Raw-JSON edits) must ride along from the stored config.
+    const stored = cfgQ.data?.config ?? {};
+    const storedTr = { ...(stored.tip_request ?? {}) };
+    delete storedTr.media_id;
     return {
+      ...stored,
       enabled,
       always_reward: alwaysReward,
       context_pick_enabled: ctxPickEnabled,
@@ -279,6 +285,7 @@ export default function TipRewardTab({ accountId }: { accountId: string | null }
       // legacy media_id is deliberately not written back — the load above folded
       // it into media_ids, so this save completes the migration.
       tip_request: {
+        ...storedTr,
         enabled: trEnabled,
         media_ids: trMediaIds,
         caption: trCaption.trim(),
@@ -797,8 +804,8 @@ export default function TipRewardTab({ accountId }: { accountId: string | null }
 
             <p className="text-[11px] text-fg-dim/70 leading-relaxed">
               Requires <b>AI Seller</b> (ai_chatter) enabled — the teaser rides the
-              reply, so it never sends an extra message and never fires on a fan who
-              said he’s broke.
+              reply, so it never sends an extra message and never fires
+              while offers are paused after a bank dispute or “stop”.
             </p>
           </div>
         )}
@@ -974,7 +981,7 @@ export default function TipRewardTab({ accountId }: { accountId: string | null }
             <p className="text-[11px] text-fg-dim/70 leading-relaxed">
               Requires <b>AI Seller</b> (ai_chatter) enabled. A free rung keeps an
               ordinary chat warm; a priced rung is still an offer — it won’t go to a fan
-              who said he’s broke or turned one down.
+              whose offers are paused after a bank dispute or “stop”.
             </p>
           </div>
         )}

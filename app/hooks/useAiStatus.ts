@@ -12,6 +12,7 @@ import { useQuery } from "@tanstack/react-query";
 
 import { relay } from "@/lib/relay";
 import { type FanId } from "@/lib/fanId";
+import { useSseConnected } from "@/hooks/useSseConnected";
 
 export type AiState = "active" | "paused" | "companion" | "blocked" | "off";
 
@@ -116,12 +117,12 @@ export type AiStatus = {
 };
 
 export function useAiStatus(accountId: string | null, fanId: FanId | null) {
+  const sseConnected = useSseConnected();
   return useQuery<AiStatus>({
     queryKey: ["ai-status", accountId, fanId],
     enabled: !!accountId && !!fanId,
     queryFn: () => relay.get(`/admin/fans/${accountId}/${fanId}/ai-status`),
-    // A break can lapse at any second and nothing emits an event when it does.
-    refetchInterval: 15_000,
+    refetchInterval: (q) => (q.state.data?.next_action != null || !sseConnected ? 15_000 : 60_000),
     staleTime: 10_000,
   });
 }

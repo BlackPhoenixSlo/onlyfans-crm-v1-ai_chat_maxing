@@ -200,6 +200,18 @@ async def _flip_paid(account_id: str, fan_id: int, message_id: int) -> bool:
     A malformed parse therefore cannot mark an inbound or free message as
     bought, and a repeat of the same notification updates zero rows."""
     async with get_session() as s:
+        unpaid = (await s.execute(
+            select(Message.message_id)
+            .where(Message.account_id == str(account_id),
+                   Message.fan_id == int(fan_id),
+                   Message.message_id == int(message_id),
+                   Message.direction == "out",
+                   Message.price_cents > 0,
+                   or_(Message.is_paid.is_(False), Message.is_paid.is_(None)))
+            .limit(1)
+        )).first()
+        if unpaid is None:
+            return False
         res = await s.execute(
             update(Message)
             .where(Message.account_id == str(account_id),

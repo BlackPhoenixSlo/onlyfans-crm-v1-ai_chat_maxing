@@ -133,8 +133,11 @@ def _order_tips_q(*conditions):
             .order_by(Transaction.occurred_at.desc()))
 
 
-_SQL_IN_CHUNK = 400
+# SQLITE_MAX_VARIABLE_NUMBER is 999 on SQLite builds before 3.32; every
+# batched account/fan key list stays under it with room for the fixed binds
+# (kinds, statuses, since).
 _SQL_KEY_MAX_VARS = 800
+_SQL_IN_CHUNK = _SQL_KEY_MAX_VARS // 2
 
 
 def _chunked(items, size: int = _SQL_IN_CHUNK):
@@ -144,17 +147,23 @@ def _chunked(items, size: int = _SQL_IN_CHUNK):
 
 
 def _key_batches(keys: set[tuple[str, int]], max_vars: int = _SQL_KEY_MAX_VARS):
-    """Yield `(account_ids, fan_ids)` batches bounded below SQLite's bind-variable
-    limit while avoiding cross-account Cartesian blowup for large accounts."""
+    """Yield `(account_ids, fan_ids)` batches of at most `max_vars` ids combined,
+    avoiding cross-account Cartesian blowup for large accounts. The bound covers
+    these key lists only; callers' `allowed` account filter is not chunked, so a
+    scope over ~800 accounts can still exceed SQLite's bind limit."""
+    chunk = max_vars // 2
+    # An account with this many keys gets its own fan_id-chunked batches instead
+    # of sharing one, so its fan list never crosses into other accounts' fan_ids.
+    big_account_fans = chunk // 2
     by_acct: dict[str, list[int]] = {}
     for aid, fid in keys:
         by_acct.setdefault(aid, []).append(fid)
     batch_accts: list[str] = []
     batch_fids: set[int] = set()
     for aid, fids in by_acct.items():
-        if len(fids) >= _SQL_IN_CHUNK // 2:
-            for chunk in _chunked(fids, _SQL_IN_CHUNK):
-                yield [aid], chunk
+        if len(fids) >= big_account_fans:
+            for fid_chunk in _chunked(fids, chunk):
+                yield [aid], fid_chunk
             continue
         new_fids = batch_fids | set(fids)
         if batch_accts and (len(batch_accts) + 1 + len(new_fids)) > max_vars:
@@ -166,6 +175,17 @@ def _key_batches(keys: set[tuple[str, int]], max_vars: int = _SQL_KEY_MAX_VARS):
             batch_fids = new_fids
     if batch_accts:
         yield batch_accts, list(batch_fids)
+
+
+async def _account_names(s, account_ids) -> dict[str, str]:
+    """Account id -> nickname (falling back to the id), chunked under the bind limit."""
+    names: dict[str, str] = {}
+    for acct_chunk in _chunked(account_ids):
+        for a, n in (await s.execute(
+            select(Account.id, Account.nickname).where(Account.id.in_(acct_chunk))
+        )).all():
+            names[a] = n or a
+    return names
 
 
 def _chat_href(account_id: str, fan_id: int, msg_id) -> str:
@@ -194,16 +214,10 @@ async def list_customs(account_id: str | None = Query(None)) -> dict[str, Any]:
             q = q.where(Fan.account_id.in_(allowed))
         owed = (await s.execute(q)).all()
 
-        if not owed:
-            unmarked = await _unmarked(allowed, set())
-            unmarked.sort(key=lambda r: (r["tipped_at"] or "9999"))
-            return {"customs": unmarked, "count": len(unmarked),
-                    "untracked": await _untracked(allowed)}
-
         # The orders behind the debt, shown so the operator can see WHAT was paid
         # without leaving the page — a $100 and a $200 order are different pieces
         # of work, and two $100s are two voice notes.
-        keys = {(r[0], int(r[1])) for r in owed}
+        keys = {(r.account_id, int(r.fan_id)) for r in owed}
         # How far back to scan. The OLDEST debt on the board, minus a burst
         # window so the tip that opened it cannot fall outside its own scan —
         # `customs_owed_at` is stamped with the tip's time, not the sweep's.
@@ -211,7 +225,8 @@ async def list_customs(account_id: str | None = Query(None)) -> dict[str, Any]:
         # query back across all history. A debt older than the floor still shows;
         # only the amount reconstruction is bounded, and it already falls back to
         # `customs_owed_at` below when the scan comes up empty.
-        oldest = min((r[2] for r in owed if r[2] is not None), default=None)
+        oldest = min((r.customs_owed_at for r in owed if r.customs_owed_at is not None),
+                     default=None)
         floor_at = datetime.utcnow() - timedelta(days=_REVIEW_DAYS)
         since = max(oldest - timedelta(minutes=_customs.BURST_MINUTES),
                     floor_at) if oldest is not None else floor_at
@@ -234,7 +249,7 @@ async def list_customs(account_id: str | None = Query(None)) -> dict[str, Any]:
                 Transaction.occurred_at >= since,
             ))).all())
         if tip_batches > 1:
-            tips.sort(key=lambda r: r[3] or datetime.min, reverse=True)
+            tips.sort(key=lambda r: r.occurred_at or datetime.min, reverse=True)
         # EVERY unsettled order per fan, not just the newest — see
         # `_customs.bursts_per_fan`. A man who tips $100 on Monday and $100 on
         # Tuesday is owed two voice notes, and the second had no surface at all:
@@ -243,13 +258,7 @@ async def list_customs(account_id: str | None = Query(None)) -> dict[str, Any]:
         all_bursts = {k: v for k, v in _customs.bursts_per_fan(tips).items()
                       if k in keys}
 
-        names: dict[str, str] = {}
-        for acct_chunk in _chunked({k[0] for k in keys}):
-            for a, n in (await s.execute(
-                select(Account.id, Account.nickname)
-                .where(Account.id.in_(acct_chunk))
-            )).all():
-                names[a] = n or a
+        names = await _account_names(s, {k[0] for k in keys})
 
     out = []
     for acct, fid, owed_at, disp, uname, spend in owed:
@@ -349,14 +358,8 @@ async def _unmarked(allowed: list[str] | None,
                     Fan.fan_id.in_(batch_fids),
                 )
             )).all():
-                fans[(r[0], int(r[1]))] = r
-        names: dict[str, str] = {}
-        for acct_chunk in _chunked({k[0] for k in keys}):
-            for a, n in (await s.execute(
-                select(Account.id, Account.nickname)
-                .where(Account.id.in_(acct_chunk))
-            )).all():
-                names[a] = n or a
+                fans[(r.account_id, int(r.fan_id))] = r
+        names = await _account_names(s, {k[0] for k in keys})
 
     out = []
     # EVERY order, not just the newest — the same correction the owed list above
@@ -368,10 +371,12 @@ async def _unmarked(allowed: list[str] | None,
     for key, bursts in bursts_by_key.items():
         acct, fid = key
         fan = fans.get(key)
-        disp = fan[2] if fan is not None else None
-        uname = fan[3] if fan is not None else None
-        spend = fan[4] if fan is not None else 0
-        cleared_at = fan[5] if fan is not None else None
+        if fan is None:
+            disp = uname = cleared_at = None
+            spend = 0
+        else:
+            disp, uname = fan.of_display_name, fan.of_username
+            spend, cleared_at = fan.lifetime_spend_cents, fan.customs_cleared_at
         for cents, at, msg_id in bursts:
             # Already settled — delivered, or an operator cleared it. Not a
             # question. Per ORDER, so clearing an old one leaves a newer one
@@ -441,13 +446,7 @@ async def _untracked(allowed: list[str] | None) -> list[dict[str, Any]]:
                        AutomationRule.account_id.in_(acct_chunk))
             )).all())
 
-        names: dict[str, str] = {}
-        for acct_chunk in _chunked(tipped_accts):
-            for a, n in (await s.execute(
-                select(Account.id, Account.nickname)
-                .where(Account.id.in_(acct_chunk))
-            )).all():
-                names[a] = n or a
+        names = await _account_names(s, tipped_accts)
 
     return [{"account_id": a, "account_name": names.get(a, a),
              "qualifying_tips": int(n), "biggest_cents": int(mx or 0)}

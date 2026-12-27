@@ -44,19 +44,25 @@ from .pack_claim import voice_line_ok
 #:      "spent": [1],                 # windows closed by a resolver refusal
 #:      "checked_mid": <the last inbound message id the read ran on>}
 #:
-#: `sent` holds 0-2 entries with the early-ask switch off, 0-3 with it on. A new
-#: unlock replaces the whole slot — see `cycle`.
+#: `sent` holds at most one entry per window. A new unlock replaces the whole slot —
+#: see `cycle`.
 KEY = "_hook_upsell"
 
 # The windows, in HIS messages since the unlock, inclusive on both ends.
 #: W0 — asks ONLY, and only when `hook_upsell_early_ask` is on. Off by default:
 #: an ask this soon after a buy belongs to the ordinary ask lane and its caps.
+#: `hook_upsell_early_any` opens the same window for any reason from `ANY_FROM` on.
 EARLY = (1, 4)
+ANY_FROM = 2
+ANY_SLACK_S = 120
 #: W1 — the operator's "his 5th, 6th and 7th reply after a purchase".
 FIRST = (5, 7)
 #: W2 — "check again after another 5-7, or at 14-20 from the start". From the
 #: SAME anchor, so a fan who went quiet does not get a second box in a minute.
 SECOND = (14, 20)
+#: W3, W4, … — W2 again every 13 of his messages (27-33, 40-46, …) for as long as he
+#: keeps chatting inside MAX_AGE_DAYS (owner, 2026-12-27: no stop after W2).
+REPEAT_EVERY = 13
 
 #: An unlock older than this opens no cycle. A man whose last purchase was three
 #: weeks ago is not "just after a buy" by any reading of the operator's ask.
@@ -88,10 +94,10 @@ def _parse(raw) -> datetime | None:
         return None
 
 
-def cycle(state: dict | None, paid_at: datetime | None) -> dict:
+def cycle(state: dict | None, paid_at: datetime | None, *, slack_s: int = 0) -> dict:
     """The slot for the CURRENT purchase — the caller's state, or a fresh one.
 
-    A new unlock starts a new cycle: two sends per purchase means the budget is
+    A new unlock starts a new cycle: one send per window means the budget is
     counted from the anchor, so the old `sent`/`spent`/`checked_mid` must not
     survive it. No anchor at all (he has never unlocked anything) is `{}`, and
     `due` refuses on that.
@@ -100,11 +106,16 @@ def cycle(state: dict | None, paid_at: datetime | None) -> dict:
     `coalesce(purchased_at, created_at)` we read back are formatted by the same
     process, but a microsecond of drift between them would restart the cycle on
     every tick — which is the whole budget silently turning itself off.
+
+    `slack_s`: the ledger later corrects `purchased_at` by the detection lag, and
+    that shift is the same purchase.
     """
     if paid_at is None:
         return {}
     have = _parse((state or {}).get("anchor"))
     if have is not None and have.replace(microsecond=0) == paid_at.replace(microsecond=0):
+        return dict(state or {})
+    if have is not None and abs((paid_at - have).total_seconds()) <= slack_s:
         return dict(state or {})
     return {"anchor": paid_at.isoformat()}
 
@@ -117,25 +128,31 @@ def _closed(state: dict | None) -> set[int]:
     return done
 
 
-def window(state: dict | None, n_since: int, *, early: bool = False) -> int | None:
+def window(state: dict | None, n_since: int, *, early: bool = False,
+           early_any: bool = False) -> int | None:
     """Which window his `n_since`-th message falls in, or None.
 
     `early` is the caller's `hook_upsell_early_ask AND he is asking` — W0 is the
-    asks-only window, so a caller that has no ask never opens it.
+    asks-only window, so a caller that has no ask never opens it. `early_any` is
+    `hook_upsell_early_any`: the same W0 with no ask needed, never on his 1st.
     """
     n = int(n_since)
     done = _closed(state)
-    if early and EARLY[0] <= n <= EARLY[1] and 0 not in done:
+    if ((early or (early_any and n >= ANY_FROM))
+            and EARLY[0] <= n <= EARLY[1] and 0 not in done):
         return 0
     if FIRST[0] <= n <= FIRST[1] and 1 not in done:
         return 1
-    if SECOND[0] <= n <= SECOND[1] and 2 not in done:
-        return 2
+    if n >= SECOND[0]:
+        again, into = divmod(n - SECOND[0], REPEAT_EVERY)
+        if into <= SECOND[1] - SECOND[0] and 2 + again not in done:
+            return 2 + again
     return None
 
 
 def due(state: dict | None, paid_at: datetime | None, *, n_since: int,
-        now: datetime, message_id: int | None, early: bool = False) -> int | None:
+        now: datetime, message_id: int | None, early: bool = False,
+        early_any: bool = False) -> int | None:
     """Is a hook due on THIS inbound, and in which window?
 
     Three questions, cheapest first: is the unlock recent enough to count as
@@ -150,7 +167,7 @@ def due(state: dict | None, paid_at: datetime | None, *, n_since: int,
     seen = (state or {}).get("checked_mid")
     if seen is not None and message_id is not None and int(seen) == int(message_id):
         return None
-    return window(state, n_since, early=early)
+    return window(state, n_since, early=early, early_any=early_any)
 
 
 def stamp_checked(state: dict | None, message_id: int | None) -> dict:

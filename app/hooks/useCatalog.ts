@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { relay, type RelayContext } from "@/lib/relay";
 import { type FanId } from "@/lib/fanId";
+import { useSseConnected } from "@/hooks/useSseConnected";
 
 const KEY = "ai-chatter";
 const BG_CTX: RelayContext = { priority: "background" };
@@ -205,11 +206,14 @@ export interface AiChatterConfig {
   upsell_takes_over?: boolean;
   /** After a buy, one unsolicited priced follow-up rung (engages a silent buyer). */
   post_buy_rung_enabled?: boolean;
+  /** The free after-a-buy bridge also follows mass and scheduled PPVs, never with a
+   *  price. ON by default. */
+  post_buy_all_sales?: boolean;
   /** A genuinely FREE unseen-media thank-you at aftercare after >=2 paid rungs. */
   gift_enabled?: boolean;
   /** The "im filming it rn" active fiction — chargeback surface, 0-EV. OFF default. */
   filming_stall_enabled?: boolean;
-  /** After a buy, on his 5th-7th message (and once more at 14-20), read the thread
+  /** After a buy, on his 5th-7th message (again at 14-20, then every 13), read the thread
    *  for a reason to sell one more set — his ask, what he's doing, or the step up
    *  from what he already bought — and send a vault pack captioned in her voice.
    *  Rides the qualification gate and the vault ask lane. OFF by default. */
@@ -217,11 +221,14 @@ export interface AiChatterConfig {
   /** …and also on his 1st-4th message, ASKS ONLY. Off, an ask that soon after a buy
    *  stays with the ordinary ask lane and its caps. OFF by default. */
   hook_upsell_early_ask?: boolean;
+  /** …and also on his 2nd-4th message for any reason, not only an ask. His 1st stays
+   *  asks-only. ON by default, inert while `hook_upsell_enabled` is off. */
+  hook_upsell_early_any?: boolean;
   /** Reasoning effort for that read: "auto" (one step above the model's weakest) or
    *  one of low/medium/high/max. A pick the account's model doesn't offer falls back
    *  to auto. Default "auto". */
   hook_upsell_effort?: "auto" | "low" | "medium" | "high" | "max";
-  /** 1 = tap out after one unpaid rung; 2 = one win-back discount, then stop. */
+  /** Win-back discounts allowed per session; the engine never gives more than one. */
   stop_after_unpaid_rungs?: number;
   /** Rolling 7-day paid brake → companion for the window (cents). */
   spend_velocity_cap_7d_cents?: number;
@@ -506,12 +513,14 @@ export function useSimulate(accountId: string | null) {
 }
 
 export function useAiChatterSessions(accountId: string | null) {
+  const sseConnected = useSseConnected();
   return useQuery<{ offers: OfferRow[] }>({
     queryKey: [KEY, "sessions", accountId],
     enabled: !!accountId,
     queryFn: () =>
       relay.get(`/admin/ai-chatter/sessions?account_id=${aid(accountId)}`, BG_CTX),
-    refetchInterval: 15_000,
+    refetchInterval: (q) =>
+      (q.state.data?.offers?.some((o) => o.status === "open") || !sseConnected ? 15_000 : 60_000),
     refetchOnWindowFocus: false,
   });
 }

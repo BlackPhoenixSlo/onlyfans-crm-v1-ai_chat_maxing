@@ -79,4 +79,32 @@ describe("Composer phone autofocus guard", () => {
     expect(ta).not.toBeNull();
     expect(document.activeElement).toBe(ta);
   });
+
+  it("does NOT steal focus from an unrelated input focused when it mounts (lazy ChatSurface race)", () => {
+    stubMatchMedia(() => false);
+    const search = document.createElement("input");
+    document.body.appendChild(search);
+    search.focus();
+    try {
+      const { container } = renderComposer();
+      const ta = container.querySelector("textarea");
+      expect(ta).not.toBeNull();
+      expect(document.activeElement).toBe(search);
+    } finally {
+      search.remove();
+    }
+  });
+
+  it("still autofocuses when a non-editable element (row button) holds focus", () => {
+    stubMatchMedia(() => false);
+    const row = document.createElement("button");
+    document.body.appendChild(row);
+    row.focus();
+    try {
+      const { container } = renderComposer();
+      expect(document.activeElement).toBe(container.querySelector("textarea"));
+    } finally {
+      row.remove();
+    }
+  });
 });

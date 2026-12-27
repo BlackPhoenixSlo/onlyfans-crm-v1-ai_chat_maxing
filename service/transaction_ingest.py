@@ -43,7 +43,7 @@ import re
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy import select, text
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -742,6 +742,83 @@ async def _apply_lifetime_delta(account_id: str, fan_id: int, delta_cents: int) 
             raise
 
 
+def _tx_row_matches(prev: Transaction, parsed: dict) -> bool:
+    return (
+        prev.status == parsed["status"]
+        and prev.cleared_at == parsed["cleared_at"]
+        and prev.amount_cents == parsed["amount_cents"]
+        and prev.net_cents == parsed["net_cents"]
+        and prev.fee_cents == parsed["fee_cents"]
+        and prev.vat_cents == parsed["vat_cents"]
+        and prev.description == parsed["description"]
+        and prev.raw_json == parsed["raw_json"]
+        and prev.payout_pending_days == parsed["payout_pending_days"]
+    )
+
+
+async def _write_page_rows(
+    account_id: str, rows: list[dict], *, log_tag: str = "ingest_tx_write_failed"
+) -> tuple[int, int, datetime | None, datetime | None]:
+    """Parse + write one page of OF transaction rows. Each row is parsed in its
+    own try/except so one malformed row never aborts the page. Existing
+    unchanged rows are batch-skipped in one SELECT with zero SQLite writes."""
+    parsed_page: list[tuple[dict, dict]] = []
+    for raw in rows:
+        try:
+            parsed_page.append((raw, _parse_row(raw)))
+        except Exception:
+            log.warning("%s account=%s provider=%s",
+                        log_tag, account_id,
+                        raw.get("id") if isinstance(raw, dict) else None,
+                        exc_info=True)
+
+    pids = [p["provider_id"] for _, p in parsed_page if p["provider_id"]]
+    existing_by_pid: dict[str, Transaction] = {}
+    if pids:
+        try:
+            async with get_session() as s:
+                ex_rows = (await s.execute(
+                    select(Transaction).where(
+                        Transaction.account_id == account_id,
+                        Transaction.provider_transaction_id.in_(pids),
+                    )
+                )).scalars().all()
+            existing_by_pid = {
+                str(r.provider_transaction_id): r for r in ex_rows
+                if r.provider_transaction_id
+            }
+        except Exception:
+            log.warning("%s batch_lookup_failed account=%s", log_tag, account_id, exc_info=True)
+            existing_by_pid = {}
+
+    inserted = patched = 0
+    min_ts: datetime | None = None
+    max_ts: datetime | None = None
+    for raw, parsed in parsed_page:
+        occ = parsed["occurred_at"]
+        if occ is not None:
+            if min_ts is None or occ < min_ts:
+                min_ts = occ
+            if max_ts is None or occ > max_ts:
+                max_ts = occ
+        pid = parsed["provider_id"]
+        prev_row = existing_by_pid.get(str(pid)) if isinstance(pid, (str, int)) else None
+        if prev_row is not None and _tx_row_matches(prev_row, parsed):
+            patched += 1
+            continue
+        try:
+            ins, pat = await _write_one(account_id, raw)
+        except Exception:
+            log.warning("%s account=%s provider=%s",
+                        log_tag, account_id,
+                        raw.get("id") if isinstance(raw, dict) else None,
+                        exc_info=True)
+            continue
+        inserted += ins
+        patched += pat
+    return inserted, patched, min_ts, max_ts
+
+
 async def _write_one(account_id: str, raw: dict) -> tuple[int, int]:
     """Returns (inserted, patched). One transaction per row. See the module
     docstring for the 3-step dedup contract."""
@@ -774,20 +851,30 @@ async def _write_one(account_id: str, raw: dict) -> tuple[int, int]:
                 Transaction.provider_transaction_id == parsed["provider_id"],
             ).limit(1)
         )).scalar_one_or_none()
-        kind = await _maybe_promote_to_rebill(s, account_id, parsed["fan_id"], raw_kind)
-
         if prev is not None:
+            kind = prev.kind
             prev_status = prev.status
             prev_amount = prev.amount_cents
-            prev.status = parsed["status"]
-            prev.cleared_at = parsed["cleared_at"]
-            prev.amount_cents = parsed["amount_cents"]
-            prev.net_cents = parsed["net_cents"]
-            prev.fee_cents = parsed["fee_cents"]
-            prev.vat_cents = parsed["vat_cents"]
-            prev.description = parsed["description"]
-            prev.raw_json = parsed["raw_json"]
-            prev.payout_pending_days = parsed["payout_pending_days"]
+            if (
+                prev.status != parsed["status"]
+                or prev.cleared_at != parsed["cleared_at"]
+                or prev.amount_cents != parsed["amount_cents"]
+                or prev.net_cents != parsed["net_cents"]
+                or prev.fee_cents != parsed["fee_cents"]
+                or prev.vat_cents != parsed["vat_cents"]
+                or prev.description != parsed["description"]
+                or prev.raw_json != parsed["raw_json"]
+                or prev.payout_pending_days != parsed["payout_pending_days"]
+            ):
+                prev.status = parsed["status"]
+                prev.cleared_at = parsed["cleared_at"]
+                prev.amount_cents = parsed["amount_cents"]
+                prev.net_cents = parsed["net_cents"]
+                prev.fee_cents = parsed["fee_cents"]
+                prev.vat_cents = parsed["vat_cents"]
+                prev.description = parsed["description"]
+                prev.raw_json = parsed["raw_json"]
+                prev.payout_pending_days = parsed["payout_pending_days"]
             if prev_status != parsed["status"]:
                 log.info(
                     "ingest_tx_status_flip provider=%s old=%s new=%s",
@@ -815,6 +902,7 @@ async def _write_one(account_id: str, raw: dict) -> tuple[int, int]:
             after_session_kind = "patched"
 
         elif fingerprint_eligible:
+            kind = await _maybe_promote_to_rebill(s, account_id, parsed["fan_id"], raw_kind)
             ws_row = await _fingerprint_lookup(s, account_id, parsed)
             if ws_row is not None:
                 prev_ws_amount = ws_row.amount_cents or 0
@@ -853,6 +941,7 @@ async def _write_one(account_id: str, raw: dict) -> tuple[int, int]:
             else:
                 after_session_kind = "inserted"
         else:
+            kind = await _maybe_promote_to_rebill(s, account_id, parsed["fan_id"], raw_kind)
             after_session_kind = "inserted"
 
         if prev is None and after_session_kind == "inserted":
@@ -1017,9 +1106,26 @@ async def _scan_state(s, account_id: str) -> TransactionScanHistory:
     return row
 
 
-async def _decide_mode(account_id: str) -> str:
+def _row_paused(row: TransactionScanHistory | None) -> bool:
+    return (
+        row is not None and row.paused_until is not None
+        and row.paused_until > datetime.utcnow()
+    )
+
+
+async def _is_paused(account_id: str) -> bool:
+    async with get_session() as s:
+        return _row_paused(await s.get(TransactionScanHistory, account_id))
+
+
+async def _decide_mode(account_id: str) -> Literal["paused", "backfill", "refresh"]:
+    """Scan mode for the supervisor, or "paused" — one read answers both,
+    taken per account right before it is classified so a pause committed
+    mid-cycle is honoured."""
     async with get_session() as s:
         row = await s.get(TransactionScanHistory, account_id)
+        if _row_paused(row):
+            return "paused"
         if row is None or not row.fully_backfilled:
             return "backfill"
         return "refresh"
@@ -1337,7 +1443,10 @@ async def run_one_tick(account_id: str, *, mode: str = "refresh") -> dict:
                     if not rows:
                         floor_reached = True
                         break
-                    page_ids = {raw.get("id") for raw in rows if raw.get("id") is not None}
+                    page_ids = {
+                        raw.get("id") for raw in rows
+                        if isinstance(raw, dict) and raw.get("id") is not None
+                    }
                     if page_ids and page_ids <= seen_tx_ids:
                         log.warning(
                             "ingest_tx_repeated_page account=%s page=%d offset=%d — "
@@ -1346,23 +1455,14 @@ async def run_one_tick(account_id: str, *, mode: str = "refresh") -> dict:
                         )
                         break
                     seen_tx_ids |= page_ids
-                    for raw in rows:
-                        occ = _parse_iso(raw.get("createdAt"))
-                        if occ is not None:
-                            if rows_min_ts is None or occ < rows_min_ts:
-                                rows_min_ts = occ
-                            if rows_max_ts is None or occ > rows_max_ts:
-                                rows_max_ts = occ
-                        try:
-                            ins, pat = await _write_one(account_id, raw)
-                        except Exception:
-                            log.warning(
-                                "ingest_tx_write_failed account=%s provider=%s",
-                                account_id, raw.get("id"), exc_info=True,
-                            )
-                            continue
-                        inserted += ins
-                        patched += pat
+                    ins, pat, p_min, p_max = await _write_page_rows(
+                        account_id, rows, log_tag="ingest_tx_write_failed")
+                    inserted += ins
+                    patched += pat
+                    if p_min is not None and (rows_min_ts is None or p_min < rows_min_ts):
+                        rows_min_ts = p_min
+                    if p_max is not None and (rows_max_ts is None or p_max > rows_max_ts):
+                        rows_max_ts = p_max
                     pages += 1
                     if not resp.get("hasMore"):
                         floor_reached = True
@@ -1530,13 +1630,10 @@ async def run_fast_tick(account_id: str) -> dict:
     client = _client_for(account_id)
     if client is None:
         return {"rows_inserted": 0, "rows_patched": 0, "error": "no_session"}
-    # Purchase notifications FIRST, and independently of the ledger fetch below.
-    # The ledger is the money record but it lands hours late (measured 209/560/628
-    # min), so it is useless for "did he just buy?". OF's purchases notification
-    # names the exact message id the moment it is paid — flipping is_paid off it
-    # lets ai_chatter._resolve_open_offers close the offer on its next tick via the
-    # path it already uses. Writes NO money: the ledger stays the sole revenue
-    # writer, so nothing here can double-count. Never raises.
+    # Purchase notifications FIRST, and independently of the ledger fetch below:
+    # flips is_paid off the notification's exact message id without writing
+    # revenue, while the fast ledger poll below lands new PPV/tip/rebill rows
+    # within one 30s tick (and batch-skips unchanged rows with zero writes).
     await purchase_notifications.poll_purchases(
         account_id, client, limit=_FAST_PAGE_LIMIT)
     try:
@@ -1546,38 +1643,14 @@ async def run_fast_tick(account_id: str) -> dict:
         log.debug("ingest_tx_fast_fetch_failed account=%s", account_id, exc_info=True)
         return {"rows_inserted": 0, "rows_patched": 0, "error": repr(e)}
     rows = resp.get("list") or []
-    inserted = patched = 0
     lock = _tick_locks[account_id]
     async with lock:
-        for raw in rows:
-            try:
-                ins, pat = await _write_one(account_id, raw)
-            except Exception:
-                log.warning("ingest_tx_fast_write_failed account=%s provider=%s",
-                            account_id, raw.get("id"), exc_info=True)
-                continue
-            inserted += ins
-            patched += pat
-    if inserted or patched:
+        inserted, patched, _, _ = await _write_page_rows(
+            account_id, rows, log_tag="ingest_tx_fast_write_failed")
+    if inserted:
         log.info("ingest_tx_fast account=%s inserted=%d patched=%d",
                  account_id, inserted, patched)
     return {"rows_inserted": inserted, "rows_patched": patched, "error": None}
-
-
-async def _paused_account_ids(account_ids: list[str]) -> set[str]:
-    """Batch pause check across the cycle's accounts."""
-    if not account_ids:
-        return set()
-    now = datetime.utcnow()
-    async with get_session() as s:
-        rows = (await s.execute(
-            select(TransactionScanHistory.account_id).where(
-                TransactionScanHistory.account_id.in_(account_ids),
-                TransactionScanHistory.paused_until.is_not(None),
-                TransactionScanHistory.paused_until > now,
-            )
-        )).all()
-    return {r[0] for r in rows}
 
 
 async def start_fast_poll() -> None:
@@ -1601,13 +1674,8 @@ async def start_fast_poll() -> None:
             ]
             wanted = await _fast_poll_account_ids()
             account_ids = [aid for aid in account_ids if aid in wanted]
-            paused = await _paused_account_ids(account_ids)
-            paused_at = time.monotonic()
             for aid in account_ids:
-                if time.monotonic() - paused_at > 1.0:
-                    paused = await _paused_account_ids(account_ids)
-                    paused_at = time.monotonic()
-                if aid in paused:
+                if await _is_paused(aid):
                     continue
                 try:
                     await run_fast_tick(aid)
@@ -1802,18 +1870,17 @@ async def start_supervisor() -> None:
                 elapsed = time.monotonic() - cycle_started
                 await asyncio.sleep(max(_MIN_CYCLE_GAP_S, _TICK_INTERVAL_S - elapsed))
                 continue
-            refresh_aids: list[str] = []
+            # Classify each account right before dispatch: a pause committed
+            # during an earlier account's tick (fast poll, /run failure path)
+            # must stop this one.
             backfill_aids: list[str] = []
-            paused = await _paused_account_ids(account_ids)
             for aid in account_ids:
-                if aid in paused:
+                mode = await _decide_mode(aid)
+                if mode == "paused":
                     continue
-                if (await _decide_mode(aid)) == "backfill":
+                if mode == "backfill":
                     backfill_aids.append(aid)
-                else:
-                    refresh_aids.append(aid)
-
-            for aid in refresh_aids:
+                    continue
                 try:
                     await run_one_tick(aid, mode="refresh")
                 except Exception as e:
@@ -1825,6 +1892,10 @@ async def start_supervisor() -> None:
 
                 async def _bf(aid: str) -> None:
                     async with sem:
+                        # Queued behind the refresh pass and the semaphore;
+                        # a pause may have landed since classification.
+                        if await _is_paused(aid):
+                            return
                         try:
                             await run_one_tick(aid, mode="backfill")
                         except Exception as e:

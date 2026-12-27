@@ -97,7 +97,6 @@ def standing_badge(*, engine_on: bool, blacklisted: bool, skip_reason: str | Non
                    rhythm_wake_at: datetime | None,
                    paused_until: datetime | None,
                    companion_until: datetime | None,
-                   post_buy_until: datetime | None,
                    rhythm_away: RhythmAway = RhythmAway()) -> Badge:
     """The durable reasons she is not answering, in the engine's own precedence —
     master switch, blacklist, skip_list, then the three timed states. First hit wins,
@@ -122,14 +121,10 @@ def standing_badge(*, engine_on: bool, blacklisted: bool, skip_reason: str | Non
                      _iso(paused_until))
     if companion_until is not None:
         return Badge("companion", "Talking, not selling",
-                     "He said he's broke or asked to just talk. The conversation "
+                     "He asked to just talk, or hit the 7-day spend cap. The conversation "
                      "stays on; no price goes in front of him. (A bot accusation no "
                      "longer lands him here — it's counted, but he stays sellable.)",
                      _iso(companion_until))
-    if post_buy_until is not None:
-        return Badge("companion", "Talking, not selling",
-                     "Post-purchase ease-off — he just bought; no price goes in "
-                     "front of him yet.", _iso(post_buy_until))
     return ACTIVE
 
 

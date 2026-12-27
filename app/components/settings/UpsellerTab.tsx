@@ -265,8 +265,9 @@ export default function UpsellerTab({ accountId }: { accountId: string | null })
                 When he&apos;s mid-scene — actually sexting, actually replying — the PPV is
                 attached instead of hoping the AI volunteers one. That moment
                 is <b>24× more likely to end in a sale</b> than an ordinary message, and
-                the AI was mid-conversation right through it. A man who said he&apos;s broke, turned an
-                offer down, or asked for it to stop is still never priced.
+                the AI was mid-conversation right through it. The reply to a man who says
+                he&apos;s broke or turns an offer down never carries a price, and a bank dispute
+                or &quot;stop&quot; pauses offers for 12 hours.
               </span>
             </span>
           </label>
@@ -288,8 +289,8 @@ export default function UpsellerTab({ accountId }: { accountId: string | null })
               chatting, and nobody ever asks them for a penny. After this many of{" "}
               <b>his</b> messages with no offer in front of him — the seller&apos;s{" "}
               <i>or</i> a chatter&apos;s — one goes there anyway. 15 is a reasonable floor. The
-              brakes still apply — a fan who said he&apos;s broke is never asked, however
-              long he talks.
+              brakes still apply — a man who turned an offer down or just wants to
+              talk isn&apos;t asked.
             </div>
           </label>
         </div>
@@ -704,6 +705,19 @@ export default function UpsellerTab({ accountId }: { accountId: string | null })
             </span>
           </label>
           <label className="flex items-start gap-2 cursor-pointer text-sm">
+            <input type="checkbox" className="mt-0.5" checked={!!cfg.post_buy_all_sales}
+              onChange={(e) => set({ post_buy_all_sales: e.target.checked })} />
+            <span>
+              <span className="font-medium">Also follow up mass and scheduled PPV buys</span>
+              <span className="block text-fg-dim text-xs">
+                A fan who unlocks a mass or scheduled PPV and stays silent gets one free
+                message a few minutes later. No paid offer until he writes back. After a
+                chatter&apos;s own PPV nothing is sent, but if he talks he counts as a
+                fresh buyer.
+              </span>
+            </span>
+          </label>
+          <label className="flex items-start gap-2 cursor-pointer text-sm">
             <input type="checkbox" className="mt-0.5" checked={!!cfg.gift_enabled}
               onChange={(e) => set({ gift_enabled: e.target.checked })} />
             <span>
@@ -725,8 +739,8 @@ export default function UpsellerTab({ accountId }: { accountId: string | null })
               onChange={(e) => set({ hook_upsell_enabled: e.target.checked })} />
             <span>
               <span className="font-medium">
-                Upsell on what he&apos;s doing or asking (5-7 messages after a buy, once
-                more at 14-20)
+                Upsell on what he&apos;s doing or asking (5-7 messages after a buy,
+                again at 14-20, then every 13)
               </span>
               <span className="block text-fg-dim text-xs">
                 After he buys, the model reads his next few messages for a reason to
@@ -736,7 +750,8 @@ export default function UpsellerTab({ accountId }: { accountId: string | null })
                 priced like a PPV Library ask (a rung above his biggest buy; a
                 walk-down if he ignored it). If the vault has nothing exact, the
                 closest thing goes instead, captioned honestly (&quot;not exactly …
-                but&quot;). At most twice per purchase, on top of every other offer;
+                but&quot;). Keeps going while he chats, up to 14 days after the buy, one
+                such pack open at a time, on top of every other offer;
                 never on top of a chatter&apos;s live sale; never a cold message. Needs
                 the vault lane on (it is by default) and a DESCRIBED vault.
               </span>
@@ -757,6 +772,22 @@ export default function UpsellerTab({ accountId }: { accountId: string | null })
                   Off: an ask that soon after a buy stays with the normal ask lane and
                   its caps (&quot;keep waiting&quot;). On: the hook answers it, outside
                   the caps, once per purchase.
+                </span>
+              </span>
+            </label>
+            <label className="flex items-start gap-2 cursor-pointer text-sm">
+              <input type="checkbox" className="mt-0.5"
+                checked={!!cfg.hook_upsell_early_any}
+                disabled={!cfg.hook_upsell_enabled}
+                onChange={(e) => set({ hook_upsell_early_any: e.target.checked })} />
+              <span>
+                <span className="font-medium">
+                  Also sell early for any reason (his 2nd-4th message after a buy)
+                </span>
+                <span className="block text-fg-dim text-xs">
+                  On: what he&apos;s doing or more of what he bought counts too, not
+                  only an ask. Still one early pack per purchase. His 1st message is
+                  not affected.
                 </span>
               </span>
             </label>
@@ -784,16 +815,10 @@ export default function UpsellerTab({ accountId }: { accountId: string | null })
           </div>
           <div className="text-sm space-y-1 pt-1">
             <div className="text-fg-dim text-xs">If he doesn&apos;t buy an offer</div>
-            <label className="flex items-center gap-2">
-              <input type="radio" name="winback" checked={(cfg.stop_after_unpaid_rungs ?? 1) === 1}
-                onChange={() => set({ stop_after_unpaid_rungs: 1 })} />
-              Tap out after one unpaid offer (no discount)
-            </label>
-            <label className="flex items-center gap-2">
-              <input type="radio" name="winback" checked={(cfg.stop_after_unpaid_rungs ?? 1) === 2}
-                onChange={() => set({ stop_after_unpaid_rungs: 2 })} />
-              One win-back discount, then stop <span className="text-fg-dim text-xs">(recommended — he has to work for it)</span>
-            </label>
+            <div>
+              If he objected to the price and hasn&apos;t bought after 90 minutes, the offer
+              is pulled and sent again cheaper, once.
+            </div>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
             <label className="space-y-1 text-sm">

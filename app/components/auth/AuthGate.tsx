@@ -30,9 +30,12 @@ export default function AuthGate({ children }: { children: React.ReactNode }) {
 
   // Self-rendering auth pages: render their own children regardless.
   if (pathname === "/login" || pathname === "/chatter-login") return <>{children}</>;
+  // Owner principal always wins over chatter; once resolved (from /auth/me or
+  // warm authSnapshot), open the gate immediately without waiting on /chatter/me.
+  if (user) return <>{children}</>;
   // Wait for BOTH probes to settle so we don't flash <Landing> before
   // chatter detection completes (or vice versa).
   if (userLoading || chatterLoading) return null;
-  if (user || chatter) return <>{children}</>;
+  if (chatter) return <>{children}</>;
   return <Landing />;
 }

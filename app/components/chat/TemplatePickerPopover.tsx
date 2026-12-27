@@ -1,0 +1,195 @@
+"use client";
+
+/**
+ * TemplatePicker — popover for picking a saved reply or the welcome
+ * message template, then inserting it into the composer.
+ *
+ * Two sources merged into one list:
+ *   • OF welcome message (badge: 👋) — only one per account.
+ *   • Local saved replies — Fastt-side, since OF rejects template
+ *     creates for everything else.
+ *
+ * Pick a row → its text fills the textarea + its media attaches to the
+ * outgoing message.
+ */
+
+import { useLayoutEffect, useMemo } from "react";
+
+import { useSavedReplies } from "@/hooks/useSavedReplies";
+import { useTemplates } from "@/hooks/useTemplates";
+import type { OFMessageTemplate } from "@/lib/relay";
+import { fromLocal, type PickedTemplate } from "./TemplatePicker";
+
+function fromOF(t: OFMessageTemplate): PickedTemplate {
+  return {
+    source: "of",
+    text: stripHtml(t.displayText || t.text),
+    displayText: t.displayText || t.text,
+    mediaCount: t.mediaCount ?? (t.media?.length ?? 0),
+    price: t.price ?? 0,
+    lockedText: !!t.lockedText,
+    isWelcome: t.template === "reply_on_subscribe",
+    media: (t.media ?? []).map((m) => ({
+      id: m.id,
+      type: (m.type as PickedTemplate["media"][number]["type"]) || "photo",
+      files: m.files ?? null,
+    })),
+    previews: [],
+    taggedUsers: [],
+  };
+}
+
+function templateHasNoImageMedia(t: PickedTemplate): boolean {
+  if (!t.media || t.media.length === 0) return true;
+  return !t.media.some((m) => {
+    const tp = (m.type || "").toLowerCase();
+    return tp !== "gif";
+  });
+}
+
+export function TemplatePickerPopover({
+  accountId,
+  search,
+  onPick,
+  hideImageTemplates,
+  onClose,
+  onFirstItem,
+}: {
+  accountId: string | null;
+  search: string;
+  onPick: (t: PickedTemplate) => void;
+  hideImageTemplates?: boolean;
+  onClose: () => void;
+  onFirstItem: (t: PickedTemplate | null) => void;
+}) {
+  const tplQ = useTemplates(accountId);
+  const replyQ = useSavedReplies(accountId);
+
+  // Welcome first (it's most-often used as the high-leverage reply),
+  // then saved replies — newest-edit first as the local API returns.
+  const welcome = (tplQ.data ?? []).find((t) => t.template === "reply_on_subscribe");
+  const ofRows: PickedTemplate[] = welcome ? [fromOF(welcome)] : [];
+  const localRows: PickedTemplate[] = (replyQ.data ?? []).map(fromLocal);
+  const allItems = [...ofRows, ...localRows];
+  const visibleByImageFilter = hideImageTemplates
+    ? allItems.filter(templateHasNoImageMedia)
+    : allItems;
+  const hiddenCount = hideImageTemplates ? allItems.length - visibleByImageFilter.length : 0;
+
+  // Search across title, body text, and script id — case-insensitive.
+  const items = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return visibleByImageFilter;
+    return visibleByImageFilter.filter((t) => {
+      if (t.title && t.title.toLowerCase().includes(q)) return true;
+      if (t.text && t.text.toLowerCase().includes(q)) return true;
+      if (t.scriptId && t.scriptId.toLowerCase().includes(q)) return true;
+      return false;
+    });
+  }, [search, visibleByImageFilter]);
+
+  const first = items[0] ?? null;
+  useLayoutEffect(() => {
+    onFirstItem(first);
+    return () => onFirstItem(null);
+  }, [first, onFirstItem]);
+
+  const loading = tplQ.isFetching || replyQ.isFetching;
+  const err = tplQ.error || replyQ.error;
+
+  return (
+    <>
+      <div className="px-3 pb-1.5 text-[10px] text-fg-dim border-b border-border">
+        {loading
+          ? "Loading…"
+          : `${items.length} of ${visibleByImageFilter.length}`}
+        {search && items.length > 0 && " · Enter to pick first"}
+      </div>
+      <div className="flex-1 overflow-y-auto">
+            {err && (
+              <div className="px-3 py-2 text-xs text-err">
+                {(err as Error).message || "failed"}
+              </div>
+            )}
+            {!loading && items.length === 0 && (
+              <div className="px-3 py-4 text-xs text-fg-dim text-center">
+                {search
+                  ? `No templates match "${search}".`
+                  : hideImageTemplates && allItems.length > 0
+                    ? `No text/GIF-only templates. ${allItems.length} hidden because they contain images.`
+                    : "No templates yet. Create one in Settings → Templates."}
+              </div>
+            )}
+            {hiddenCount > 0 && items.length > 0 && !search && (
+              <div className="px-3 py-1.5 text-[10px] text-fg-dim border-b border-border/40 bg-bg/40">
+                {hiddenCount} template{hiddenCount === 1 ? "" : "s"} hidden — contain images, not supported here.
+              </div>
+            )}
+            {items.map((t, i) => (
+              <button
+                key={`${t.source}:${t.title ?? i}:${i}`}
+                type="button"
+                onClick={() => { onPick(t); onClose(); }}
+                className="w-full text-left px-3 py-2 border-b border-border/40 hover:bg-bg-elev-1 transition-colors"
+              >
+                <div className="flex items-center flex-wrap md:flex-nowrap gap-x-2 gap-y-0.5 mb-0.5">
+                  {t.isWelcome && (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-accent/15 text-accent">👋 welcome</span>
+                  )}
+                  {t.source === "local" && (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-bg-elev-1 text-fg-dim">local</span>
+                  )}
+                  {t.title && (
+                    <span className="text-[10px] font-medium text-fg">{t.title}</span>
+                  )}
+                  {t.mediaCount > 0 && (
+                    <span className="text-[10px] text-fg-dim">📎 {t.mediaCount}</span>
+                  )}
+                  {t.gifId && (
+                    <span className="text-[10px] text-fg-dim" title="Includes a GIF">
+                      🎬<span className="md:hidden"> gif</span>
+                    </span>
+                  )}
+                  {t.scriptId && (
+                    <span
+                      className="text-[10px] px-1 rounded bg-accent/10 text-accent"
+                      title={`Part of script "${t.scriptId}" · step ${t.scriptStep ?? "?"}`}
+                    >
+                      ▶ {t.scriptId}{t.scriptStep != null ? `·${t.scriptStep}` : ""}
+                    </span>
+                  )}
+                  {t.price > 0 && (
+                    <span className="text-[10px] text-warn">🔒 ${t.price.toFixed(2)}</span>
+                  )}
+                  {t.previews.length > 0 && (
+                    <span className="text-[10px] text-fg-dim" title="Free previews on apply">
+                      👁 {t.previews.length}<span className="md:hidden"> free</span>
+                    </span>
+                  )}
+                  {t.taggedUsers.length > 0 && (
+                    <span className="text-[10px] text-accent" title="@-tags applied on pick">
+                      @{t.taggedUsers.length}<span className="md:hidden"> tagged</span>
+                    </span>
+                  )}
+                </div>
+                <div className="text-sm md:text-xs text-fg line-clamp-2">{t.text}</div>
+              </button>
+            ))}
+      </div>
+    </>
+  );
+}
+
+function stripHtml(s: string): string {
+  return s
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/p\s*>/gi, "\n")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, "\"")
+    .replace(/&#39;/g, "'")
+    .trim();
+}

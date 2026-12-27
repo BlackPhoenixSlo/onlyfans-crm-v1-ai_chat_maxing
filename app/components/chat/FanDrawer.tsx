@@ -21,13 +21,13 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { useFan } from "@/hooks/useFan";
 import { useAccountLabel } from "@/hooks/useAccounts";
-import { OF_USER_STALE_MS, useOFUser } from "@/hooks/useOFUser";
+import { isSlimOFUser, OF_USER_STALE_MS, useOFUser } from "@/hooks/useOFUser";
 import { useMassExclude, type MassExcludeKind } from "@/hooks/useMassExclude";
-import { useFanActivity } from "@/hooks/useLastPurchases";
 import { useFanPpvHistory, type PpvHistoryItem } from "@/hooks/useFanPpvHistory";
 import { useFanChatMedia, type FanChatMediaItem } from "@/hooks/useFanChatMedia";
 import { stripOFHtml } from "@/lib/ofHtml";
 import { relay, type FanRecord, type OFChatItem, type VaultMedia } from "@/lib/relay";
+import { markNextRefresh } from "@/lib/refreshBypass";
 import { proxyImage, proxyScrubFrame } from "@/lib/mediaUrl";
 import { type FanId } from "@/lib/fanId";
 import { cn, fmtRelTime, interpretSubStatus } from "@/lib/utils";
@@ -146,24 +146,77 @@ export function FanDrawer({
   const { data: fan, isLoading, update } = useFan(accountId, fanId);
   const accountLabel = useAccountLabel(accountId);
   const ofUserQ = useOFUser(accountId, fanId);
-  // Wrapped in a stable single-element array so the underlying useQueries
-  // sees the same identity unless accountId actually changes.
-  const lastPurchaseAccountIds = useMemo(() => [accountId], [accountId]);
-  const activity = useFanActivity(lastPurchaseAccountIds);
-  const lastPurchase = activity.lastPurchase.get(`${accountId}:${fanId}`) ?? null;
-  const recentSpend = activity.recentSpend.get(`${accountId}:${fanId}`) ?? 0;
+  const qc = useQueryClient();
   // Ledger page size — DB-side, bumped 20 at a time by Load more.
   const [salesLimit, setSalesLimit] = useState(12);
   const ppvHistoryQ = useFanPpvHistory(accountId, fanId, salesLimit);
+
+  // Read last purchase + spend from our local ledger (ppvHistoryQ) instead of
+  // firing an OF /payouts/transactions call on every drawer open. If ChatList
+  // already populated ["last-purchases", accountId], fold it in passively with
+  // zero network fetch.
+  const { lastPurchase, recentSpend } = useMemo(() => {
+    let lp: string | null = ppvHistoryQ.data?.summary.last_purchase_at ?? null;
+    let spend = ppvHistoryQ.data?.summary.total_cents ?? 0;
+    const cachedTxs = qc.getQueryData<Array<{
+      amount?: number;
+      net?: number;
+      createdAt?: string;
+      user?: { id?: number | string };
+    }>>(["last-purchases", accountId]);
+    if (Array.isArray(cachedTxs)) {
+      let cachedSpend = 0;
+      for (const row of cachedTxs) {
+        if (String(row.user?.id ?? "") !== String(fanId)) continue;
+        const amount = typeof row.amount === "number" ? row.amount : (row.net ?? 0);
+        if (amount <= 0) continue;
+        cachedSpend += Math.round(amount * 100);
+        if (row.createdAt && (!lp || Date.parse(row.createdAt) > Date.parse(lp))) {
+          lp = row.createdAt;
+        }
+      }
+      if (cachedSpend > spend) spend = cachedSpend;
+    }
+    return { lastPurchase: lp, recentSpend: spend };
+  }, [ppvHistoryQ.data?.summary.last_purchase_at, ppvHistoryQ.data?.summary.total_cents, qc, accountId, fanId]);
+
+  // Below-the-fold Sales / Unsold PPVs gallery: defer both OF /chats/{id}/media
+  // calls until the bottom section nears the drawer's scroll viewport (or the
+  // user clicks Refresh).
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const gallerySentinelRef = useRef<HTMLDivElement | null>(null);
+  const [galleryVisible, setGalleryVisible] = useState(false);
+  useEffect(() => {
+    setGalleryVisible(false);
+  }, [accountId, fanId]);
+  useEffect(() => {
+    if (!open || galleryVisible) return;
+    const target = gallerySentinelRef.current;
+    if (!target) return;
+    if (typeof IntersectionObserver === "undefined") {
+      setGalleryVisible(true);
+      return;
+    }
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setGalleryVisible(true);
+          obs.disconnect();
+        }
+      },
+      { root: scrollContainerRef.current, rootMargin: "200px 0px" },
+    );
+    obs.observe(target);
+    return () => obs.disconnect();
+  }, [open, galleryVisible, fan]);
+
   // OF gallery for thumbnails + message text — gated on the drawer
-  // being open AND the local ledger showing at least one PPV. Avoids
-  // a wasted upstream call on every drawer mount. Cursor-paginated via
-  // `last_id`; Load more calls fetchNextPage() so older pages append
-  // rather than refetching the entire list.
+  // being open, scrolled near the Sales section, AND the local ledger
+  // showing at least one PPV.
   const chatMediaQ = useFanChatMedia(accountId, fanId, {
     purchased: true,
     limit: 20,
-    enabled: open && (ppvHistoryQ.data?.items.length ?? 0) > 0,
+    enabled: open && galleryVisible && (ppvHistoryQ.data?.items.length ?? 0) > 0,
   });
   // Flatten all loaded pages into one list for the row builder.
   const chatMediaFlat = useMemo(
@@ -171,14 +224,12 @@ export function FanDrawer({
     [chatMediaQ.data],
   );
 
-  // Unsold PPVs — same OF endpoint, drop `purchased=1`. We still pin
-  // to `from_user=<accountId>` so we get creator-sent items only.
-  // Filter for paid + not-yet-opened items; show the latest 2 at the
-  // bottom of the drawer. Gated identically to the Sales call.
+  // Unsold PPVs — same OF endpoint, drop `purchased=1`. Deferred until the
+  // bottom gallery section approaches the drawer's scroll viewport.
   const unsoldChatMediaQ = useFanChatMedia(accountId, fanId, {
     purchased: false,
     limit: 20,
-    enabled: open,
+    enabled: open && galleryVisible,
   });
   const unsoldPpvs = useMemo<FanChatMediaItem[]>(() => {
     const all = unsoldChatMediaQ.data?.pages.flatMap((p) => p.list) ?? [];
@@ -192,8 +243,12 @@ export function FanDrawer({
   // this fan + refetch both filter modes. Used when the operator knows
   // the fan just unlocked something and doesn't want to wait the 30 min
   // SWR window for the panel to catch up.
-  const qc = useQueryClient();
   const refreshChatMedia = () => {
+    setGalleryVisible(true);
+    markNextRefresh(`fan-chat-media:${accountId}:${fanId}:true`);
+    markNextRefresh(`fan-chat-media:${accountId}:${fanId}:false`);
+    markNextRefresh(`last-purchases:${accountId}`);
+    markNextRefresh(`of-user:${accountId}:${fanId}`);
     void qc.invalidateQueries({
       queryKey: ["fan-chat-media", accountId, fanId],
       exact: false,
@@ -223,10 +278,11 @@ export function FanDrawer({
   // chat-list value for an instant first paint, then our local SQLite mirror so the
   // panel never blanks when OF is slow/unreachable. On blur we write through to OF
   // AND our local row so the two stay in sync.
-  const ofDisplayName = ofUserQ.isSuccess
+  const hasFullOFUser = ofUserQ.isSuccess && !isSlimOFUser(ofUserQ.data);
+  const ofDisplayName = hasFullOFUser
     ? (ofUserQ.data?.displayName ?? "")
     : (chat.withUser.displayName ?? "");
-  const ofNotice = ofUserQ.isSuccess
+  const ofNotice = hasFullOFUser
     ? (ofUserQ.data?.notice ?? "")
     : (chat.withUser.notice ?? "");
   const effectiveNickname = ofDisplayName || fan?.custom_nickname || "";
@@ -270,8 +326,9 @@ export function FanDrawer({
   const refreshBeforeEdit = useCallback(() => {
     if (Date.now() - editRefreshAtRef.current < OF_USER_STALE_MS) return;
     editRefreshAtRef.current = Date.now();
+    markNextRefresh(`of-user:${accountId}:${fanId}`);
     void ofRefetch();
-  }, [ofRefetch]);
+  }, [ofRefetch, accountId, fanId]);
   // The OF write-through (custom name / private note) is fire-and-forget and
   // hits a different backend than the local PATCH. When it rejects the local
   // mirror still updates, so without this the panel shows a value OF never
@@ -368,7 +425,7 @@ export function FanDrawer({
           )}
         </header>
 
-        <div className="flex-1 min-h-0 overflow-y-auto p-4 flex flex-col gap-4">
+        <div ref={scrollContainerRef} className="flex-1 min-h-0 overflow-y-auto p-4 flex flex-col gap-4">
           {isLoading && (
             <div className="text-xs text-fg-dim">Loading fan profile…</div>
           )}
@@ -554,7 +611,7 @@ export function FanDrawer({
                 );
               })()}
 
-              <div className="order-5 md:order-none">
+              <div ref={gallerySentinelRef} className="order-5 md:order-none">
               <PpvSalesSection
                 items={ppvHistoryQ.data?.items ?? []}
                 loading={ppvHistoryQ.isLoading}
@@ -609,15 +666,23 @@ export function FanDrawer({
       </aside>
   );
 
-  if (pinned) return panel;
   return (
     <div
-      className={cn(
-        "absolute inset-0 z-30 flex pointer-events-none",
-        overlayHideOnDesktopWhenPinned && "md:hidden",
-      )}
+      className={
+        pinned
+          ? "contents"
+          : cn(
+              "absolute inset-0 z-30 flex pointer-events-none",
+              overlayHideOnDesktopWhenPinned && "md:hidden",
+            )
+      }
     >
-      <div className="flex-1 min-w-14 sm:min-w-0 bg-black/40 pointer-events-auto" onClick={onClose} />
+      {!pinned && (
+        <div
+          className="flex-1 min-w-14 sm:min-w-0 bg-black/40 pointer-events-auto"
+          onClick={onClose}
+        />
+      )}
       {panel}
     </div>
   );

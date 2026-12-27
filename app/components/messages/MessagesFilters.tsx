@@ -12,7 +12,7 @@
  * inline "≥2 chars" hint matches the backend's 400 response.
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 
 import { Button, Input } from "@/components/ui/primitives";
@@ -73,12 +73,18 @@ export default function MessagesFilters({
   const renderStatus = showStatus && type !== "free";
   const employeeDisabled = direction === "in";
   const accounts = useActiveAccounts();
+  // Share ["employees", "all"] with EmployeeContext / useRoster so /messages
+  // reuses the already-fetched roster instead of firing a duplicate request.
   const empQ = useQuery<EmployeesResp>({
-    queryKey: ["employees", "active"],
-    queryFn: () => relay.get<EmployeesResp>("/admin/employees?include_disabled=false"),
+    queryKey: ["employees", "all"],
+    queryFn: () => relay.get<EmployeesResp>("/admin/employees?include_disabled=true"),
     staleTime: 5 * 60_000,
     refetchOnWindowFocus: false,
   });
+  const activeEmployees = useMemo(
+    () => (empQ.data?.employees ?? []).filter((e) => e.is_active),
+    [empQ.data?.employees],
+  );
 
   // Local mirror so typing feels instant; we only push upstream after the
   // string has been stable for 250ms. Reset when the parent string clears.
@@ -124,7 +130,7 @@ export default function MessagesFilters({
           className="bg-bg border border-border rounded-lg px-2 py-1.5 text-xs text-fg focus:outline-none focus:border-accent disabled:opacity-50 disabled:cursor-not-allowed"
         >
           <option value="">All employees</option>
-          {(empQ.data?.employees ?? []).map((e) => (
+          {activeEmployees.map((e) => (
             <option key={e.id} value={e.id}>
               {e.display_name}
             </option>

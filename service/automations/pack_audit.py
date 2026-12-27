@@ -216,7 +216,7 @@ async def audit_ask(account_id: str, media: list[int], claim: Claim,
         solo = set(await content_resolver.solo_only(account_id, media))
         others = [m for m in media if m not in solo]
         if others:
-            bad.append(f"{len(others)} with someone else in them: {others[:4]}")
+            bad.append(f"{len(others)} not sendable or with someone else in them: {others[:4]}")
     return bad
 
 

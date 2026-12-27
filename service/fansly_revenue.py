@@ -268,7 +268,7 @@ async def _mark_scanned(account_id: str, *, inserted: int) -> None:
     pause backoff works. An earlier revision also force-cleared
     `paused_until` on every tick, which quietly disabled that backoff
     permanently — a one-off repair of pre-existing stale failures was written
-    as forever behaviour. It is not restored here: `_paused_account_ids` is checked
+    as forever behaviour. It is not restored here: `_is_paused` is checked
     before the tick runs, so this line could never have un-paused an account
     anyway; a genuinely paused account is cleared by its backoff expiring,
     exactly as on OF.

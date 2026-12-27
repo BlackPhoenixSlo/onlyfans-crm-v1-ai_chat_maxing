@@ -25,6 +25,7 @@ from __future__ import annotations
 import importlib
 import logging
 import pkgutil
+import threading
 from typing import Awaitable, Callable
 
 log = logging.getLogger("of-relay.automation.registry")
@@ -114,29 +115,41 @@ def failed_plugins() -> frozenset[str]:
 
 
 _PLUGINS_LOADED = False
+_PLUGINS_LOADING = False
+_PLUGINS_LOCK = threading.RLock()
 
 
 def load_automation_plugins() -> None:
-    """Import every module under `service/automations/` so its `@register` call
-    runs. Idempotent (once per process), and one broken plugin is logged and
-    skipped — a single bad P4 file can't take down the executor.
+    """Import every plugin module under `service/automations/` so its `@register`
+    call runs. Idempotent (once per process) and thread-safe; one broken plugin
+    is logged and skipped — a single bad P4 file can't take down the executor.
 
-    The reference automation (`scrape_chats`) registers by importing
-    automation_executor itself, so this only adds the external P4 plugins.
+    Modules whose basename starts with `_` are private helpers (never call
+    `@register`); skipping them avoids 33 redundant top-level imports on boot.
     """
-    global _PLUGINS_LOADED
+    global _PLUGINS_LOADED, _PLUGINS_LOADING
     if _PLUGINS_LOADED:
         return
-    _PLUGINS_LOADED = True
-    try:
-        import automations  # service/automations/__init__.py
-    except Exception:
-        log.warning("automations_package_import_failed", exc_info=True)
-        return
-    for mod in pkgutil.iter_modules(automations.__path__, automations.__name__ + "."):
+    with _PLUGINS_LOCK:
+        if _PLUGINS_LOADED or _PLUGINS_LOADING:
+            return
+        _PLUGINS_LOADING = True
         try:
-            importlib.import_module(mod.name)
-            log.info("automation_plugin_loaded module=%s", mod.name)
-        except Exception:
-            _FAILED_PLUGINS.add(mod.name.rsplit(".", 1)[-1])
-            log.warning("automation_plugin_import_failed module=%s", mod.name, exc_info=True)
+            try:
+                import automations  # service/automations/__init__.py
+            except Exception:
+                _PLUGINS_LOADED = True
+                log.warning("automations_package_import_failed", exc_info=True)
+                return
+            for mod in pkgutil.iter_modules(automations.__path__, automations.__name__ + "."):
+                if mod.name.rsplit(".", 1)[-1].startswith("_"):
+                    continue
+                try:
+                    importlib.import_module(mod.name)
+                    log.info("automation_plugin_loaded module=%s", mod.name)
+                except Exception:
+                    _FAILED_PLUGINS.add(mod.name.rsplit(".", 1)[-1])
+                    log.warning("automation_plugin_import_failed module=%s", mod.name, exc_info=True)
+            _PLUGINS_LOADED = True
+        finally:
+            _PLUGINS_LOADING = False

@@ -25,6 +25,7 @@
 import { keepPreviousData, useInfiniteQuery } from "@tanstack/react-query";
 
 import { relay } from "@/lib/relay";
+import { markNextRefresh, takeNextRefresh } from "@/lib/refreshBypass";
 import { type FanId } from "@/lib/fanId";
 
 export interface FanChatMediaItem {
@@ -77,7 +78,7 @@ export function useFanChatMedia(
     queryKey: ["fan-chat-media", accountId, fanId, purchased, limit] as const,
     enabled,
     initialPageParam: null as string | number | null,
-    queryFn: ({ pageParam, signal }) => {
+    queryFn: async ({ pageParam, signal }) => {
       const qs = new URLSearchParams();
       qs.set("limit", String(limit));
       qs.set("skip_users", "all");
@@ -91,14 +92,22 @@ export function useFanChatMedia(
         qs.set("purchased", "1");
       }
       if (pageParam != null) qs.set("last_id", String(pageParam));
-      return relay.get<FanChatMediaPage>(
-        `/api/of/v2/chats/${fanId}/media?${qs.toString()}`,
-        // accountId in ctx → X-Account-Id header so the relay routes
-        // through the right account's OFClient. "background" priority
-        // means this never queues ahead of user-initiated work.
-        { accountId, priority: "background" },
-        signal,
-      );
+      const key = `fan-chat-media:${accountId}:${fanId}:${purchased}`;
+      const bypass = pageParam == null && takeNextRefresh(key);
+      try {
+        return await relay.get<FanChatMediaPage>(
+          `/api/of/v2/chats/${fanId}/media?${qs.toString()}`,
+          // accountId in ctx → X-Account-Id header so the relay routes
+          // through the right account's OFClient. "background" priority
+          // means this never queues ahead of user-initiated work.
+          { accountId, priority: "background" },
+          signal,
+          bypass ? { refresh: true } : undefined,
+        );
+      } catch (e) {
+        if (bypass) markNextRefresh(key);
+        throw e;
+      }
     },
     getNextPageParam: (lastPage) =>
       lastPage.hasMore && lastPage.nextLastId != null

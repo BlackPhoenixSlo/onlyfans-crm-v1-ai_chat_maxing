@@ -22,7 +22,19 @@ import { type FanId } from "@/lib/fanId";
 export function ScheduledForChat({
   accountId, fanId,
 }: { accountId: string; fanId: FanId }) {
-  const { rows, queries } = useScheduledMessages([accountId]);
+  // Defer the OF /schedules check slightly so it doesn't compete with the
+  // chat's initial message seed/fetch for browser sockets on chat open.
+  // Keep passing `[accountId]` so cached scheduled chips render immediately on
+  // reopen with no 250ms blink-out; only the network fetch waits on `ready`.
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    const t = window.setTimeout(() => setReady(true), 250);
+    return () => window.clearTimeout(t);
+  }, []);
+  const { rows, queries } = useScheduledMessages([accountId], {
+    enabled: ready,
+    priority: "background",
+  });
   const cancelM = useCancelScheduled();
   const [open, setOpen] = useState(false);
   const popoverRef = useRef<HTMLDivElement | null>(null);

@@ -436,10 +436,54 @@ async def vault_poster(
         vault_frames.pick_poster(i))
 
 
+_MIRROR_MEDIA_KEYS = (
+    "id", "type", "isReady", "canView", "hasError",
+    "createdAt", "duration", "videoSources",
+)
+_MIRROR_FILE_VARIANTS = ("thumb", "preview", "squarePreview", "full", "source")
+_MIRROR_FILE_KEYS = ("url", "width", "height", "sources", "options")
+
+
+def _slim_raw_media(raw: dict[str, Any], media_id: int, kind: str) -> dict[str, Any]:
+    """Project raw OF vault media JSON to the fields read by app/ and /infloww
+    (growth-vault-pro.js, vault-ai.js), dropping duplicate top-level URL copies,
+    counters, non-member listStates entries, and file sizes."""
+    out: dict[str, Any] = {
+        k: raw[k] for k in _MIRROR_MEDIA_KEYS if k in raw and raw[k] is not None
+    }
+    out.setdefault("id", media_id)
+    out.setdefault("type", kind)
+    list_states = [
+        {"id": s.get("id"), "name": s.get("name"), "hasMedia": True}
+        for s in (raw.get("listStates") or [])
+        if isinstance(s, dict) and s.get("hasMedia")
+    ]
+    if list_states:
+        out["listStates"] = list_states
+    files = raw.get("files")
+    if isinstance(files, dict):
+        slim_files: dict[str, Any] = {}
+        for vk in _MIRROR_FILE_VARIANTS:
+            v = files.get(vk)
+            if isinstance(v, dict):
+                sv = {fk: v[fk] for fk in _MIRROR_FILE_KEYS if fk in v and v[fk] is not None}
+                if sv:
+                    slim_files[vk] = sv
+        if files.get("drm") is not None:
+            slim_files["drm"] = files["drm"]
+        if slim_files:
+            out["files"] = slim_files
+    return out
+
+
 def _overlay(item: VaultItem, manual_order: int | None = None) -> dict[str, Any]:
     try:
-        base = json.loads(item.raw_json) if item.raw_json else {"id": item.media_id, "type": item.kind}
+        raw = json.loads(item.raw_json) if item.raw_json else None
     except Exception:  # noqa: BLE001
+        raw = None
+    if isinstance(raw, dict):
+        base = _slim_raw_media(raw, item.media_id, item.kind)
+    else:
         base = {"id": item.media_id, "type": item.kind}
     base["_ai"] = {
         "describe_status": item.describe_status,

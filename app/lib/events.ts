@@ -30,14 +30,11 @@ type Listener = (e: EventEnvelope, rawType: string) => void;
 // hiccups before isConnected degrades. Tighter than this is jittery;
 // looser delays the offline-poll kick-in.
 const STALE_MS = 45_000;
-// Cheap tick so the stale->fresh transition fires for `onStateChange`
-// listeners without busy-polling. STALE_MS / STALE_CHECK_MS ≈ 9 ticks
-// inside the freshness window — plenty to debounce.
-const STALE_CHECK_MS = 5_000;
 
 class EventBus {
   private es: EventSource | null = null;
   private currentScope: Scope | null = null;
+  private currentPrincipal: string | null = null;
   // Listeners keyed by event_type. The wildcard "*" key catches everything.
   private byType = new Map<string, Set<Listener>>();
   // Reconnect throttle — EventSource handles its own backoff for socket
@@ -52,8 +49,16 @@ class EventBus {
   // Mirror of the last value reported to state listeners, so
   // `notifyStateChange` only fires on real transitions.
   private lastReportedConnected = false;
-  private staleCheckTimer: ReturnType<typeof setInterval> | null = null;
+  private staleCheckTimer: ReturnType<typeof setTimeout> | null = null;
   private stateListeners = new Set<(connected: boolean) => void>();
+
+  constructor() {
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") this.notifyStateChange();
+      });
+    }
+  }
 
   /** True iff the SSE socket is OPEN *and* an event has arrived within
    *  STALE_MS. A half-dead pipe (socket open, upstream stalled) reads false. */
@@ -66,6 +71,7 @@ class EventBus {
    *  the current state, then again on every open/close. Returns an
    *  unsubscriber the caller MUST call on unmount. */
   onStateChange(fn: (connected: boolean) => void): () => void {
+    this.notifyStateChange();
     this.stateListeners.add(fn);
     try { fn(this.isConnected()); } catch { /* ignore listener errors */ }
     return () => { this.stateListeners.delete(fn); };
@@ -75,6 +81,7 @@ class EventBus {
     const next = this.isConnected();
     if (next === this.lastReportedConnected) return;
     this.lastReportedConnected = next;
+    if (next && this.staleCheckTimer == null) this.armStaleTimer();
     for (const fn of this.stateListeners) {
       try { fn(next); } catch (err) { console.error("[events] state listener error", err); }
     }
@@ -82,18 +89,36 @@ class EventBus {
 
   private bumpLastEventAt() {
     this.lastEventAt = Date.now();
+    this.armStaleTimer();
     this.notifyStateChange();
   }
 
-  private ensureStaleCheck() {
-    if (this.staleCheckTimer) return;
-    this.staleCheckTimer = setInterval(() => this.notifyStateChange(), STALE_CHECK_MS);
+  private clearStaleTimer() {
+    if (this.staleCheckTimer != null) {
+      clearTimeout(this.staleCheckTimer);
+      this.staleCheckTimer = null;
+    }
   }
 
-  /** Switch the live scope. Idempotent — calling with the same scope is a no-op. */
-  setScope(scope: Scope) {
-    if (this.currentScope === scope) return;
+  private armStaleTimer(delay = STALE_MS) {
+    this.clearStaleTimer();
+    this.staleCheckTimer = setTimeout(() => {
+      this.staleCheckTimer = null;
+      this.notifyStateChange();
+      if (this.isConnected()) {
+        this.armStaleTimer(Math.max(1, Math.min(STALE_MS, STALE_MS - (Date.now() - this.lastEventAt))));
+      }
+    }, delay);
+  }
+
+  /** Switch the live scope. Idempotent — same scope + principal is a no-op.
+   *  The relay picks the stream's accounts from the signed-in principal and
+   *  answers 401 without one, which EventSource never retries. So a principal
+   *  change reopens the stream, and signed out (null) keeps it closed. */
+  setScope(scope: Scope, principal: string | null) {
+    if (this.currentScope === scope && this.currentPrincipal === principal) return;
     this.currentScope = scope;
+    this.currentPrincipal = principal;
     if (this.restartTimer) clearTimeout(this.restartTimer);
     this.restartTimer = setTimeout(() => this.reconnect(), 50);
   }
@@ -106,17 +131,17 @@ class EventBus {
     }
     // Force the freshness window closed so consumers see "disconnected"
     // until the first event lands on the new socket.
+    this.clearStaleTimer();
     this.lastEventAt = 0;
     this.notifyStateChange();
     const scope = this.currentScope;
-    if (!scope) return;
+    if (!scope || !this.currentPrincipal) return;
     const tok = resolveShareToken();
     const qs = new URLSearchParams({ scope });
     if (tok) qs.set("t", tok);
     const url = `/events?${qs.toString()}`;
     const es = new EventSource(url);
     this.es = es;
-    this.ensureStaleCheck();
 
     // Relay sets the SSE `event:` line to the OF event type. We listen
     // on a wildcard via `onmessage`, and ALSO add specific listeners
@@ -136,6 +161,7 @@ class EventBus {
       // listeners can show a "reconnecting…" pill if they care. Reset
       // freshness so isConnected flips false even while the browser
       // retries underneath.
+      this.clearStaleTimer();
       this.lastEventAt = 0;
       this.notifyStateChange();
       this.dispatch("__error", JSON.stringify({ readyState: this.es?.readyState }));

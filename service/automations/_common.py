@@ -349,7 +349,7 @@ MUTED_CREATOR_REASON = "muted_creator"
 MANUAL_RESTRICT_REASON = "manual_restrict"
 OF_RESTRICTED_REASON = "of_restricted"
 # The offer engine's HARD stop reason. Since 07-23 the BOT no longer writes it:
-# a hard decline (chargeback / report / unsubscribe language) now takes a 72h
+# a hard decline (chargeback / report / unsubscribe language) now takes a 12h
 # ladder offers-pause + a make_right apology instead of permanent silence — the
 # classifier misread a forwarded "unsubscribe and block anyone who…" game as a
 # threat and ghosted a real fan forever. The reason stays in the hard set so a
@@ -2401,6 +2401,11 @@ async def push_nick_and_notes(client, account_id: str, fan_id: int, *,
     if note_ok:
         mirror["notes"] = notes
     if mirror:
+        try:
+            import relay_cache  # noqa: PLC0415
+            relay_cache.invalidate("get_user", str(account_id), match=lambda ex: ex == (str(int(fan_id)),))
+        except Exception:
+            pass
         now = datetime.utcnow()
         mirror["updated_at"] = now
         async with get_session() as s:

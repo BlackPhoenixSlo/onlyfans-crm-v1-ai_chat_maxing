@@ -2966,11 +2966,11 @@ class LadderState(Base):
     status: idle → open (a rung is out) → hot (he PAID; strike-while-hot window)
             → tapped (bare "no" / two unpaid rungs) | stopped (hard stop).
 
-    `offers_paused_until` is the SOFT-decline ("i'm broke") brake. It is scoped to
+    `offers_paused_until` is the bank dispute / "stop" pause. It is scoped to
     this engine on purpose: fans.automation_paused_until is shared across EVERY
     automation (automation_executor.py), so writing a decline into it would blank
     the fan out of welcome/followup/mass too — a cross-automation blackout with no
-    UI. A poverty plea stops selling, never talking."""
+    UI. It stops selling, never talking."""
     __tablename__ = "ladder_state"
 
     account_id: Mapped[str] = mapped_column(
@@ -2994,7 +2994,7 @@ class LadderState(Base):
     discount_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)  # cuts already given on the CURRENT media (one-per-item, §5.1)
     bot_accused_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)  # §6.4 — 2nd strike ends selling
     companion_until: Mapped[datetime | None] = mapped_column(DateTime)  # §6.3 seller OFF / conversation ON
-    cooldown_until: Mapped[datetime | None] = mapped_column(DateTime)   # §6.2 post-multibuy ease-off (talk only)
+    cooldown_until: Mapped[datetime | None] = mapped_column(DateTime)   # unused since 2026-12-27 (was the post-multibuy ease-off)
     updated_at: Mapped[datetime] = _ts_now()
 
     __table_args__ = (Index("ix_ladder_state_status", "account_id", "status"),)
@@ -3053,6 +3053,23 @@ class PendingOffer(Base):
     item_id: Mapped[int | None] = mapped_column(Integer)
     created_at: Mapped[datetime] = _ts_now()
     expires_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class PostBuyClaim(Base):
+    """One row per purchase whose post-buy follow-up is spoken for (ai_chatter's
+    `post_buy_all_sales`). A table and not a `fans.custom_fields` slot: a concurrent
+    rewrite of that JSON would erase a claim and the fan would be messaged twice."""
+    __tablename__ = "post_buy_claim"
+
+    transaction_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("transactions.id", ondelete="CASCADE"), primary_key=True
+    )
+    account_id: Mapped[str] = mapped_column(
+        String, ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False
+    )
+    fan_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    claimed_at: Mapped[datetime] = _ts_now()
+    fired_at: Mapped[datetime | None] = mapped_column(DateTime)
 
 
 class ResolutionLog(Base):

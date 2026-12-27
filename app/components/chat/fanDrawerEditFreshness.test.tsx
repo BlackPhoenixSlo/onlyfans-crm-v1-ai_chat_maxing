@@ -127,6 +127,67 @@ describe("FanDrawer edit-freshness", () => {
     await user.click(nick());
     await waitFor(() => expect(nick().value).toBe("changed elsewhere"));
     expect(ofReads()).toBe(1);
+    expect(relayGet).toHaveBeenCalledWith(
+      "/api/of/v2/users/7",
+      { accountId: "acct-a" },
+      undefined,
+      { refresh: true },
+    );
+  });
+
+  it("refresh bypass is one-shot: subsequent ordinary refetch omits refresh=true", async () => {
+    const user = userEvent.setup();
+    qc.setQueryData(["of-user", "acct-a", 7], { id: 7, displayName: "stale", notice: "" });
+    queueOFUser(
+      { id: 7, displayName: "fresh-1", notice: "" },
+      { id: 7, displayName: "fresh-2", notice: "" },
+    );
+    renderDrawer();
+    await waitFor(() => expect(nick().value).toBe("stale"));
+
+    await user.click(nick());
+    await waitFor(() => expect(nick().value).toBe("fresh-1"));
+
+    await qc.invalidateQueries({ queryKey: ["of-user", "acct-a", 7] });
+    await waitFor(() => expect(nick().value).toBe("fresh-2"));
+
+    const userCalls = relayGet.mock.calls.filter(([p]) => String(p).includes("/users/"));
+    expect(userCalls).toHaveLength(2);
+    expect(userCalls[0][3]).toEqual({ refresh: true });
+    expect(userCalls[1][3]).toBeUndefined();
+  });
+
+  it("failed refresh re-marks bypass so TanStack Query retry still passes refresh=true", async () => {
+    const user = userEvent.setup();
+    const retryQc = new QueryClient({
+      defaultOptions: { queries: { retry: 1, retryDelay: 0 } },
+    });
+    retryQc.setQueryData(["of-user", "acct-a", 7], { id: 7, displayName: "stale", notice: "" });
+
+    let attempt = 0;
+    relayGet.mockReset();
+    relayGet.mockImplementation((path: string) => {
+      if (!path.includes("/users/")) return Promise.resolve({});
+      attempt += 1;
+      if (attempt === 1) return Promise.reject(new Error("transient 502"));
+      return Promise.resolve({ id: 7, displayName: "after retry", notice: "" });
+    });
+
+    render(
+      <QueryClientProvider client={retryQc}>
+        <FanDrawer open onClose={vi.fn()} accountId="acct-a" fanId={7} chat={CHAT} />
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(nick().value).toBe("stale"));
+
+    await user.click(nick());
+    await waitFor(() => expect(nick().value).toBe("after retry"));
+
+    const userCalls = relayGet.mock.calls.filter(([p]) => String(p).includes("/users/"));
+    expect(userCalls).toHaveLength(2);
+    expect(userCalls[0][3]).toEqual({ refresh: true });
+    expect(userCalls[1][3]).toEqual({ refresh: true });
+    retryQc.clear();
   });
 
   it("re-reads once per open, not on every focus/blur cycle", async () => {
@@ -194,5 +255,45 @@ describe("FanDrawer edit-freshness", () => {
 
     await new Promise((r) => setTimeout(r, 20));
     expect(nick().value).toBe("operator typed");
+  });
+
+  it("shows chat.withUser displayName and notice over a slim stub while full profile loads", async () => {
+    // Slim stub in cache with empty/missing displayName & notice; full /users/7 stays pending.
+    qc.setQueryData(["of-user", "acct-a", 7], {
+      id: 7,
+      name: "Fan Seven",
+      username: "fan7",
+      avatar: null,
+      customNickname: null,
+      _slim: true,
+    });
+    relayGet.mockReset();
+    relayGet.mockImplementation((path: string) =>
+      String(path).includes("/users/")
+        ? new Promise(() => {}) // never resolves — inspect stub-period render
+        : Promise.resolve({}),
+    );
+
+    const chatWithValues = {
+      withUser: {
+        id: 7,
+        name: "Fan Seven",
+        username: "fan7",
+        avatar: null,
+        displayName: "ChatNick",
+        notice: "ChatNote",
+      },
+    } as never;
+
+    render(
+      <QueryClientProvider client={qc}>
+        <FanDrawer open onClose={() => {}} accountId="acct-a" fanId={7} chat={chatWithValues} />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(nick().value).toBe("ChatNick");
+      expect(note().value).toBe("ChatNote");
+    });
   });
 });

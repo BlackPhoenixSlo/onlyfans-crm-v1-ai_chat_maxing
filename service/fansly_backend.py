@@ -23,6 +23,7 @@ import json
 import sys
 import threading
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import accounts as account_registry
 
@@ -31,9 +32,8 @@ _FANSLY_PKG = _HERE.parent / "fansly"
 if str(_FANSLY_PKG) not in sys.path:
     sys.path.insert(0, str(_FANSLY_PKG))
 
-# Imported lazily-but-once; only reached when a Fansly account is loaded.
-from fansly_client import FanslySession  # noqa: E402
-from fansly_shim import FanslyShimClient  # noqa: E402
+if TYPE_CHECKING:
+    from fansly_shim import FanslyShimClient
 
 SESSION_FILENAME = "fansly_session.json"
 
@@ -69,6 +69,8 @@ def get_client(account_id: str) -> FanslyShimClient:
                 f"capture one with the login extension (Fansly tab)"
             )
 
+        from fansly_client import FanslySession
+        from fansly_shim import FanslyShimClient
         data = json.loads(path.read_text())
         session = FanslySession(data, path)
         client = FanslyShimClient(session)

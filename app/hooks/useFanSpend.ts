@@ -70,48 +70,44 @@ export function useFanSpend(rows: OFChatItem[]): Map<string, FanSpend> {
     return out;
   }, [rows]);
 
-  // `select` runs once per query response; the projected Map is memoized
-  // by react-query and reused across renders. The outer hook only walks
-  // the (small) groups list to stitch them together — no full re-scan of
-  // the spend payload on every parent render.
-  const queries = useQueries({
-    queries: groups.map((g) => ({
-      queryKey: ["fan-spend", g.accountId, g.key] as const,
-      enabled: g.ids.length > 0,
-      // 24h: DB is kept fresh by the WS pump + transcoder, so we don't
-      // need to re-fetch on tab focus or interval. Chip persists across
-      // reloads via providers.tsx PERSIST_PREFIXES.
-      staleTime: 24 * 60 * 60 * 1000,
-      refetchOnWindowFocus: false,
-      queryFn: () => {
-        const qs = new URLSearchParams({ ids: g.ids.join(",") });
-        return relay.get<SpendBatchResp>(
-          `/admin/fans/${g.accountId}/spend-batch?${qs.toString()}`,
-        );
-      },
-      select: (resp: SpendBatchResp): Map<string, FanSpend> => {
-        const m = new Map<string, FanSpend>();
-        for (const [fidStr, entry] of Object.entries(resp.spend ?? {})) {
-          m.set(`${g.accountId}:${fidStr}`, {
-            spend_cents: entry.spend_cents,
-            expired_at: entry.expired_at,
-            subscription_status: entry.subscription_status,
-          });
-        }
-        return m;
-      },
-    })),
-  });
+  const queryOptions = useMemo(
+    () =>
+      groups.map((g) => ({
+        queryKey: ["fan-spend", g.accountId, g.key] as const,
+        enabled: g.ids.length > 0,
+        // 24h: DB is kept fresh by the WS pump + transcoder, so we don't
+        // need to re-fetch on tab focus or interval. Chip persists across
+        // reloads via providers.tsx PERSIST_PREFIXES.
+        staleTime: 24 * 60 * 60 * 1000,
+        refetchOnWindowFocus: false,
+        queryFn: () => {
+          const qs = new URLSearchParams({ ids: g.ids.join(",") });
+          return relay.get<SpendBatchResp>(
+            `/admin/fans/${g.accountId}/spend-batch?${qs.toString()}`,
+          );
+        },
+      })),
+    [groups],
+  );
+
+  const queries = useQueries({ queries: queryOptions });
 
   const updatedKey = queries.map((q) => q.dataUpdatedAt).join("|");
   return useMemo(() => {
     const out = new Map<string, FanSpend>();
-    for (const q of queries) {
-      const projected = q.data as Map<string, FanSpend> | undefined;
-      if (!projected) continue;
-      for (const [k, v] of projected) out.set(k, v);
-    }
+    queries.forEach((q, i) => {
+      const g = groups[i];
+      const spend = q.data?.spend;
+      if (!g || !spend) return;
+      for (const [fidStr, entry] of Object.entries(spend)) {
+        out.set(`${g.accountId}:${fidStr}`, {
+          spend_cents: entry.spend_cents,
+          expired_at: entry.expired_at,
+          subscription_status: entry.subscription_status,
+        });
+      }
+    });
     return out;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [updatedKey]);
+  }, [updatedKey, groups]);
 }

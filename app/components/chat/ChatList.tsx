@@ -12,11 +12,11 @@
  * right-pane MessageList.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 
 import { useChatList, listPaintKey } from "@/hooks/useChatList";
-import { fetchAllVaultLists, prefetchVaultMediaDefault } from "@/hooks/useVaultMedia";
+import { fetchAllVaultLists, prefetchVaultMediaDefault, vaultMediaKey } from "@/hooks/useVaultMedia";
 import { useRecentChatsLocal } from "@/hooks/useRecentChatsLocal";
 import { perfPaintOnce } from "@/lib/perfLog";
 import { useActiveAccounts } from "@/hooks/useAccounts";
@@ -102,28 +102,13 @@ export function ChatList({
   const [sortMode, setSortMode] = useChatSortMode();
   const [capRows, setCapRows] = useState(SCROLL_CAP_STEP);
 
-  // Hover-prefetch for chat messages. When the pointer rests on a row
-  // for ~120ms we kick a prefetchQuery against the same key + queryFn
-  // shape useChatMessages uses, so by the time the user actually clicks
-  // the first page is already in cache and the chat opens instantly.
-  // The 120ms dwell prevents brushing past 30 rows from firing 30
-  // requests; TanStack also dedupes if the prefetch is still in flight
-  // by the time the click lands. loadOlder reads its cursor from the
-  // cached data ([useChatMessages.ts:88-89]) so prefetched warm-cache
-  // chats still paginate correctly on scroll-up.
-  //
-  // Background priority is required, not cosmetic: an untagged relay.get
-  // defaults to 'user' ([relay.ts:78]), so sweeping the pointer down the
-  // list would spend the per-account lane's reserved user slots on rows
-  // nobody opened — and the click that follows would queue behind the
-  // hovers that preceded it. Only a click waits on 'user'
-  // ([useChatList.ts:260-264]). The dedupe above means a click landing
-  // mid-prefetch does inherit the background lane; that is the accepted
-  // trade — it is the same request either way, already in flight.
-  const prefetchTimerRef = useRef<number | null>(null);
+  // Background priority is required: untagged relay.get uses 'user' slots, so
+  // dwell/tap prefetches would queue clicks behind rows the user never opened.
   const PREFETCH_DWELL_MS = 120;
   const PREFETCH_PAGE_SIZE = 30;
   const PREFETCH_STALE_MS = 15_000;
+  const prefetchTimerRef = useRef<number | null>(null);
+  const hoveredRowKeyRef = useRef<string | null>(null);
   const prefetchMessages = useCallback((aid: string, fid: FanId) => {
     if (!aid || !fid) return;
     qc.prefetchQuery({
@@ -133,53 +118,30 @@ export function ChatList({
           `/api/of/v2/chats/${fid}/messages?limit=${PREFETCH_PAGE_SIZE}&order=desc`,
           { accountId: aid, priority: "background" },
         );
-        // Same shape useChatMessages.queryFn returns: reversed so the UI
-        // can render oldest-first top-to-bottom without re-reversing.
         return ((resp.list || []) as OFMessage[]).slice().reverse();
       },
       staleTime: PREFETCH_STALE_MS,
     }).catch(() => { /* fire-and-forget */ });
   }, [qc]);
-  // Vault prefetch on hover. TanStack treats prefetchQuery as a no-op
-  // when the query is still fresh (staleTime), so this is cheap to fire
-  // on every hover — if the inbox-wide warmer already populated this
-  // account's caches we just hit the in-memory hit and bail. When the
-  // user hovers a row faster than the warmer reaches that account, this
-  // covers the gap. Tagged background-priority so a concurrent vault
-  // open still jumps the lane. Keys mirror useVaultLists/useVaultMedia.
   const prefetchVault = useCallback((aid: string) => {
     if (!aid) return;
     qc.prefetchQuery({
       queryKey: ["vault-lists", aid],
-      // Shared paginating fetcher — a bare limit=50 fetch here would poison
-      // the picker's cache with a truncated folder list (see fetchAllVaultLists).
+      // Shared paginating fetcher — a bare limit=50 fetch would poison the
+      // picker's cache with a truncated folder list.
       queryFn: () => fetchAllVaultLists({ accountId: aid, priority: "background" }),
       staleTime: 5 * 60 * 1000,
     }).catch(() => {});
     prefetchVaultMediaDefault(qc, aid, { priority: "background" }).catch(() => {});
   }, [qc]);
-  const scheduleRowPrefetch = useCallback((aid: string, fid: FanId) => {
-    if (prefetchTimerRef.current != null) window.clearTimeout(prefetchTimerRef.current);
-    prefetchTimerRef.current = window.setTimeout(() => {
-      prefetchTimerRef.current = null;
-      prefetchMessages(aid, fid);
-      prefetchVault(aid);
-    }, PREFETCH_DWELL_MS);
-  }, [prefetchMessages, prefetchVault]);
-  const cancelRowPrefetch = useCallback(() => {
+  const clearHoverPrefetch = useCallback(() => {
+    hoveredRowKeyRef.current = null;
     if (prefetchTimerRef.current != null) {
       window.clearTimeout(prefetchTimerRef.current);
       prefetchTimerRef.current = null;
     }
   }, []);
-  // Unmount cleanup: a pending prefetch timer would otherwise fire after
-  // the component is gone (cheap but pointless network).
-  useEffect(() => () => {
-    if (prefetchTimerRef.current != null) {
-      window.clearTimeout(prefetchTimerRef.current);
-      prefetchTimerRef.current = null;
-    }
-  }, []);
+  useEffect(() => clearHoverPrefetch, [clearHoverPrefetch]);
 
   // Defer non-critical decoration queries (spend, last purchase, folders)
   // so they don't compete with /chats + enrichWithUsers for OF bandwidth
@@ -693,6 +655,68 @@ export function ChatList({
     return () => cancelAnimationFrame(id);
   }, [rows.length, q.hasMore, q.isFetchingMore, q.isSuccess, isFromSeed, capped, oweReplyExhausted, loadMore]);
 
+  const scopeAccountId = scope.kind === "model" ? scope.accountId : "";
+  const rowEntries = useMemo(
+    () =>
+      sortedDisplayRows.map((chat) => {
+        const accountId = chat.__accountId ?? scopeAccountId;
+        return { rowKey: `${accountId}:${chat.withUser.id}`, accountId, chat };
+      }),
+    [sortedDisplayRows, scopeAccountId],
+  );
+  const rowByKey = useMemo(() => new Map(rowEntries.map((e) => [e.rowKey, e])), [rowEntries]);
+
+  const resolveDelegatedRow = useCallback(
+    (target: EventTarget | null) => {
+      const el = target instanceof Element ? target.closest<HTMLElement>("[data-chat-row]") : null;
+      const key = el?.dataset.chatRow;
+      return key ? rowByKey.get(key) ?? null : null;
+    },
+    [rowByKey],
+  );
+
+  const handleListClick = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      const hit = resolveDelegatedRow(e.target);
+      if (!hit) return;
+      // No optimistic mark-as-read here — ChatSurface owns the 1.2s grace window.
+      onSelect({ accountId: hit.accountId, fanId: hit.chat.withUser.id, chat: hit.chat });
+    },
+    [onSelect, resolveDelegatedRow],
+  );
+
+  const handleListPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      const hit = resolveDelegatedRow(e.target);
+      if (!hit) return;
+      prefetchMessages(hit.accountId, hit.chat.withUser.id);
+      prefetchVault(hit.accountId);
+    },
+    [prefetchMessages, prefetchVault, resolveDelegatedRow],
+  );
+
+  // Pointer hover and keyboard focus share the same dwell prefetch.
+  const handleListDwell = useCallback(
+    (e: React.SyntheticEvent<HTMLDivElement>) => {
+      const hit = resolveDelegatedRow(e.target);
+      const key = hit?.rowKey ?? null;
+      if (key === hoveredRowKeyRef.current) return;
+      clearHoverPrefetch();
+      if (!hit) return;
+      hoveredRowKeyRef.current = key;
+      const { accountId: aid, chat } = hit;
+      const fid = chat.withUser.id;
+      if (qc.getQueryData(["messages", aid, fid]) !== undefined) return;
+      prefetchTimerRef.current = window.setTimeout(() => {
+        prefetchTimerRef.current = null;
+        if (qc.getQueryData(["messages", aid, fid]) === undefined) {
+          prefetchMessages(aid, fid);
+        }
+      }, PREFETCH_DWELL_MS);
+    },
+    [clearHoverPrefetch, prefetchMessages, qc, resolveDelegatedRow],
+  );
+
   return (
     <div className="flex flex-col h-full min-h-0 bg-panel border-r border-border">
       <div className="p-3 border-b border-border space-y-2">
@@ -710,7 +734,7 @@ export function ChatList({
                 const targets =
                   scope.kind === "model" ? [scope.accountId] : accounts.map((a) => a.id);
                 for (const aid of targets) {
-                  qc.removeQueries({ queryKey: ["vault-media", aid] });
+                  qc.removeQueries({ queryKey: vaultMediaKey(aid) });
                   qc.removeQueries({ queryKey: ["vault-lists", aid] });
                   qc.removeQueries({ queryKey: ["wall-media", aid] });
                 }
@@ -929,6 +953,12 @@ export function ChatList({
       )}
 
       <div
+        onClick={handleListClick}
+        onPointerDown={handleListPointerDown}
+        onPointerOver={handleListDwell}
+        onFocus={handleListDwell}
+        onBlur={clearHoverPrefetch}
+        onPointerLeave={clearHoverPrefetch}
         className={cn(
           "flex-1 min-h-0 overflow-y-auto transition-opacity",
           q.isFetching && q.isPlaceholderData && "opacity-60",
@@ -971,18 +1001,14 @@ export function ChatList({
             </div>
           ))
         )}
-        {sortedDisplayRows.map((c) => {
-          const accountId = c.__accountId ?? (scope.kind === "model" ? scope.accountId : "");
+        {rowEntries.map(({ rowKey, accountId, chat: c }) => {
           const acc = accountById.get(accountId);
           const isSelected =
             selected?.accountId === accountId && selected?.fanId === c.withUser.id;
-          // Priority: team-set nickname (from our SQLite, stitched onto
-          // /users/list by the relay) → OF display name → OF username
-          // → numeric id. Reads from the per-fan profile cache first (the
-          // stable side channel that enrichWithUsers populates), falling
-          // back to whatever's on the chat row — so a chats refetch that
-          // drops back to slim withUser doesn't make the rail revert.
-          const profile = profileMap.get(`${accountId}:${c.withUser.id}`);
+          // Name priority: side profile cache (displayName → customNickname →
+          // name → username) before chat row so slim /chats refetches never
+          // revert to "fan {id}".
+          const profile = profileMap.get(rowKey);
           const fanName = decodeHtmlEntities(
             profile?.displayName ||
             c.withUser.displayName ||
@@ -995,165 +1021,49 @@ export function ChatList({
             `fan ${c.withUser.id}`,
           );
           const avatarUrl = proxyImage(c.withUser.avatar || profile?.avatar || null, accountId);
-          const spend = spendMap.get(`${accountId}:${c.withUser.id}`);
-          const lastPurchase = lastPurchaseMap.get(`${accountId}:${c.withUser.id}`) ?? null;
-          const recentSpend = recentSpendMap.get(`${accountId}:${c.withUser.id}`) ?? 0;
-          // Prefer the batch /users/list?view=x lifetime total; if that
-          // briefly reports 0 (OF cache lag), fall back to the windowed
-          // sum from the transactions feed so the chip stops showing a
-          // phantom $0 next to a populated last-buy timestamp.
+          const spend = spendMap.get(rowKey);
+          const lastPurchase = lastPurchaseMap.get(rowKey) ?? null;
+          const recentSpend = recentSpendMap.get(rowKey) ?? 0;
+          // Fall back to windowed transaction sum so OF cache lag doesn't show
+          // a phantom $0 next to a populated last-buy timestamp.
           const displaySpendCents = Math.max(spend?.spend_cents ?? 0, recentSpend);
+          const lastMsgTimeLabel = fmtTime(c.lastMessage?.createdAt);
+          const lastPurchaseLabel = lastPurchase ? fmtRelTime(lastPurchase) : null;
+          const subStatus = spend?.subscription_status ?? null;
+          const subExpiredAt = spend?.expired_at ?? null;
+          const status = subStatus || subExpiredAt ? interpretSubStatus(subStatus, subExpiredAt) : null;
+          const subToneClass =
+            status?.tone === "err" ? "text-err"
+            : status?.tone === "warn" ? "text-warn"
+            : "text-fg-dim";
+          const subLabel = status && status.short !== "—"
+            ? (status.short === "Active" && subExpiredAt
+                ? `renews ${fmtRelTime(subExpiredAt)}`
+                : status.short === "Won't renew" && subExpiredAt
+                  ? `ends ${fmtRelTime(subExpiredAt)}`
+                  : status.short)
+            : null;
           return (
-            <button
-              key={`${accountId}:${c.withUser.id}`}
-              type="button"
-              data-chat-row
-              onClick={() => {
-                // No optimistic mark-as-read patch here — ChatSurface owns
-                // the timing (1.2s grace window). Firing it on click was
-                // overriding that delay so the blue dot vanished instantly.
-                onSelect({ accountId, fanId: c.withUser.id, chat: c });
-              }}
-              onMouseEnter={() => scheduleRowPrefetch(accountId, c.withUser.id)}
-              onMouseLeave={cancelRowPrefetch}
-              onFocus={() => scheduleRowPrefetch(accountId, c.withUser.id)}
-              onBlur={cancelRowPrefetch}
-              // Touch never fires mouseenter/focus before the tap, so the
-              // hover-prefetch strategy is dead on phone. Fire the prefetchers
-              // directly (skipping the 120ms dwell — the tap IS the intent).
-              // prefetchQuery no-ops while the query is fresh, so a mouse user
-              // who already warmed this row on hover issues nothing extra.
-              onPointerDown={() => {
-                prefetchMessages(accountId, c.withUser.id);
-                prefetchVault(accountId);
-              }}
-              className={cn(
-                "w-full text-left px-3 py-2.5 border-b border-border/40",
-                "flex items-start gap-2.5 hover:bg-bg-elev-1 transition-colors",
-                isSelected && "bg-bg-elev-1",
-              )}
-            >
-              {scope.kind === "all" && (
-                <span
-                  className="hidden lg:block mt-1 w-2 h-2 rounded-full shrink-0 border border-black/20"
-                  style={{ background: acc?.color || "#666" }}
-                  title={acc?.nickname || accountId}
-                />
-              )}
-              <div className={cn(
-                "w-9 h-9 rounded-full bg-bg-elev-1 grid place-items-center text-xs overflow-hidden shrink-0",
-                // Muted chats read as grayed-out at a glance. Dimming the
-                // avatar + content (not the row button) keeps the unread
-                // badge sibling below at full opacity.
-                c.isMutedNotifications && "opacity-60",
-              )}>
-                {avatarUrl ? (
-                  <img
-                    src={avatarUrl}
-                    alt=""
-                    loading="lazy"
-                    decoding="async"
-                    // Browser hint: avatars are decorative, never above
-                    // the fold of attention. Yields network/decode budget
-                    // to message media + the active chat surface.
-                    fetchPriority="low"
-                    className="w-full h-full object-cover"
-                  />
-                ) : (
-                  <span className="text-fg-dim">{fanName.slice(0, 1).toUpperCase()}</span>
-                )}
-              </div>
-              <div className={cn("min-w-0 flex-1", c.isMutedNotifications && "opacity-60")}>
-                <div className="flex items-center justify-between gap-2">
-                  <span className="flex items-center gap-1 min-w-0">
-                    {c.isMutedNotifications && (
-                      <span className="text-fg-dim shrink-0 text-[11px]" title="Muted notifications">🔕</span>
-                    )}
-                    <span className="text-sm font-medium truncate">{fanName}</span>
-                  </span>
-                  {/* Below lg the 8px colour dot is hidden and AccountRoster
-                   *  (hidden lg:block) is gone, so this named chip is the only
-                   *  model identifier on the row. lg:hidden ⇒ nothing renders
-                   *  at ≥1024px, where the dot + roster are back. */}
-                  {scope.kind === "all" && (
-                    <span
-                      className="lg:hidden text-[10px] leading-none px-1.5 py-0.5 rounded-full shrink-0 text-white max-w-[40%] truncate"
-                      style={{ background: acc?.color || "#666" }}
-                    >
-                      {acc?.nickname || accountId}
-                    </span>
-                  )}
-                  <span className="text-[10px] text-fg-dim shrink-0">
-                    {fmtTime(c.lastMessage?.createdAt)}
-                  </span>
-                </div>
-                <div className="text-xs text-fg-dim truncate">
-                  {previewText(c)}
-                </div>
-                {(displaySpendCents > 0 || lastPurchase || spend?.subscription_status) && (() => {
-                  const status = spend
-                    ? interpretSubStatus(spend.subscription_status, spend.expired_at)
-                    : null;
-                  const toneClass =
-                    status?.tone === "err" ? "text-err"
-                    : status?.tone === "warn" ? "text-warn"
-                    : "text-fg-dim";
-                  return (
-                    <div className="text-[10px] text-fg-dim mt-0.5 flex items-center gap-1.5 flex-wrap">
-                      {displaySpendCents > 0 && (
-                        <span className="text-ok font-medium">
-                          ${(displaySpendCents / 100).toFixed(0)}
-                        </span>
-                      )}
-                      {lastPurchase && (
-                        <span title={lastPurchase}>
-                          · last buy {fmtRelTime(lastPurchase)}
-                        </span>
-                      )}
-                      {status && status.short !== "—" && (
-                        <span className={toneClass} title={spend?.expired_at ?? undefined}>
-                          · {status.short === "Active" && spend?.expired_at
-                              ? `renews ${fmtRelTime(spend.expired_at)}`
-                              : status.short === "Won't renew" && spend?.expired_at
-                                ? `ends ${fmtRelTime(spend.expired_at)}`
-                                : status.short}
-                        </span>
-                      )}
-                    </div>
-                  );
-                })()}
-              </div>
-              {/* Status pill priority:
-                 *   • Blue badge (count) → genuinely unread, OF said so
-                 *   • Yellow dot         → read but fan sent the last msg
-                 *                          ("I owe a reply")
-                 *   • Nothing            → we sent last; ball's in their court
-                 *
-                 *  `lastMessageFromFan` owns the compare so this dot and the
-                 *  "Owe reply" chip above can't drift. It is string-normalized:
-                 *  `fromUser.id` is numeric on OF but a string snowflake on
-                 *  Fansly, and the old `!== Number(accountId)` was true for
-                 *  EVERY Fansly row — the dot stuck on threads we had already
-                 *  answered. */}
-              {(() => {
-                const lastFromFan = lastMessageFromFan(c, accountId);
-                const unreadCount = c.unreadMessagesCount ?? 0;
-                if (c.hasUnread || unreadCount > 0) {
-                  return (
-                    <span
-                      className="mt-2.5 min-w-[18px] h-[18px] px-1 rounded-full bg-info text-white text-[10px] font-semibold grid place-items-center shrink-0"
-                      title={`Unread${unreadCount ? ` (${unreadCount})` : ""}`}
-                    >
-                      {unreadCount > 0 ? unreadCount : ""}
-                    </span>
-                  );
-                }
-                if (lastFromFan) {
-                  return <span className="mt-3 w-2 h-2 rounded-full bg-warn shrink-0" title="Read · awaiting your reply" />;
-                }
-                return null;
-              })()}
-            </button>
+            <ChatListRow
+              key={rowKey}
+              rowKey={rowKey}
+              chat={c}
+              accountId={accountId}
+              showAccountBadge={scope.kind === "all"}
+              accountColor={acc?.color}
+              accountNickname={acc?.nickname}
+              isSelected={isSelected}
+              fanName={fanName}
+              avatarUrl={avatarUrl}
+              displaySpendCents={displaySpendCents}
+              lastMsgTimeLabel={lastMsgTimeLabel}
+              lastPurchase={lastPurchase}
+              lastPurchaseLabel={lastPurchaseLabel}
+              hasSubStatus={Boolean(subStatus)}
+              subLabel={subLabel}
+              subToneClass={subToneClass}
+              subExpiredAt={subExpiredAt}
+            />
           );
         })}
         <div
@@ -1376,3 +1286,138 @@ function fmtTime(iso: string | undefined | null): string {
   if (diffDays < 7) return d.toLocaleDateString([], { weekday: "short" });
   return d.toLocaleDateString([], { month: "short", day: "numeric" });
 }
+
+interface ChatListRowProps {
+  rowKey: string;
+  chat: OFChatItem;
+  accountId: string;
+  showAccountBadge: boolean;
+  accountColor?: string | null;
+  accountNickname?: string | null;
+  isSelected: boolean;
+  fanName: string;
+  avatarUrl: string | null;
+  displaySpendCents: number;
+  lastMsgTimeLabel: string;
+  lastPurchase: string | null;
+  lastPurchaseLabel: string | null;
+  hasSubStatus: boolean;
+  subLabel: string | null;
+  subToneClass: string;
+  subExpiredAt: string | null;
+}
+
+const ChatListRow = memo(function ChatListRow({
+  rowKey,
+  chat: c,
+  accountId,
+  showAccountBadge,
+  accountColor,
+  accountNickname,
+  isSelected,
+  fanName,
+  avatarUrl,
+  displaySpendCents,
+  lastMsgTimeLabel,
+  lastPurchase,
+  lastPurchaseLabel,
+  hasSubStatus,
+  subLabel,
+  subToneClass,
+  subExpiredAt,
+}: ChatListRowProps) {
+  // String-normalized compare: Fansly sends string snowflakes, so numeric !==
+  // would stick the yellow dot on answered Fansly threads.
+  const lastFromFan = lastMessageFromFan(c, accountId);
+  const unreadCount = c.unreadMessagesCount ?? 0;
+
+  return (
+    <button
+      type="button"
+      data-chat-row={rowKey}
+      className={cn(
+        "w-full text-left px-3 py-2.5 border-b border-border/40",
+        "flex items-start gap-2.5 hover:bg-bg-elev-1 transition-colors",
+        isSelected && "bg-bg-elev-1",
+      )}
+    >
+      {showAccountBadge && (
+        <span
+          className="hidden lg:block mt-1 w-2 h-2 rounded-full shrink-0 border border-black/20"
+          style={{ background: accountColor || "#666" }}
+          title={accountNickname || accountId}
+        />
+      )}
+      <div className={cn(
+        "w-9 h-9 rounded-full bg-bg-elev-1 grid place-items-center text-xs overflow-hidden shrink-0",
+        c.isMutedNotifications && "opacity-60",
+      )}>
+        {avatarUrl ? (
+          <img
+            src={avatarUrl}
+            alt=""
+            loading="lazy"
+            decoding="async"
+            fetchPriority="low"
+            className="w-full h-full object-cover"
+          />
+        ) : (
+          <span className="text-fg-dim">{fanName.slice(0, 1).toUpperCase()}</span>
+        )}
+      </div>
+      <div className={cn("min-w-0 flex-1", c.isMutedNotifications && "opacity-60")}>
+        <div className="flex items-center justify-between gap-2">
+          <span className="flex items-center gap-1 min-w-0">
+            {c.isMutedNotifications && (
+              <span className="text-fg-dim shrink-0 text-[11px]" title="Muted notifications">🔕</span>
+            )}
+            <span className="text-sm font-medium truncate">{fanName}</span>
+          </span>
+          {showAccountBadge && (
+            <span
+              className="lg:hidden text-[10px] leading-none px-1.5 py-0.5 rounded-full shrink-0 text-white max-w-[40%] truncate"
+              style={{ background: accountColor || "#666" }}
+            >
+              {accountNickname || accountId}
+            </span>
+          )}
+          <span className="text-[10px] text-fg-dim shrink-0">
+            {lastMsgTimeLabel}
+          </span>
+        </div>
+        <div className="text-xs text-fg-dim truncate">
+          {previewText(c)}
+        </div>
+        {(displaySpendCents > 0 || lastPurchase || hasSubStatus) && (
+          <div className="text-[10px] text-fg-dim mt-0.5 flex items-center gap-1.5 flex-wrap">
+            {displaySpendCents > 0 && (
+              <span className="text-ok font-medium">
+                ${(displaySpendCents / 100).toFixed(0)}
+              </span>
+            )}
+            {lastPurchase && lastPurchaseLabel && (
+              <span title={lastPurchase}>
+                · last buy {lastPurchaseLabel}
+              </span>
+            )}
+            {subLabel && (
+              <span className={subToneClass} title={subExpiredAt ?? undefined}>
+                · {subLabel}
+              </span>
+            )}
+          </div>
+        )}
+      </div>
+      {c.hasUnread || unreadCount > 0 ? (
+        <span
+          className="mt-2.5 min-w-[18px] h-[18px] px-1 rounded-full bg-info text-white text-[10px] font-semibold grid place-items-center shrink-0"
+          title={`Unread${unreadCount ? ` (${unreadCount})` : ""}`}
+        >
+          {unreadCount > 0 ? unreadCount : ""}
+        </span>
+      ) : lastFromFan ? (
+        <span className="mt-3 w-2 h-2 rounded-full bg-warn shrink-0" title="Read · awaiting your reply" />
+      ) : null}
+    </button>
+  );
+});

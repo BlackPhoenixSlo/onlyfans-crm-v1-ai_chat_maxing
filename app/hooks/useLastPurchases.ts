@@ -28,6 +28,7 @@ import { useMemo } from "react";
 import { useQueries } from "@tanstack/react-query";
 
 import { relay } from "@/lib/relay";
+import { markNextRefresh, takeNextRefresh } from "@/lib/refreshBypass";
 
 interface TransactionRow {
   amount?: number;
@@ -47,15 +48,24 @@ const PAGE_SIZE = 50;
 const MAX_PAGES = 1;
 
 async function fetchAllPages(accountId: string): Promise<TransactionRow[]> {
+  const key = `last-purchases:${accountId}`;
+  const bypass = takeNextRefresh(key);
   const all: TransactionRow[] = [];
-  for (let page = 0; page < MAX_PAGES; page++) {
-    const resp = await relay.get<TransactionsResp>(
-      `/api/of/v2/payouts/transactions?limit=${PAGE_SIZE}&offset=${page * PAGE_SIZE}`,
-      { accountId },
-    );
-    const rows = resp.list ?? [];
-    all.push(...rows);
-    if (!resp.hasMore || rows.length < PAGE_SIZE) break;
+  try {
+    for (let page = 0; page < MAX_PAGES; page++) {
+      const resp = await relay.get<TransactionsResp>(
+        `/api/of/v2/payouts/transactions?limit=${PAGE_SIZE}&offset=${page * PAGE_SIZE}`,
+        { accountId },
+        undefined,
+        bypass ? { refresh: true } : undefined,
+      );
+      const rows = resp.list ?? [];
+      all.push(...rows);
+      if (!resp.hasMore || rows.length < PAGE_SIZE) break;
+    }
+  } catch (e) {
+    if (bypass) markNextRefresh(key);
+    throw e;
   }
   return all;
 }

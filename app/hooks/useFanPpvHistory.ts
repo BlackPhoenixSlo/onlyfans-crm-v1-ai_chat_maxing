@@ -51,6 +51,8 @@ export interface PpvHistorySummary {
   tips_cents: number;
   messages_cents: number;
   posts_cents: number;
+  total_cents?: number;
+  last_purchase_at?: string | null;
 }
 
 export interface PpvHistoryResp {

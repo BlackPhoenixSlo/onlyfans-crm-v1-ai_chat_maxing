@@ -72,6 +72,29 @@ def _bump_gen(namespace: str, account_id: str) -> None:
 _locks: dict[tuple[str, str, tuple], asyncio.Lock] = {}
 _registry_lock = asyncio.Lock()
 
+# Bound RAM usage for fan-keyed namespaces (get_user, chat_media, chat_pinned).
+_MAX_ENTRIES = 2048
+_SWEEP_EVERY = 256
+_writes_since_sweep = 0
+
+
+async def _sweep_expired_and_cap(now: float) -> None:
+    """Drop expired cache entries, cap total size, and prune idle locks."""
+    expired = [k for k, (_v, exp) in _cache.items() if exp <= now]
+    for k in expired:
+        _cache.pop(k, None)
+    if len(_cache) > _MAX_ENTRIES:
+        overflow = len(_cache) - _MAX_ENTRIES
+        for k, _entry in sorted(_cache.items(), key=lambda kv: kv[1][1])[:overflow]:
+            _cache.pop(k, None)
+    async with _registry_lock:
+        stale_locks = [
+            k for k, lk in _locks.items()
+            if k not in _cache and not lk.locked() and not getattr(lk, "_waiters", None)
+        ]
+        for k in stale_locks:
+            _locks.pop(k, None)
+
 # Per-namespace hit/miss counters for /admin/_debug/relay-cache-stats.
 _hits: dict[str, int] = {}
 _misses: dict[str, int] = {}
@@ -152,17 +175,14 @@ async def get_or_fetch(
         # value it fetched; the NEXT reader misses and re-fetches post-change
         # state. (See _pair_gen.)
         if _pair_gen.get((namespace, account_id), 0) == gen0:
-            _cache[key] = (value, time.monotonic() + float(ttl_seconds))
+            global _writes_since_sweep
+            now = time.monotonic()
+            _cache[key] = (value, now + float(ttl_seconds))
+            _writes_since_sweep += 1
+            if _writes_since_sweep >= _SWEEP_EVERY or len(_cache) > _MAX_ENTRIES:
+                _writes_since_sweep = 0
+                await _sweep_expired_and_cap(now)
         return value
-
-
-_invalidation_hooks: list[Callable[[str | None, str], None]] = []
-
-
-def on_invalidate(cb: Callable[[str | None, str], None]) -> None:
-    """Register a sync hook called with `(namespace, account_id)` on
-    `invalidate` and `(None, account_id)` on `invalidate_account`."""
-    _invalidation_hooks.append(cb)
 
 
 def invalidate(
@@ -208,13 +228,18 @@ def invalidate(
             "relay_cache.invalidate ns=%s account=%s removed=%d",
             namespace, account_id, removed,
         )
-    for cb in _invalidation_hooks:
-        cb(namespace, account_id)
     return removed
 
 
 # The namespaces whose bodies show MONEY — see `invalidate_money_feeds`.
-_MONEY_FEED_NAMESPACES = ("notifications", "notifications_count", "init")
+_MONEY_FEED_NAMESPACES = (
+    "notifications",
+    "notifications_count",
+    "init",
+    "payouts_transactions",
+    "chat_media",
+    "get_user",
+)
 
 
 def invalidate_money_feeds(account_id: str) -> int:
@@ -270,8 +295,6 @@ def invalidate_account(account_id: str) -> int:
             "relay_cache.invalidate_account account=%s removed=%d",
             account_id, len(to_drop),
         )
-    for cb in _invalidation_hooks:
-        cb(None, account_id)
     return len(to_drop)
 
 

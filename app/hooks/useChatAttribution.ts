@@ -40,10 +40,14 @@ export function useChatAttribution(
   accountId: string | null,
   fanId: FanId | null,
   oldestId: number | null,
+  enabled = true,
 ) {
   return useQuery<AttributionResponse>({
     queryKey: ["msg-attribution", accountId, fanId, oldestId],
-    enabled: !!accountId && fanId != null,
+    // Caller passes `mergedMessages.length > 0` so we skip the premature empty-
+    // chat fetch, while Fansly snowflakes / mass-only threads (where oldestRealId
+    // is null because ids >= 5e15) still fetch without `since_id`.
+    enabled: enabled && !!accountId && fanId != null,
     queryFn: () => {
       const params = new URLSearchParams();
       if (oldestId != null && Number.isFinite(oldestId)) {

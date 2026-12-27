@@ -11,7 +11,8 @@ middleware chain.
 Two links in that chain open a SQLite session on any request carrying a cookie:
 `auth.session_middleware` (`_load_user_and_accounts`, which is
 explicitly recomputed each request) and `chatters.chatter_session_middleware`
-(a `Chatter` select plus a throttled `last_seen_at` UPDATE). A file mount can
+(`_load_identity_and_seen`, one joined select, plus a throttled `last_seen_at`
+UPDATE). A file mount can
 use neither answer — it reads the filesystem and never looks at a principal.
 
 That was the amplifier on 2026-08-21: an unbounded loop in transaction_ingest
@@ -61,12 +62,8 @@ def is_static_asset(path: str) -> bool:
     return any(path == m or path.startswith(m + "/") for m in _MOUNTS)
 
 
-def exempt_static(
-    middleware: HttpMiddleware,
-    extra_predicate: Callable[[Request], bool] | None = None,
-) -> HttpMiddleware:
-    """Wrap a global http middleware so it does not run for the static mounts
-    (or any request matched by `extra_predicate`, such as disk-cached /img hits).
+def exempt_static(middleware: HttpMiddleware) -> HttpMiddleware:
+    """Wrap a global http middleware so it does not run for the static mounts.
 
     Applied at the REGISTRATION SITE in server.py, which is also the file that
     declares the mounts — so the exemption sits next to the thing it describes,
@@ -83,8 +80,6 @@ def exempt_static(
     @functools.wraps(middleware)
     async def _exempt(request: Request, call_next: CallNext) -> Response:
         if is_static_asset(request.url.path):
-            return await call_next(request)
-        if extra_predicate is not None and extra_predicate(request):
             return await call_next(request)
         return await middleware(request, call_next)
 

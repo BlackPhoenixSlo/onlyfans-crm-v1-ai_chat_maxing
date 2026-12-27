@@ -306,7 +306,7 @@ export default function VaultManagePanel() {
   const mirror = useMirrorItems({
     accountId, type, query, sort, ofFolderId, enabled: useLocal,
   });
-  const src = useLocal ? mirror : live;
+  const src = useLocal ? { ...mirror, retryMore: mirror.loadMore } : live;
   // Show the spinner while we're still deciding (summary pending) OR the chosen
   // source is fetching — never flash an empty state during the swap.
   const showLoading = summary.isLoading || src.isLoading;
@@ -974,7 +974,7 @@ export default function VaultManagePanel() {
                     // user must never be stranded staring at a dead hint line.
                     <button
                       type="button"
-                      onClick={() => src.loadMore()}
+                      onClick={() => src.retryMore()}
                       className="px-3 py-1.5 rounded-lg border border-border bg-bg-elev-1 text-fg-dim hover:text-fg hover:border-fg-dim transition-colors"
                     >
                       {pageError ? "Couldn’t load more · retry" : `${items.length} shown · load more`}

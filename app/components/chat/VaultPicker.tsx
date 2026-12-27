@@ -30,7 +30,7 @@ import { useWallMedia } from "@/hooks/useWallMedia";
 import { useBlurMode, blurImageClass } from "@/hooks/useBlurMode";
 import { type VaultList, type VaultMedia } from "@/lib/relay";
 import { proxyImage, proxyScrubFrame } from "@/lib/mediaUrl";
-import { type FanId } from "@/lib/fanId";
+import { isValidFanId, type FanId } from "@/lib/fanId";
 import { fmtDuration } from "@/lib/format";
 import { perfLog, perfOpId, perfPainted } from "@/lib/perfLog";
 
@@ -263,7 +263,7 @@ function accountCountsKey(accountId: string | null): string | null {
 /** Full picker state for one fan — folder, sort order, media type. We
  *  persist all three so reopening the picker is byte-identical to where
  *  the chatter left it (no forced "pop to last folder" surprises). */
-function loadFanState(accountId: string | null, fanId: FanId | null): PickerFanState | null {
+export function loadFanState(accountId: string | null, fanId: FanId | null): PickerFanState | null {
   const k = fanStateKey(accountId, fanId);
   if (!k || typeof window === "undefined") return null;
   try {
@@ -271,8 +271,7 @@ function loadFanState(accountId: string | null, fanId: FanId | null): PickerFanS
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<PickerFanState>;
     return {
-      listId: (typeof parsed.listId === "number" || typeof parsed.listId === "string")
-        ? parsed.listId : null,
+      listId: isValidFanId(parsed.listId) ? parsed.listId : null,
       sort: parsed.sort === "oldest" ? "oldest" : "newest",
       type:
         parsed.type === "photo" || parsed.type === "video" || parsed.type === "gif"
@@ -295,7 +294,7 @@ function saveFanState(accountId: string | null, fanId: FanId | null, state: Pick
 
 /** Per-fan folder MRU. Drives the quick-chip row when this specific fan
  *  has history. Most-recent first, capped at MRU_CAP. */
-function loadFanMru(accountId: string | null, fanId: FanId | null): FanId[] {
+export function loadFanMru(accountId: string | null, fanId: FanId | null): FanId[] {
   const k = fanMruKey(accountId, fanId);
   if (!k || typeof window === "undefined") return [];
   try {
@@ -303,7 +302,7 @@ function loadFanMru(accountId: string | null, fanId: FanId | null): FanId[] {
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter((n): n is number => typeof n === "number").slice(0, MRU_CAP);
+    return parsed.filter(isValidFanId).slice(0, MRU_CAP);
   } catch { return []; }
 }
 
@@ -419,9 +418,11 @@ export function VaultPicker({ open, onClose, accountId, fanId = null, initialSel
         isLoading: cacheSummary.isLoading || vaultMirror.isLoading,
         isFetching: vaultMirror.isFetching,
         isFetchingNextPage: vaultMirror.isFetchingNextPage,
+        isFetchNextPageError: false,
         isPlaceholderData: false,
         error: null,
         loadMore: vaultMirror.loadMore,
+        retryMore: vaultMirror.loadMore,
         refresh: vaultMirror.refetch,
       } as typeof vaultLive)
     : vaultLive;
@@ -1083,7 +1084,7 @@ export function VaultPicker({ open, onClose, accountId, fanId = null, initialSel
           {folderSelectItems.length > 0 && (
             <select
               value={listId ?? ""}
-              onChange={(e) => setListId(e.target.value ? Number(e.target.value) : null)}
+              onChange={(e) => setListId(folderSelectItems.find((f) => String(f.id) === e.target.value)?.id ?? null)}
               className="shrink-0 max-w-[9rem] md:max-w-none ml-2 bg-bg border border-border rounded-md px-2 py-1 text-xs focus:outline-none focus:border-accent"
               title="Filter by folder"
             >
@@ -1609,7 +1610,11 @@ export function VaultPicker({ open, onClose, accountId, fanId = null, initialSel
           </div>
 
           <div ref={sentinelRef} className="h-8 flex items-center justify-center text-[11px] text-fg-dim">
-            {vault.isFetchingNextPage ? "Loading more…" : vault.hasMore ? "" : (vault.items.length > 0 ? "End of vault." : "")}
+            {vault.isFetchingNextPage ? "Loading more…" : vault.hasMore && vault.isFetchNextPageError ? (
+              <button type="button" className="h-full px-3 text-err underline" onClick={() => vault.retryMore()}>
+                Couldn&apos;t load more · retry
+              </button>
+            ) : !vault.hasMore && vault.items.length > 0 ? "End of vault." : null}
           </div>
         </div>
 

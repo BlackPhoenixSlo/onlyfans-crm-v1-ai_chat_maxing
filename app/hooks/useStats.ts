@@ -488,24 +488,17 @@ export interface OfProfile {
 
 export function useAccountProfile(accountId: string | null | undefined) {
   return useQuery<OfProfile | null>({
-    queryKey: ["of-profile", accountId] as const,
+    queryKey: ["of-me", accountId] as const,
     enabled: !!accountId,
-    queryFn: async () => {
-      try {
-        return await relay.get<OfProfile>(
-          "/api/of/v2/users/me",
-          { accountId: accountId!, priority: "background" },
-        );
-      } catch {
-        // Session expired / network blip / OF rate-limit — degrade
-        // silently to "no profile" and let the card fall back to ID.
-        return null;
-      }
-    },
+    queryFn: () =>
+      relay.get<OfProfile>(
+        "/api/of/v2/users/me",
+        { accountId: accountId!, priority: "background" },
+      ),
     staleTime: 30 * 60_000,
     gcTime: 24 * 60 * 60_000,
     refetchOnWindowFocus: false,
-    retry: false,
+    retry: 1,
     placeholderData: keepPreviousData,
   });
 }

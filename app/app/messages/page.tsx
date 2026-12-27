@@ -38,20 +38,45 @@
  * consumer doesn't justify lifting it (synthesis §5.5).
  */
 
-import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 
 import DateRangePicker, { type RangePreset } from "@/components/stats/DateRangePicker";
-import AllMessagesTab from "@/components/messages/AllMessagesTab";
-import CustomsTab from "@/components/messages/CustomsTab";
-import MyFeedTab from "@/components/messages/MyFeedTab";
 import PaidMessagesTab from "@/components/messages/PaidMessagesTab";
-import PostsTab from "@/components/messages/PostsTab";
-import TipsTab from "@/components/messages/TipsTab";
-import TopPostsTab from "@/components/messages/TopPostsTab";
+import { TabErrorBoundary } from "@/components/messages/TabErrorBoundary";
 import TopTippersCard from "@/components/messages/TopTippersCard";
 import { cn } from "@/lib/utils";
 import { daysAgoISO, todayISO, toLocalIso } from "@/lib/dateRange";
+
+const TAB_LOADERS = {
+  tips: () => import("@/components/messages/TipsTab"),
+  all: () => import("@/components/messages/AllMessagesTab"),
+  customs: () => import("@/components/messages/CustomsTab"),
+  posts: () => import("@/components/messages/PostsTab"),
+  myfeed: () => import("@/components/messages/MyFeedTab"),
+  top: () => import("@/components/messages/TopPostsTab"),
+} satisfies Partial<Record<Tab, () => Promise<unknown>>>;
+const TAB_PRELOADERS: Partial<Record<Tab, () => Promise<unknown>>> = TAB_LOADERS;
+
+const TipsTab = lazy(TAB_LOADERS.tips);
+const AllMessagesTab = lazy(TAB_LOADERS.all);
+const CustomsTab = lazy(TAB_LOADERS.customs);
+const PostsTab = lazy(TAB_LOADERS.posts);
+const MyFeedTab = lazy(TAB_LOADERS.myfeed);
+const TopPostsTab = lazy(TAB_LOADERS.top);
+
+function warmLoader(fn?: () => Promise<unknown>) {
+  if (!fn) return;
+  void fn().catch(() => {});
+}
 
 type Tab = "ppv" | "tips" | "all" | "posts" | "myfeed" | "top" | "customs";
 
@@ -93,6 +118,16 @@ function MessagesPageInner() {
   const [to, setTo] = useState<string | null>(todayISO());
   const [preset, setPreset] = useState<RangePreset>("30d");
   const [tab, setTabState] = useState<Tab>(() => parseTab(search.get("tab")));
+  const deferredTab = useDeferredValue(tab);
+
+  useEffect(() => {
+    const id = window.setTimeout(() => {
+      for (const fn of Object.values(TAB_PRELOADERS)) {
+        warmLoader(fn);
+      }
+    }, 1500);
+    return () => window.clearTimeout(id);
+  }, []);
   const [fanId, setFanIdState] = useState<number | null>(() => {
     const raw = search.get("fan_id");
     const n = raw != null ? Number(raw) : NaN;
@@ -185,41 +220,54 @@ function MessagesPageInner() {
       </header>
 
       <div className="flex items-center gap-1 border-b border-border overflow-x-auto overflow-y-hidden md:overflow-visible no-scrollbar -mx-3 px-3 sm:mx-0 sm:px-0">
-        {TABS.map((t) => (
-          <TabButton key={t.key} active={tab === t.key} onClick={() => setTab(t.key)}>
-            {t.label}
-          </TabButton>
-        ))}
+        {TABS.map((t) => {
+          const preload = TAB_PRELOADERS[t.key];
+          return (
+            <TabButton
+              key={t.key}
+              active={tab === t.key}
+              onPreload={preload ? () => warmLoader(preload) : undefined}
+              onClick={() => setTab(t.key)}
+            >
+              {t.label}
+            </TabButton>
+          );
+        })}
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-[1fr_320px] gap-5">
         <div className="min-w-0">
-          {tab === "ppv" && <PaidMessagesTab from={fromIso} to={toIso} />}
-          {tab === "tips" && (
-            <TipsTab
-              from={fromIso}
-              to={toIso}
-              presetFanQuery={tippersPreset?.value ?? null}
-              // The nonce isn't a prop on TipsTab itself; bumping the
-              // key forces a remount on duplicate clicks so the preset
-              // useEffect re-runs even when the same username is picked.
-              key={`tips:${tippersPreset?.nonce ?? 0}`}
-            />
-          )}
-          {tab === "all" && (
-            <AllMessagesTab
-              from={fromIso}
-              to={toIso}
-              fanId={fanId}
-              onClearFanId={onClearFanId}
-            />
-          )}
-          {tab === "customs" && <CustomsTab />}
-          {tab === "posts" && <PostsTab />}
-          {tab === "myfeed" && <MyFeedTab />}
-          {tab === "top" && <TopPostsTab from={fromIso} to={toIso} />}
+          <TabErrorBoundary resetKey={deferredTab}>
+            <Suspense fallback={<div className="p-8 text-center text-sm text-fg-dim">Loading…</div>}>
+              {deferredTab === "ppv" && <PaidMessagesTab from={fromIso} to={toIso} />}
+              {deferredTab === "tips" && (
+                <TipsTab
+                  from={fromIso}
+                  to={toIso}
+                  presetFanQuery={tippersPreset?.value ?? null}
+                  key={`tips:${tippersPreset?.nonce ?? 0}`}
+                />
+              )}
+              {deferredTab === "all" && (
+                <AllMessagesTab
+                  from={fromIso}
+                  to={toIso}
+                  fanId={fanId}
+                  onClearFanId={onClearFanId}
+                />
+              )}
+              {deferredTab === "customs" && <CustomsTab />}
+              {deferredTab === "posts" && <PostsTab />}
+              {deferredTab === "myfeed" && <MyFeedTab />}
+              {deferredTab === "top" && <TopPostsTab from={fromIso} to={toIso} />}
+            </Suspense>
+          </TabErrorBoundary>
         </div>
-        <aside className="space-y-3 order-first md:order-none">
+        <aside
+          className="space-y-3 order-first md:order-none"
+          onMouseEnter={() => warmLoader(TAB_LOADERS.tips)}
+          onFocus={() => warmLoader(TAB_LOADERS.tips)}
+        >
           <TopTippersCard
             from={fromIso}
             to={toIso}
@@ -247,12 +295,14 @@ function TabButton({
   active,
   disabled,
   onClick,
+  onPreload,
   title,
   children,
 }: {
   active: boolean;
   disabled?: boolean;
   onClick: () => void;
+  onPreload?: () => void;
   title?: string;
   children: React.ReactNode;
 }) {
@@ -260,6 +310,9 @@ function TabButton({
     <button
       type="button"
       onClick={disabled ? undefined : onClick}
+      onMouseEnter={disabled ? undefined : onPreload}
+      onFocus={disabled ? undefined : onPreload}
+      onTouchStart={disabled ? undefined : onPreload}
       disabled={disabled}
       title={title}
       className={cn(

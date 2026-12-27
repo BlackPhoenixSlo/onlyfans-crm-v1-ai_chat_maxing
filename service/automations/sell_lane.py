@@ -129,7 +129,6 @@ R_CUSTOM_OWED = "custom_owed"
 R_DECLINED = "declined"
 R_SPEND_REGRET = "spend_regret"
 R_COMPANION = "companion"
-R_COOLDOWN = "cooldown"
 R_STOPPED = "hard_stop"
 R_TAPPED = "tapped"
 R_PAUSED = "offers_paused"
@@ -611,7 +610,7 @@ class SellLane:
         used for logging alone.
 
         Read-only is load-bearing. The write-side consequences of a decline — the
-        24h offers-pause, the COMPANION flip, the make-right apology — belong to
+        offers-pause, the COMPANION flip, the make-right apology — belong to
         the engine that owns the conversation, and a gate that quietly re-stamped
         them would make two engines fight over one fan's ladder.
         """
@@ -637,8 +636,8 @@ class SellLane:
         # Signals off his latest message. All three refuse, so the ORDER only picks
         # which reason gets logged — and the most specific one is the most useful
         # to whoever reads it. That is why this is not ai_chatter's order: there,
-        # HARD must win because the two carry different CONSEQUENCES (a 72h pause
-        # and a make-right apology vs a 24h pause), and this module writes none.
+        # HARD must win because the two carry different CONSEQUENCES (a 12h pause
+        # and a make-right apology vs a kind line), and this module writes none.
         #
         # ⚠️ `is_hard_decline` is misnamed for `en`: it returns true for ANY decline
         # (`classify_decline(...) is not None`), hard, soft or bare-no. That is
@@ -662,10 +661,7 @@ class SellLane:
                 return SellVerdict(False, R_COMPANION)
             if _live(lad.companion_until, now):
                 return SellVerdict(False, R_COMPANION)
-            if _live(lad.cooldown_until, now):
-                return SellVerdict(False, R_COOLDOWN)
-            # The broke pause yields to HIS OWN pull and nothing else — the measured
-            # realness test (37/37 broke-then-buyers bought a FRESH offer).
+            # The dispute pause yields to HIS OWN pull and nothing else.
             if (_live(lad.offers_paused_until, now)
                     and not _language.is_fan_pull(text, lang)):
                 return SellVerdict(False, R_PAUSED)

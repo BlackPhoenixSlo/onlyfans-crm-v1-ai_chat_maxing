@@ -47,7 +47,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable, NamedTuple
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, exists, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from db.engine import get_session
@@ -520,6 +520,14 @@ _next_write_at: dict[str, float] = {}
 _write_gate_locks: dict[str, asyncio.Lock] = {}
 
 
+def _set_write_gap_for_tests(seconds: float) -> float:
+    """Test harness only: set the default pacing gap, return the previous one."""
+    global _OF_WRITE_GAP_S
+    prev = _OF_WRITE_GAP_S
+    _OF_WRITE_GAP_S = float(seconds)
+    return prev
+
+
 def _write_gate_lock(account_id: str) -> asyncio.Lock:
     lock = _write_gate_locks.get(account_id)
     if lock is None:
@@ -828,21 +836,15 @@ async def _materialize_due_rules() -> int:
                 select(AutomationRule).where(AutomationRule.is_enabled.is_(True))
             )
         ).scalars().all()
+        if not rules:
+            return 0
 
+        # Pre-filter valid triggers so batched lookups only cover active rules.
+        parsed_rules: list[tuple[AutomationRule, dict, bool, bool]] = []
         for rule in rules:
-            # A rule whose kind has no registered runner can only manufacture an
-            # unknown-kind ERROR run every tick (run_once refuses it) — a retired
-            # engine's leftover rule must go inert, not noisy. Checked against
-            # the runner REGISTRY (the same source run_once dispatches from),
-            # never a hand-kept kind list, so it stays true by construction.
-            #
-            # UNLESS the kind's module FAILED TO IMPORT this process: that is a
-            # sending engine that vanished, not a retirement, and it must stay
-            # LOUD — fall through, let the job materialize, and run_once writes
-            # a status=error run row every tick where the ops surfaces show it.
-            # (Kinds are module basenames by convention; a failed module's
-            # secondary kinds still go quiet here — acceptable, the primary
-            # kind raises the alarm for the whole module.)
+            # Unregistered kind: retired rules go inert, UNLESS the module
+            # failed to import this process — that stays loud (materialize so
+            # run_once writes visible status=error runs every tick).
             if get_automation(rule.kind) is None:
                 failed = rule.kind in failed_plugins()
                 if (rule.id, rule.kind) not in _UNKNOWN_RULE_WARNED:
@@ -873,69 +875,110 @@ async def _materialize_due_rules() -> int:
             has_clock = isinstance(daily_at, list) and daily_at
             if not has_interval and not has_clock:
                 continue  # neither an interval nor clock trigger — nothing to do
+            parsed_rules.append((rule, trigger, has_interval, bool(has_clock)))
 
-            # Already a DUE job for this (account, kind)? Don't pile on. We only
-            # count jobs that are due now (run_at <= now): a future-dated one-shot
-            # (e.g. auto_stories' delete-later cleanup, which shares the
-            # `unsend_messages` kind) must NOT block a recurring rule from
-            # materializing its own hourly job — otherwise the rule is starved
-            # for as long as any future cleanup sits pending.
-            pending = (
+        if not parsed_rules:
+            return 0
+
+        # Batch 1: all (account_id, canonical_kind) pairs that already have a DUE
+        # pending/running non-instant job (1 query instead of 1 per rule).
+        # Only run_at <= now counts so a future one-shot (e.g. auto_stories'
+        # delete-later cleanup) never starves a recurring rule; instant jobs are
+        # excluded because a single-fan instant reply is not the account sweep;
+        # canonical_kind folds pre-0062 legacy rows onto the live kind name.
+        active_due_pairs: set[tuple[str, str]] = {
+            (aid, canonical_kind(k))
+            for aid, k in (
                 await s.execute(
-                    select(ScheduledJob.id)
+                    select(ScheduledJob.account_id, ScheduledJob.kind)
                     .where(
-                        ScheduledJob.account_id == rule.account_id,
-                        # kind_family, matching what this loop MINTS (canonical)
-                        # and what a pre-0062 row may still carry (legacy) — a
-                        # legacy rule must see the canonical job it created
-                        # last tick, or a backlog stacks a duplicate per tick.
-                        ScheduledJob.kind.in_(kind_family(rule.kind)),
                         ScheduledJob.status.in_(("pending", "running")),
                         ScheduledJob.run_at <= now,
-                        # A fan's instant reply is not the sweep.
                         ScheduledJob.payload_json.not_like(INSTANT_LIKE),
                     )
-                    .limit(1)
+                    .distinct()
                 )
-            ).scalar_one_or_none()
-            if pending is not None:
+            ).all()
+        }
+
+        # Batch 2: cadence anchor for BOTH interval and clock triggers — last
+        # time THIS rule enqueued a job (rule_id), NOT the kind's last run (so
+        # unrelated one-shots of the same kind cannot reset a rule's clock).
+        # Correlated scalar subquery per rule id hits the rule_id index instead
+        # of GROUP BY scanning all historical jobs.
+        rule_ids = [r.id for r, _, _, _ in parsed_rules]
+        last_job_by_rule: dict[int, datetime | None] = {}
+        for i in range(0, len(rule_ids), 500):
+            chunk = rule_ids[i:i + 500]
+            subq = (
+                select(func.max(ScheduledJob.created_at))
+                .where(ScheduledJob.rule_id == AutomationRule.id)
+                .correlate(AutomationRule)
+                .scalar_subquery()
+            )
+            for rid, max_ts in (
+                await s.execute(
+                    select(AutomationRule.id, subq)
+                    .where(AutomationRule.id.in_(chunk))
+                )
+            ).all():
+                last_job_by_rule[rid] = max_ts
+
+        # Batch 3 (lazy): run counts only when at least one rule sets max_runs.
+        max_runs_rules = [
+            r for r, trig, _, _ in parsed_rules
+            if isinstance(trig.get("max_runs"), (int, float))
+            and not isinstance(trig.get("max_runs"), bool)
+            and trig.get("max_runs") > 0
+        ]
+        run_counts: dict[tuple[str, str], int] = {}
+        if max_runs_rules:
+            max_runs_accounts = {r.account_id for r in max_runs_rules}
+            max_runs_kinds = {canonical_kind(r.kind) for r in max_runs_rules}
+            for aid, k, cnt in (
+                await s.execute(
+                    select(AutomationRun.account_id, AutomationRun.kind, func.count())
+                    .where(
+                        AutomationRun.account_id.in_(list(max_runs_accounts)),
+                        AutomationRun.kind.in_(list(max_runs_kinds)),
+                    )
+                    .group_by(AutomationRun.account_id, AutomationRun.kind)
+                )
+            ).all():
+                run_counts[(aid, k)] = int(cnt)
+
+        # Batch 4 (lazy): creator clocks only for accounts with quiet_hours_json.
+        # Resolved through the ONE clock resolver (`rhythm.tz_offset_for`) using
+        # both timezone and utc_offset so IANA-only accounts still get their band
+        # and no-clock accounts never fall back to the server's clock.
+        quiet_accounts = {r.account_id for r, _, _, _ in parsed_rules if r.quiet_hours_json}
+        if quiet_accounts:
+            clock_rows = (
+                await s.execute(
+                    select(AccountAiConfig.account_id, AccountAiConfig.utc_offset,
+                           AccountAiConfig.timezone)
+                    .where(AccountAiConfig.account_id.in_(list(quiet_accounts)))
+                )
+            ).all()
+            clock_map = {aid: (off, tz) for aid, off, tz in clock_rows}
+            for acct in quiet_accounts:
+                acct_off, acct_tz = clock_map.get(acct, (None, None))
+                offsets[acct] = rhythm.tz_offset_for(acct_tz, acct_off, now)
+
+        for rule, trigger, has_interval, has_clock in parsed_rules:
+            every = trigger.get("every_seconds")
+            daily_at = trigger.get("daily_at")
+            canon_k = canonical_kind(rule.kind)
+
+            if (rule.account_id, canon_k) in active_due_pairs:
                 continue
 
-            # Cadence anchor for BOTH the interval and clock triggers: the last
-            # time THIS rule enqueued a job (rule_id == rule.id), NOT the last run
-            # of the kind. `unsend_messages` (and other kinds) double as one-shot
-            # actions — auto_stories' delete-later cleanup, the "Unsend this"
-            # button, test drivers — all of which write AutomationRun rows for the
-            # same (account, kind). Anchoring the "is it due?" check on the kind's
-            # last *run* let those one-shots reset the rule's clock every few
-            # minutes: an interval rule whose period (e.g. 1h) outlasts the
-            # one-shot cadence NEVER became due, and a clock rule's daily slot got
-            # marked "already ran" by an unrelated same-kind run. Anchoring on the
-            # rule's own jobs decouples both.
-            last_rule_job_at = (
-                await s.execute(
-                    select(func.max(ScheduledJob.created_at))
-                    .where(ScheduledJob.rule_id == rule.id)
-                )
-            ).scalar_one_or_none()
+            last_rule_job_at = last_job_by_rule.get(rule.id)
 
             # ── run-limit ("how many times to run") ──────────────────────
-            # Count this (account, kind)'s prior runs; auto-disable the rule
-            # once it has fired max_runs times so it stops cleanly.
             max_runs = trigger.get("max_runs")
             if isinstance(max_runs, (int, float)) and not isinstance(max_runs, bool) and max_runs > 0:
-                run_count = (
-                    await s.execute(
-                        select(func.count())
-                        .select_from(AutomationRun)
-                        .where(
-                            AutomationRun.account_id == rule.account_id,
-                            # run rows are written canonical (run_once), so a
-                            # legacy-kind rule must count under the live name
-                            AutomationRun.kind == canonical_kind(rule.kind),
-                        )
-                    )
-                ).scalar_one()
+                run_count = run_counts.get((rule.account_id, canon_k), 0)
                 if run_count >= int(max_runs):
                     rule.is_enabled = False
                     log.info("automation_rule_run_limit_reached rule_id=%s runs=%s/%s",
@@ -953,33 +996,15 @@ async def _materialize_due_rules() -> int:
                     continue
 
             # ── quiet hours (opt-in; default off) ────────────────────────
-            # A due rule inside its creator-local quiet band does NOT enqueue this
-            # tick — it'll materialize on the first tick after the band ends (it's
-            # still "due" then — no job was enqueued). Unset/[] = fires 24/7.
             if rule.quiet_hours_json:
                 acct = rule.account_id
-                if acct not in offsets:
-                    # Through the ONE resolver, not the raw column — see
-                    # _in_quiet_hours. Both clock columns are read so a zone-only
-                    # account still has a band. Named, because the SELECT order and
-                    # the resolver's argument order are deliberately crossed.
-                    row = (await s.execute(
-                        select(AccountAiConfig.utc_offset, AccountAiConfig.timezone)
-                        .where(AccountAiConfig.account_id == acct)
-                    )).first()
-                    acct_off, acct_tz = (row[0], row[1]) if row else (None, None)
-                    offsets[acct] = rhythm.tz_offset_for(acct_tz, acct_off, now)
-                # Quiet hours are creator-LOCAL, so an account with no clock has no
-                # band — `_in_quiet_hours` owns that call; this only narrates it,
-                # ONCE per account per process. The loop runs every 30s forever, and
-                # a warning repeated 2,880 times a day is one nobody reads.
-                if offsets[acct] is None and acct not in _QUIET_HOURS_NO_CLOCK_WARNED:
+                if offsets.get(acct) is None and acct not in _QUIET_HOURS_NO_CLOCK_WARNED:
                     _QUIET_HOURS_NO_CLOCK_WARNED.add(acct)
                     log.warning("automation_rule_quiet_hours_no_clock rule_id=%s "
                                 "account=%s kind=%s — no clock on the account, so the "
                                 "band cannot apply and this rule fires 24/7. Set it in "
                                 "the Brain (Creator clock).", rule.id, acct, rule.kind)
-                if _in_quiet_hours(rule.quiet_hours_json, offsets[acct], now):
+                if _in_quiet_hours(rule.quiet_hours_json, offsets.get(acct), now):
                     log.info("automation_rule_quiet_hours rule_id=%s account=%s kind=%s",
                              rule.id, acct, rule.kind)
                     continue
@@ -987,16 +1012,14 @@ async def _materialize_due_rules() -> int:
             s.add(
                 ScheduledJob(
                     account_id=rule.account_id,
-                    # Canonical even for a legacy-kind rule row: new job rows
-                    # never mint a retired token, so only the rule row itself
-                    # is left for migration 0062 to rename.
-                    kind=canonical_kind(rule.kind),
+                    kind=canon_k,
                     payload_json=rule.steps_json or "{}",
                     run_at=now,
                     status="pending",
                     rule_id=rule.id,
                 )
             )
+            active_due_pairs.add((rule.account_id, canon_k))
             enqueued += 1
     if enqueued:
         log.info("automation_rules_materialized count=%d", enqueued)
@@ -1805,33 +1828,29 @@ async def _reconcile_orphans() -> None:
     Idempotent; called once before the supervisor's first tick, so it can never
     touch a legitimately in-flight run (none exist yet at this point)."""
     now = datetime.utcnow()
-    j_count = 0
-    r_count = 0
     async with get_session() as s:
-        has_job = (await s.execute(
-            select(ScheduledJob.id).where(ScheduledJob.status == "running").limit(1)
-        )).first()
-        has_run = (await s.execute(
-            select(AutomationRun.id).where(AutomationRun.status == "running").limit(1)
-        )).first()
-        if has_job is None and has_run is None:
+        # Probe first: a bare UPDATE takes the SQLite write lock even when it
+        # matches nothing, and the clean boot is the common case.
+        orphaned = (await s.execute(select(or_(
+            exists().where(ScheduledJob.status == "running"),
+            exists().where(AutomationRun.status == "running"),
+        )))).scalar()
+        if not orphaned:
             return
-        if has_job is not None:
-            j_count = (await s.execute(
-                update(ScheduledJob)
-                .where(ScheduledJob.status == "running")
-                .values(status="pending")
-            )).rowcount or 0
-        if has_run is not None:
-            r_count = (await s.execute(
-                update(AutomationRun)
-                .where(AutomationRun.status == "running")
-                .values(status="error", completed_at=now,
-                        error_text="interrupted (relay restart)")
-            )).rowcount or 0
-    if j_count or r_count:
+        jobs = await s.execute(
+            update(ScheduledJob)
+            .where(ScheduledJob.status == "running")
+            .values(status="pending")
+        )
+        runs = await s.execute(
+            update(AutomationRun)
+            .where(AutomationRun.status == "running")
+            .values(status="error", completed_at=now,
+                    error_text="interrupted (relay restart)")
+        )
+    if jobs.rowcount or runs.rowcount:
         log.info("reconciled_orphans requeued_jobs=%s interrupted_runs=%s",
-                 j_count, r_count)
+                 jobs.rowcount, runs.rowcount)
 
 
 async def _spawn_instant_runs() -> None:
@@ -1975,6 +1994,12 @@ async def automation_supervisor() -> None:
         await _reconcile_orphans()
     except Exception:
         log.warning("reconcile_orphans_failed", exc_info=True)
+    # Warm plugin imports off the event loop so the first inbox request at t=0
+    # is never stalled behind ~60 module imports.
+    try:
+        await asyncio.to_thread(load_automation_plugins)
+    except Exception:
+        log.warning("automation_plugin_warm_failed", exc_info=True)
     while True:
         try:
             cycle_started = time.monotonic()

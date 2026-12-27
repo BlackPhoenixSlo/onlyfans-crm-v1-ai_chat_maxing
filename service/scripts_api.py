@@ -652,16 +652,20 @@ def _validate_cfg(cfg: dict) -> dict:
         out["upsell_takes_over"] = bool(cfg["upsell_takes_over"])
     if "post_buy_rung_enabled" in cfg:
         out["post_buy_rung_enabled"] = bool(cfg["post_buy_rung_enabled"])
+    if "post_buy_all_sales" in cfg:
+        out["post_buy_all_sales"] = bool(cfg["post_buy_all_sales"])
     if "gift_enabled" in cfg:
         out["gift_enabled"] = bool(cfg["gift_enabled"])
     if "filming_stall_enabled" in cfg:
         out["filming_stall_enabled"] = bool(cfg["filming_stall_enabled"])
     # The hook upsell (plans/hook-upsell) — the fourth after-a-buy surface, and the
-    # early-ask window under it. Both ship OFF and both ride the gate at runtime.
+    # early window's two switches under it. All ride the gate at runtime.
     if "hook_upsell_enabled" in cfg:
         out["hook_upsell_enabled"] = bool(cfg["hook_upsell_enabled"])
     if "hook_upsell_early_ask" in cfg:
         out["hook_upsell_early_ask"] = bool(cfg["hook_upsell_early_ask"])
+    if "hook_upsell_early_any" in cfg:
+        out["hook_upsell_early_any"] = bool(cfg["hook_upsell_early_any"])
     # …and the read's reasoning effort (R4-c). A value outside the vocabulary lands
     # as "auto" rather than raising, deliberately: this switch exists to be TUNED in
     # production against a live account, and a 422 on a stale UI build or a typo

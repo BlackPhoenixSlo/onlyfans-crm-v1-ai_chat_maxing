@@ -9,7 +9,7 @@
 
 import Link, { useLinkStatus } from "next/link";
 import dynamic from "next/dynamic";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 
 import { useEmployee } from "@/contexts/EmployeeContext";
@@ -115,6 +115,11 @@ export default function TopNav() {
   const { user, logout } = useUser();
   const { chatter, logout: chatterLogout } = useChatter();
   const pathname = usePathname();
+  const router = useRouter();
+  const warm = (href: string) => {
+    const go = () => router.prefetch(href);
+    return { prefetch: false as const, onMouseEnter: go, onFocus: go, onTouchStart: go };
+  };
   const { theme, toggle } = useTheme();
   const [blurMode, setBlurMode] = useBlurMode();
   const blurOn = blurMode !== "off";
@@ -227,7 +232,7 @@ export default function TopNav() {
           </span>
         </button>
 
-        <Link href="/" className="font-semibold text-fg tracking-tight shrink-0">
+        <Link href="/" {...warm("/")} className="font-semibold text-fg tracking-tight shrink-0">
           Fastt
         </Link>
 
@@ -246,6 +251,7 @@ export default function TopNav() {
               <Link
                 key={l.href}
                 href={l.href}
+                {...warm(l.href)}
                 ref={active ? activeRef : undefined}
                 className={cn(
                   "px-3 py-1.5 rounded-lg text-sm transition-colors whitespace-nowrap shrink-0",

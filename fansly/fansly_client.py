@@ -27,9 +27,10 @@ import json
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import requests
+if TYPE_CHECKING:
+    import requests
 
 import fansly_signer as signer
 
@@ -153,6 +154,7 @@ class FanslyClient:
         self.session = session
         self.timeout = timeout
         self.dry_run = dry_run
+        import requests
         self.http = requests.Session()
         self.clock = signer.ClientTimestamp()
         self._digests: signer.DigestCache | None = None

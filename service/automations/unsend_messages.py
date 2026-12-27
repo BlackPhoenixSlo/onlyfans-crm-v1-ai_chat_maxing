@@ -701,6 +701,12 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 except Exception:
                     log.warning("close_funnel_discovery failed account=%s queue=%s",
                                 account_id, t.get("queue_id"), exc_info=True)
+                try:
+                    import relay_cache  # noqa: PLC0415
+                    relay_cache.invalidate("schedules", str(account_id))
+                    relay_cache.invalidate("chat_media", str(account_id))
+                except Exception:
+                    pass
             elif t["kind"] == "post":
                 await asyncio.to_thread(client.delete_post, t["post_id"])
                 flipped = await _flip_post_deleted(
@@ -733,6 +739,13 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                     account_id, t["message_id"], fan_id=t["fan_id"],
                     reason=UNSENT_REASON,
                 )
+                try:
+                    import relay_cache  # noqa: PLC0415
+                    fid = int(t["fan_id"])
+                    relay_cache.invalidate("chat_pinned", str(account_id), match=lambda ex: ex == (fid,))
+                    relay_cache.invalidate("chat_media", str(account_id), match=lambda ex: ex[:1] == (fid,))
+                except Exception:
+                    pass
             await _write_action(account_id, t, flipped)
             unsent += 1
             rows_flipped += flipped

@@ -5,14 +5,12 @@
  * roster icon strip + ScopeSwitcher rows.
  *
  * Hits `/api/of/v2/users/me` with `X-Account-Id` pinned to the requested
- * account. Cached under `["account-avatar", accountId]` with `staleTime:
- * Infinity` because avatars rarely change and an avatar miss falls back
- * silently to a colored-dot + initial — never user-blocking. The OF call
- * carries `priority: "background"` so it never beats a user-initiated
- * fetch (vault open, chat click) into the relay's per-account lane.
- *
- * Errors swallowed to null so a broken session on one account doesn't
- * cascade into the roster UI.
+ * account. Shares the persisted `["of-me", accountId]` cache key with
+ * `ChatSurface`, `GroupPane`, and `useAccountProfile` (1h `staleTime` so
+ * rotating signed avatar URLs refresh cleanly, `retry: 1` so an in-flight
+ * blip recovers instead of stranding an open chat). Carries
+ * `priority: "background"` so it never beats a user-initiated fetch into
+ * the relay's per-account lane.
  */
 
 import { useQuery } from "@tanstack/react-query";
@@ -29,22 +27,17 @@ export interface AccountAvatar {
 
 export function useAccountAvatar(accountId: string | null | undefined) {
   return useQuery<AccountAvatar | null>({
-    queryKey: ["account-avatar", accountId] as const,
+    queryKey: ["of-me", accountId] as const,
     enabled: !!accountId,
-    queryFn: async () => {
-      try {
-        return await relay.get<AccountAvatar>(
-          "/api/of/v2/users/me",
-          { accountId: accountId!, priority: "background" },
-        );
-      } catch {
-        return null;
-      }
-    },
-    staleTime: Infinity,
+    queryFn: () =>
+      relay.get<AccountAvatar>(
+        "/api/of/v2/users/me",
+        { accountId: accountId!, priority: "background" },
+      ),
+    staleTime: 60 * 60_000,
     gcTime: 24 * 60 * 60_000,
     refetchOnWindowFocus: false,
-    retry: false,
+    retry: 1,
   });
 }
 

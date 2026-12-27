@@ -31,7 +31,7 @@ import { useInboxRealtime } from "@/hooks/useInboxRealtime";
 import { cn } from "@/lib/utils";
 import { relay, type OFChatItem, type OFUserMini } from "@/lib/relay";
 import { proxyImage } from "@/lib/mediaUrl";
-import { fanIdFromParam, sameUserId, type FanId } from "@/lib/fanId";
+import { fanIdFromParam, isValidFanId, sameUserId, type FanId } from "@/lib/fanId";
 import {
   GROUP_CHANNEL_NAME,
   GROUP_HEARTBEAT_MS,
@@ -64,9 +64,11 @@ function readSlots(): Slot[] {
       if (!item || typeof item !== "object") continue;
       const acct = (item as { accountId?: unknown }).accountId;
       const fan = (item as { fanId?: unknown }).fanId;
-      if (typeof acct !== "string" || typeof fan !== "number") continue;
-      if (!Number.isFinite(fan)) continue;
-      out.push({ accountId: acct, fanId: fan });
+      if (typeof acct !== "string" || !acct) continue;
+      const fanId = isValidFanId(fan) ? fanIdFromParam(String(fan)) : null;
+      if (fanId == null) continue;
+      if (out.some((s) => s.accountId === acct && sameUserId(s.fanId, fanId))) continue;
+      out.push({ accountId: acct, fanId });
     }
     return out.slice(0, GROUP_SLOT_CAP);
   } catch {

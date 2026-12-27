@@ -146,21 +146,43 @@ export interface UseVaultMediaOpts {
   query?: string;
 }
 
+type VaultMediaScope = Required<Pick<UseVaultMediaOpts, "type" | "listId" | "sort" | "query">>;
+
+/** THE full key + page URL for one vault-media listing. Shared by the hook and
+ *  the prefetch so a warmed cache always lands where the hook reads it. */
+function vaultMediaQueryKey(accountId: string | null, s: VaultMediaScope) {
+  return [...vaultMediaKey(accountId), s.type, s.listId, s.sort, s.query.trim()] as const;
+}
+
+function vaultMediaPageUrl(s: VaultMediaScope, offset: number, refresh = false) {
+  const params = new URLSearchParams();
+  params.set("limit", String(PAGE));
+  params.set("offset", String(offset));
+  params.set("type", s.type);
+  // OF orders server-side; asc = oldest-first. Sorting here (not a
+  // client reverse) keeps infinite-scroll appending in the right place.
+  params.set("sort", s.sort === "oldest" ? "asc" : "desc");
+  if (s.listId != null) params.set("list_id", String(s.listId));
+  const q = s.query.trim();
+  if (q) params.set("query", q);
+  if (refresh) params.set("refresh", "1");
+  return `/api/of/v2/vault/media?${params.toString()}`;
+}
+
+const DEFAULT_SCOPE: VaultMediaScope = { type: "all", listId: null, sort: "newest", query: "" };
+
 export function prefetchVaultMediaDefault(
   qc: QueryClient,
   accountId: string,
   ctx?: Omit<RelayContext, "accountId">,
 ) {
-  const queryKey = [...vaultMediaKey(accountId), "all", null, "newest", ""] as const;
+  const queryKey = vaultMediaQueryKey(accountId, DEFAULT_SCOPE);
   if (qc.getQueryData(queryKey)) return Promise.resolve();
   return qc.prefetchInfiniteQuery({
     queryKey,
     initialPageParam: 0,
     queryFn: () =>
-      relay.get<VaultMediaResp>(
-        `/api/of/v2/vault/media?limit=${PAGE}&offset=0&type=all&sort=desc`,
-        { accountId, ...ctx },
-      ),
+      relay.get<VaultMediaResp>(vaultMediaPageUrl(DEFAULT_SCOPE, 0), { accountId, ...ctx }),
     staleTime: 60_000,
   });
 }
@@ -170,7 +192,7 @@ export function useVaultMedia(opts: UseVaultMediaOpts) {
     accountId, type = "all", listId = null, enabled = true,
     sort = "newest", query = "",
   } = opts;
-  const queryTrimmed = query.trim();
+  const scope: VaultMediaScope = { type, listId, sort, query };
   const qc = useQueryClient();
   // Flipped to `true` by `refresh()` so the very next queryFn run appends
   // `&refresh=1` and bypasses the shared server-side vault cache. Cleared
@@ -179,25 +201,14 @@ export function useVaultMedia(opts: UseVaultMediaOpts) {
   const bypassServerCacheRef = useRef(false);
 
   const q = useInfiniteQuery<VaultMediaResp>({
-    queryKey: [...vaultMediaKey(accountId), type, listId, sort, queryTrimmed],
+    queryKey: vaultMediaQueryKey(accountId, scope),
     enabled: enabled && !!accountId,
     initialPageParam: 0,
     getNextPageParam: (last, all) =>
       last.hasMore ? all.length * PAGE : undefined,
     queryFn: async ({ pageParam, signal }) => {
-      const params = new URLSearchParams();
-      params.set("limit", String(PAGE));
-      params.set("offset", String(pageParam ?? 0));
-      params.set("type", type);
-      // OF orders server-side; asc = oldest-first. Sorting here (not a
-      // client reverse) keeps infinite-scroll appending in the right place.
-      params.set("sort", sort === "oldest" ? "asc" : "desc");
-      if (listId != null) params.set("list_id", String(listId));
-      if (queryTrimmed) params.set("query", queryTrimmed);
-      if (bypassServerCacheRef.current) {
-        params.set("refresh", "1");
-        bypassServerCacheRef.current = false;
-      }
+      const refresh = bypassServerCacheRef.current;
+      bypassServerCacheRef.current = false;
       // Per-fetch perf op. `vault.media` covers the initial fetch (the one
       // the user feels as "vault open"), filter switches (a fresh fetch
       // under a new queryKey), and infinite-scroll page loads. We tag the
@@ -211,7 +222,7 @@ export function useVaultMedia(opts: UseVaultMediaOpts) {
       // previous page fetch instead of letting it land into a stale key.
       try {
         const r = await relay.get<VaultMediaResp>(
-          `/api/of/v2/vault/media?${params.toString()}`,
+          vaultMediaPageUrl(scope, offset, refresh),
           { accountId: accountId ?? undefined },
           signal,
         );
@@ -240,11 +251,28 @@ export function useVaultMedia(opts: UseVaultMediaOpts) {
   // scroll past the fold is already cached. Guarded on `pages.length === 1`
   // so we only fire the chained prefetch once per cache miss — not on
   // every render and not after the user has already scrolled further.
+  // A disabled hook can still see pages a prefetch put under its key — it must
+  // not fetch; and a failed page 2 is not retried here (that loops).
+  // Never while ANY fetch runs: fetchNextPage cancels an in-flight refetch and
+  // leaves the stale page 1 marked fresh. A loadMore that lands mid-refetch is
+  // parked in `moreWantedRef` and runs once the refetch settles.
+  const moreWantedRef = useRef(false);
+  const canPage = enabled && !!accountId && !!q.hasNextPage && !q.isFetching
+    && !q.isFetchNextPageError;
   useEffect(() => {
-    if (q.data?.pages.length === 1 && q.hasNextPage && !q.isFetchingNextPage) {
+    if (canPage && (q.data?.pages.length === 1 || moreWantedRef.current)) {
+      moreWantedRef.current = false;
       q.fetchNextPage();
     }
-  }, [q.data?.pages.length, q.hasNextPage, q.isFetchingNextPage, q]);
+  }, [canPage, q.data?.pages.length, q]);
+
+  // `explicit` = a user's click: it also retries a failed page. Automatic callers
+  // (scroll observers) stop after a failure — re-calling would loop.
+  function pageMore(explicit: boolean) {
+    if (!q.hasNextPage || q.isFetchingNextPage || (!explicit && q.isFetchNextPageError)) return;
+    if (q.isFetching) moreWantedRef.current = true;
+    else q.fetchNextPage();
+  }
 
   const items: VaultMedia[] = (q.data?.pages ?? []).flatMap((p) => p.list ?? []);
   return {
@@ -253,11 +281,13 @@ export function useVaultMedia(opts: UseVaultMediaOpts) {
     isLoading: q.isLoading,
     isFetching: q.isFetching,
     isFetchingNextPage: q.isFetchingNextPage,
+    isFetchNextPageError: q.isFetchNextPageError,
     isPlaceholderData: q.isPlaceholderData,
     error: q.error,
-    loadMore: () => {
-      if (q.hasNextPage && !q.isFetchingNextPage) q.fetchNextPage();
-    },
+    /** Automatic paging (scroll observers); stops after a failed page. */
+    loadMore: () => pageMore(false),
+    /** A user's "load more" / "retry" click. */
+    retryMore: () => pageMore(true),
     /** Hard refresh — drops every cached page for this account's vault
      *  (any type/listId combo, the wall-media cache, and the lists cache)
      *  so the next render starts from a blank slate. The plain `q.refetch()`

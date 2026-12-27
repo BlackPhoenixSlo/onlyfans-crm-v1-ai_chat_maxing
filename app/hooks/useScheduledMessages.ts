@@ -20,6 +20,7 @@
 import { useMutation, useQueries, useQueryClient } from "@tanstack/react-query";
 
 import { relay, type OFScheduledMessage } from "@/lib/relay";
+import { markNextRefresh, takeNextRefresh } from "@/lib/refreshBypass";
 
 const KEY_PREFIX = "scheduled";
 
@@ -52,15 +53,29 @@ function rangeParams(): string {
   return `limit=50&publish_date=${fmt(today)}&publish_date_end=${fmt(oneYear)}&time_zone=${encodeURIComponent(TZ)}`;
 }
 
-export function useScheduledMessages(accountIds: string[]) {
+export function useScheduledMessages(
+  accountIds: string[],
+  opts?: { enabled?: boolean; priority?: "user" | "background" },
+) {
+  const enabled = opts?.enabled ?? true;
+  const priority = opts?.priority;
   const queries = useQueries({
     queries: accountIds.map((accountId) => ({
       queryKey: [KEY_PREFIX, accountId],
+      enabled,
       queryFn: async (): Promise<OFScheduledMessage[]> => {
-        const resp = await relay.get<SchedulesResp>(
-          `/api/of/v2/schedules?${rangeParams()}`,
-          { accountId },
-        );
+        const key = `scheduled:${accountId}`;
+        const bypass = takeNextRefresh(key);
+        const ctx = priority ? { accountId, priority } : { accountId };
+        let resp: SchedulesResp;
+        try {
+          resp = bypass
+            ? await relay.get<SchedulesResp>(`/api/of/v2/schedules?${rangeParams()}`, ctx, undefined, { refresh: true })
+            : await relay.get<SchedulesResp>(`/api/of/v2/schedules?${rangeParams()}`, ctx);
+        } catch (e) {
+          if (bypass) markNextRefresh(key);
+          throw e;
+        }
         const list = resp.list ?? [];
         return list
           .filter(

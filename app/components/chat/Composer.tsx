@@ -24,6 +24,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "rea
 
 import { Button } from "@/components/ui/primitives";
 import { cn } from "@/lib/utils";
+import { sanitizePriceInput } from "@/lib/priceInput";
 import { isPhoneViewport } from "@/lib/isPhone";
 import { type VaultMedia } from "@/lib/relay";
 import { proxyImage } from "@/lib/mediaUrl";
@@ -160,7 +161,9 @@ export function Composer({
   // can see at a glance which attached tiles the fan already paid for (and
   // can avoid charging again). Only meaningful for single-fan composers
   // (fanId set); mass-send variants render gray/red without bought-state.
-  const fanVaultQ = useFanVaultHistory(accountId, fanId ?? null, fanId != null);
+  // Only read fan vault history when media is actually attached; ChatSurface's
+  // 500ms delayed prefetch warms this cache off the chat-open critical path.
+  const fanVaultQ = useFanVaultHistory(accountId, fanId ?? null, fanId != null && attached.length > 0);
 
   // Script-cursor state — remembers the last sent script step per chat so
   // the composer can suggest the next step in the same script. The cursor
@@ -361,8 +364,13 @@ export function Composer({
 
   // Autofocus the textarea on mount on desktop only. On phones/touch devices,
   // opening a chat must not pop open the virtual keyboard uninvited.
+  // ChatSurface mounts after its lazy chunk resolves, so the user may already
+  // be typing elsewhere (e.g. inbox search); stealing focus then would route
+  // their keystrokes + Enter into a send to this fan.
   useEffect(() => {
-    if (!isPhoneViewport()) textareaRef.current?.focus();
+    if (isPhoneViewport()) return;
+    if (isEditableElement(document.activeElement)) return;
+    textareaRef.current?.focus();
   }, []);
 
   // No auto-seed: 0 previews is a legitimate choice on PPV (sends
@@ -1036,6 +1044,10 @@ export function Composer({
   );
 }
 
+function isEditableElement(el: Element | null): boolean {
+  return !!el?.matches("input, textarea, select, [contenteditable=''], [contenteditable='true']");
+}
+
 /** datetime-local needs `YYYY-MM-DDTHH:MM` in local time (no Z). Build
  *  the current local-time as that shape so we can use it as the `min`
  *  attr — keeps the picker from offering past times. */
@@ -1142,17 +1154,4 @@ function useScriptCursor(
     [storageKey],
   );
   return [cursor, save];
-}
-
-/** Strip everything except digits and a single decimal separator from
- *  PPV input. Lets the user type "12.56" but bounces letters / "+5" /
- *  multiple dots so a paid send can never ship a malformed body. Empty
- *  string passes through so backspace clears the field cleanly. */
-export function sanitizePriceInput(raw: string): string {
-  // Allow commas as a decimal alias — `parsePrice` normalises to dot.
-  const cleaned = raw.replace(/[^\d.,]/g, "").replace(/,/g, ".");
-  const dot = cleaned.indexOf(".");
-  if (dot === -1) return cleaned;
-  // Keep only the FIRST decimal point; strip subsequent dots.
-  return cleaned.slice(0, dot + 1) + cleaned.slice(dot + 1).replace(/\./g, "");
 }

@@ -16,12 +16,13 @@ import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
 import { ChatList, type ChatListSelection } from "@/components/chat/ChatList";
-import { ChatSurface } from "@/components/chat/ChatSurface";
 import { AccountRoster } from "@/components/inbox/AccountRoster";
 import { useInboxRealtime } from "@/hooks/useInboxRealtime";
 import { fetchAllVaultLists, prefetchVaultMediaDefault } from "@/hooks/useVaultMedia";
 import { useActiveAccounts } from "@/hooks/useAccounts";
+import { useMinWidth } from "@/hooks/useMinWidth";
 import { useScope } from "@/contexts/ScopeContext";
+import { chatSurfaceOverlay } from "@/components/chat/LazyChatSurface";
 import { cn } from "@/lib/utils";
 import { relay } from "@/lib/relay";
 
@@ -31,10 +32,15 @@ const ROSTER_W_EXPANDED = "260px";
 export default function InboxPage() {
   const [selected, setSelected] = useState<ChatListSelection | null>(null);
   const [rosterExpanded, setRosterExpanded] = useState(false);
+  const isLgUp = useMinWidth(1024);
   useInboxRealtime();
   const qc = useQueryClient();
   const accounts = useActiveAccounts();
   const { scope } = useScope();
+
+  useEffect(() => {
+    void chatSurfaceOverlay.preload();
+  }, []);
 
   // Clear the selected chat when the new scope no longer covers it.
   // Unified ("all") keeps everything; switching to a different model
@@ -167,6 +173,18 @@ export default function InboxPage() {
     };
   }, [accounts, qc, scope]);
 
+  // Below lg the list is hidden while a chat is selected, so Back must stay
+  // reachable in both the loading and the chunk-error states.
+  const backButton = (
+    <button
+      type="button"
+      onClick={() => setSelected(null)}
+      className="lg:hidden px-2.5 py-1 rounded border border-border text-xs text-fg hover:bg-bg-soft"
+    >
+      Back
+    </button>
+  );
+
   // Below lg (1024px): single-pane flow. The AccountRoster is hidden
   // (scope switching is reachable from TopNav), and the chat list ↔ chat
   // surface swap is driven by `selected`. lg+ keeps the three-column
@@ -181,24 +199,40 @@ export default function InboxPage() {
       }}
     >
       <div className="hidden lg:block min-h-0">
-        <AccountRoster
-          expanded={rosterExpanded}
-          onToggleExpanded={setRosterExpanded}
-        />
+        {isLgUp && (
+          <AccountRoster
+            expanded={rosterExpanded}
+            onToggleExpanded={setRosterExpanded}
+          />
+        )}
       </div>
-      <div className={cn(
-        "min-h-0 h-full lg:block",
-        selected ? "hidden" : "block",
-      )}>
+      <div
+        className={cn(
+          "min-h-0 h-full lg:block",
+          selected ? "hidden" : "block",
+        )}
+        onMouseEnter={() => { void chatSurfaceOverlay.preload(); }}
+        onFocus={() => { void chatSurfaceOverlay.preload(); }}
+        onTouchStart={() => { void chatSurfaceOverlay.preload(); }}
+      >
         <ChatList selected={selected} onSelect={setSelected} />
       </div>
       {selected ? (
-        <ChatSurface
+        <chatSurfaceOverlay.Overlay
           key={`${selected.accountId}:${selected.fanId}`}
           accountId={selected.accountId}
           fanId={selected.fanId}
           chat={selected.chat}
           onBack={() => setSelected(null)}
+          fallback={
+            <div className="flex flex-col items-center justify-center gap-2 h-full text-sm text-fg-dim">
+              <span>Opening conversation…</span>
+              {backButton}
+            </div>
+          }
+          errorMessage="Couldn't load conversation."
+          errorExtra={backButton}
+          errorClassName="flex items-center justify-center h-full text-sm text-fg-dim gap-2"
         />
       ) : (
         <div className="hidden lg:grid place-items-center h-full text-sm text-fg-dim">

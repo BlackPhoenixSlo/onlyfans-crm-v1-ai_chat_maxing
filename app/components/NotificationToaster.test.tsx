@@ -69,8 +69,10 @@ async function loadComponent(): Promise<() => ReactElement> {
     },
   }));
 
+  // Keep useDeferredMount unmocked (or false) so tests catch any regression
+  // that gates SSE subscription behind a deferred timer.
   vi.doMock("@/hooks/useDeferredMount", () => ({
-    useDeferredMount: () => true,
+    useDeferredMount: () => false,
   }));
 
   vi.doMock("@/hooks/useNotificationSettings", () => ({
@@ -538,5 +540,85 @@ describe("NotificationToaster — purchase_notified PPV unlock", () => {
 
     expect(container.querySelector("div.bg-panel")).toBeNull();
     expect(readNotifHistory()["406"]).toBeUndefined();
+  });
+
+  it("subscribes to SSE immediately on mount without waiting on useDeferredMount", async () => {
+    mockAccountId = "408";
+    mockSettings = settingsWith({ toastMessage: true, bubbleMessage: false });
+    const Comp = await loadComponent();
+    const { container } = renderToaster(Comp);
+
+    expect(handlers.get("toasts")?.size).toBe(1);
+    expect(handlers.get("api2_chat_message")?.size).toBe(1);
+    expect(handlers.get("purchase_notified")?.size).toBe(1);
+
+    fire("toasts", {
+      __account_id: "408",
+      toasts: [
+        {
+          id: "early-toast-1",
+          type: "subscribed",
+          text: "Early sub",
+          fromUser: { id: 77, name: "EarlyFan", username: "earlyfan" },
+          createdAt: RECENT_OF_TS,
+        },
+      ],
+    });
+    expect(findToastByText(container, "Early sub")).not.toBeNull();
+    expect(readNotifHistory()["408"]?.some((e) => e.id === "early-toast-1")).toBe(true);
+  });
+
+  it("inbound DM preserves an existing full of-user entry and tags new stubs as _slim", async () => {
+    const { isSlimOFUser } = await import("@/hooks/useOFUser");
+    mockAccountId = "407";
+    mockSettings = settingsWith({ toastMessage: true, bubbleMessage: false });
+    const Comp = await loadComponent();
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    qc.setQueryData(["of-user", "407", 77], {
+      id: 77,
+      name: "Whale",
+      username: "whale77",
+      displayName: "Big Whale",
+      notice: "VIP note",
+      subscribedOnData: { totalSumm: 950 },
+    });
+
+    render(
+      <QueryClientProvider client={qc}>
+        <Comp />
+      </QueryClientProvider>,
+    );
+
+    act(() => {
+      for (const h of handlers.get("api2_chat_message") ?? []) {
+        h({
+          __account_id: "407",
+          api2_chat_message: {
+            id: 9001,
+            text: "hey",
+            fromUser: { id: 77, name: "Whale", username: "whale77" },
+            createdAt: "2026-08-25T10:00:00Z",
+          },
+        });
+        h({
+          __account_id: "407",
+          api2_chat_message: {
+            id: 9002,
+            text: "hi",
+            fromUser: { id: 78, name: "NewFan", username: "new78" },
+            createdAt: "2026-08-25T10:00:01Z",
+          },
+        });
+      }
+    });
+
+    const full = qc.getQueryData<Record<string, unknown>>(["of-user", "407", 77]);
+    expect(isSlimOFUser(full)).toBe(false);
+    expect((full?.subscribedOnData as { totalSumm?: number })?.totalSumm).toBe(950);
+    expect(full?.notice).toBe("VIP note");
+
+    const stub = qc.getQueryData<Record<string, unknown>>(["of-user", "407", 78]);
+    expect(isSlimOFUser(stub)).toBe(true);
+    expect(stub?._slim).toBe(true);
   });
 });

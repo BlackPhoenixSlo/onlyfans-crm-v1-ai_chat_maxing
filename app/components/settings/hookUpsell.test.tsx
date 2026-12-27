@@ -61,8 +61,10 @@ async function save(user: ReturnType<typeof userEvent.setup>) {
     { config: Record<string, unknown> }).config;
 }
 
+const ALL_SALES = /Also follow up mass and scheduled PPV buys/i;
 const HOOK = /Upsell on what he.s doing or asking/i;
 const EARLY = /Also sell on an early ask/i;
+const EARLY_ANY = /Also sell early for any reason/i;
 const EFFORT = /Hook read effort/i;
 
 afterEach(() => { cleanup(); vi.clearAllMocks(); });
@@ -153,5 +155,82 @@ describe("the hook upsell card", () => {
     expect(body).not.toHaveProperty("hook_upsell_enabled");
     expect(body).not.toHaveProperty("hook_upsell_early_ask");
     expect(body).not.toHaveProperty("hook_upsell_effort");
+    expect(body).not.toHaveProperty("hook_upsell_early_any");
+  });
+
+  it("the any-reason switch follows the hook and writes only its own key", async () => {
+    relayGet.mockImplementation(async (path: string) =>
+      path.includes("ai-chatter-config") ? configResponse({}) : {});
+    relayPut.mockResolvedValue({ ok: true });
+    const user = userEvent.setup();
+    render(<UpsellerTab accountId="123456789" />, { wrapper });
+
+    const box = await screen.findByRole("checkbox", { name: EARLY_ANY });
+    expect(box).not.toBeChecked();
+    expect(box).toBeDisabled();
+    await user.click(screen.getByRole("checkbox", { name: HOOK }));
+    expect(box).toBeEnabled();
+    expect((await save(user)).hook_upsell_early_any).toBeFalsy();
+
+    await user.click(box);
+    const body = await save(user);
+    expect(body.hook_upsell_early_any).toBe(true);
+    expect(body.hook_upsell_early_ask).toBeFalsy();
+  });
+});
+
+describe("the all-sales follow-up", () => {
+  it("sends no key untouched, and writes only its own key", async () => {
+    relayGet.mockImplementation(async (path: string) =>
+      path.includes("ai-chatter-config") ? configResponse({}) : {});
+    relayPut.mockResolvedValue({ ok: true });
+    const user = userEvent.setup();
+    render(<UpsellerTab accountId="123456789" />, { wrapper });
+
+    const box = await screen.findByRole("checkbox", { name: ALL_SALES });
+    expect(box).not.toBeChecked();
+    expect(await save(user)).not.toHaveProperty("post_buy_all_sales");
+
+    await user.click(box);
+    const body = await save(user);
+    expect(body.post_buy_all_sales).toBe(true);
+    expect(body.post_buy_rung_enabled).toBeFalsy();
+  });
+
+  it("shows both ON when never set, and stores an explicit false for Off", async () => {
+    relayGet.mockImplementation(async (path: string) =>
+      path.includes("ai-chatter-config")
+        ? { ...configResponse({ hook_upsell_enabled: true }),
+            defaults: { post_buy_all_sales: true, hook_upsell_early_any: true } }
+        : {});
+    relayPut.mockResolvedValue({ ok: true });
+    const user = userEvent.setup();
+    render(<UpsellerTab accountId="123456789" />, { wrapper });
+
+    const allSales = await screen.findByRole("checkbox", { name: ALL_SALES });
+    const early = screen.getByRole("checkbox", { name: EARLY_ANY });
+    expect(allSales).toBeChecked();
+    expect(early).toBeChecked();
+
+    await user.click(allSales);
+    await user.click(early);
+    const body = await save(user);
+    expect(body.post_buy_all_sales).toBe(false);
+    expect(body.hook_upsell_early_any).toBe(false);
+  });
+
+  it("the one-click preset does not write its key", async () => {
+    relayGet.mockImplementation(async (path: string) =>
+      path.includes("ai-chatter-config") ? configResponse({}) : {});
+    relayPut.mockResolvedValue({ ok: true });
+    const user = userEvent.setup();
+    render(<UpsellerTab accountId="123456789" />, { wrapper });
+
+    await user.click(await screen.findByRole("button", { name: /Re-apply recommended/i }));
+    const { config } = relayPut.mock.calls.at(-1)?.[1] as
+      { config: Record<string, unknown> };
+    expect(config.post_buy_rung_enabled).toBe(true);
+    expect(config).not.toHaveProperty("post_buy_all_sales");
+    expect(config).not.toHaveProperty("hook_upsell_early_any");
   });
 });

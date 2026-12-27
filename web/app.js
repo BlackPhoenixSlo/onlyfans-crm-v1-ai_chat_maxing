@@ -1171,7 +1171,7 @@ loaders.realtime = async () => {
       const status = $('#rt-status');
       const anyRunning = (d.pumps_running || 0) > 0;
       if (status) {
-        if (anyRunning) { status.className = 'pill ok'; status.textContent = `${d.pumps_running}/${Object.keys(d.pumps||{}).length} pumps · ${d.subscribers} client${d.subscribers===1?'':'s'}`; }
+        if (anyRunning) { status.className = 'pill ok'; status.textContent = `${d.pumps_running}/${Object.keys(d.pumps||{}).length} pumps${d.subscribers == null ? '' : ` · ${d.subscribers} client${d.subscribers===1?'':'s'}`}`; }
         else            { status.className = 'pill err'; status.textContent = 'pumps down'; }
       }
       const countEl = $('#rt-count');
@@ -1194,7 +1194,7 @@ loaders.realtime = async () => {
         }).join('\n') || '  (no pumps running)';
       $('#rt-stats').textContent =
         `received:     ${d.received}\n` +
-        `subscribers:  ${d.subscribers}\n` +
+        (d.subscribers == null ? '' : `subscribers:  ${d.subscribers}\n`) +
         `pumps:        ${d.pumps_running}/${Object.keys(d.pumps||{}).length}\n` +
         `last event:   ${d.last_event_ts ? new Date(d.last_event_ts * 1000).toLocaleTimeString() : '—'}\n` +
         `started at:   ${d.started_at ? new Date(d.started_at * 1000).toLocaleTimeString() : '—'}\n\n` +
@@ -1218,6 +1218,7 @@ loaders.realtime = async () => {
   const loadWebhooks = async () => {
     try {
       const r = await fetch('/admin/webhooks');
+      if (!r.ok) throw new Error(r.status === 403 ? 'webhooks are managed by the master account' : `HTTP ${r.status}`);
       const cfg = await r.json();
       const host = $('#rt-webhooks');
       const entries = Object.entries(cfg);

@@ -551,7 +551,6 @@ async def get_fan_ai_status(account_id: str, fan_id: int) -> dict[str, Any]:
         rhythm_wake_at=rhythm_wake,
         paused_until=_future(fan.automation_paused_until if fan is not None else None),
         companion_until=_future(lad.companion_until if lad is not None else None),
-        post_buy_until=_future(lad.cooldown_until if lad is not None else None),
         # ONE value, not two: both halves are derived together from `rhythm_wake`
         # above, and passing the context while forgetting `asleep` would label a
         # sleeping thread "On a break" with nothing to catch it. See `RhythmAway`.
@@ -979,7 +978,11 @@ async def fan_ppv_history(
     # — consistent with the chart above.
     async with get_session() as s2:
         breakdown_rows = (await s2.execute(
-            select(Transaction.kind, func.sum(Transaction.amount_cents))
+            select(
+                Transaction.kind,
+                func.sum(Transaction.amount_cents),
+                func.max(Transaction.occurred_at),
+            )
             .where(
                 Transaction.account_id == account_id,
                 Transaction.fan_id == fan_id,
@@ -991,8 +994,13 @@ async def fan_ppv_history(
     tips_cents = 0
     messages_cents = 0
     posts_cents = 0
-    for kind, total in breakdown_rows:
+    total_cents = 0
+    last_purchase_dt: datetime | None = None
+    for kind, total, max_at in breakdown_rows:
         cents = int(total or 0)
+        total_cents += cents
+        if max_at is not None and (last_purchase_dt is None or max_at > last_purchase_dt):
+            last_purchase_dt = max_at
         if kind in ("tip", "tip_post", "tip_stream"):
             tips_cents += cents
         elif kind == "ppv_message":
@@ -1003,6 +1011,10 @@ async def fan_ppv_history(
         # surfaced in the drawer's grid right now — they're aggregated in
         # the `Lifetime spend` figure via subscribedOnData.totalSumm.
 
+    last_purchase_iso = (
+        (last_purchase_dt.isoformat() + ("Z" if last_purchase_dt.tzinfo is None else ""))
+        if last_purchase_dt else None
+    )
     if items:
         prices = [it["price_cents"] for it in items]
         summary = {
@@ -1012,6 +1024,8 @@ async def fan_ppv_history(
             "tips_cents": tips_cents,
             "messages_cents": messages_cents,
             "posts_cents": posts_cents,
+            "total_cents": total_cents,
+            "last_purchase_at": last_purchase_iso,
         }
     else:
         summary = {
@@ -1019,6 +1033,8 @@ async def fan_ppv_history(
             "tips_cents": tips_cents,
             "messages_cents": messages_cents,
             "posts_cents": posts_cents,
+            "total_cents": total_cents,
+            "last_purchase_at": last_purchase_iso,
         }
     return {"items": items, "summary": summary}
 

@@ -50,10 +50,10 @@ export function useFan(accountId: string | null, fanId: FanId | null) {
       // to OF. Keeping them aligned in the cache means the row label
       // updates instantly regardless of which fallback the rail prefers.
       if (accountId && fanId != null) {
-        qc.setQueryData<OFUserMini>(
+        qc.setQueryData<OFUserMini & { _slim?: boolean }>(
           ["of-user", accountId, fanId],
           (prev) => ({
-            ...(prev ?? { id: fanId }),
+            ...(prev ?? { id: fanId, _slim: true }),
             customNickname: next.custom_nickname ?? null,
             displayName: next.custom_nickname ?? null,
           }),

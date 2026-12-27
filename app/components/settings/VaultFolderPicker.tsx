@@ -278,7 +278,7 @@ function FolderPreview({ folder, accountId }: { folder: VaultList; accountId: st
           {vault.hasMore && (
             <button
               type="button"
-              onClick={() => vault.loadMore()}
+              onClick={() => vault.retryMore()}
               disabled={vault.isFetchingNextPage}
               className="text-xs text-accent hover:underline disabled:opacity-50"
             >

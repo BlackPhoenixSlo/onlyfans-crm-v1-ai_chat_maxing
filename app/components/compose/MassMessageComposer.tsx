@@ -31,7 +31,7 @@ import { ListColumn, SYSTEM_AUDIENCES, SysChip, useFanLists } from "@/components
 import { localDatetimeToIso, recordSchedule } from "@/lib/scheduleHistory";
 import { isPhoneViewport } from "@/lib/isPhone";
 
-import { sanitizePriceInput } from "@/components/chat/Composer";
+import { sanitizePriceInput } from "@/lib/priceInput";
 
 import { AccountPicker } from "./AccountPicker";
 import { MediaTray } from "./MediaTray";

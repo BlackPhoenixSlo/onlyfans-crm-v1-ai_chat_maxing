@@ -78,6 +78,7 @@ vi.mock("@/hooks/useAllModelsInclude", () => ({
 
 import { useChatList } from "@/hooks/useChatList";
 import { useInboxRealtime } from "@/hooks/useInboxRealtime";
+import { isSlimOFUser, useOFUser } from "@/hooks/useOFUser";
 import { relay, type OFChatItem } from "@/lib/relay";
 const relayGet = relay.get as unknown as Mock;
 
@@ -463,5 +464,116 @@ describe("useChatList head poll x useInboxRealtime", () => {
     relayGet.mockClear();
     await act(async () => { await h.result.current.loadMore(); });
     expect(chatCalls().map((c) => c.offset)).toEqual([75]);
+  });
+
+  it("OF-list stub (pass-2 with displayName/notice) and local stub (pass-1) still upgrade via useOFUser on open", async () => {
+    serve = () => ({
+      list: [row(10, "2026-08-25T10:00:00Z"), row(11, "2026-08-25T09:00:00Z")],
+      hasMore: false,
+    });
+    relayGet.mockImplementation(async (path: string) => {
+      if (path.startsWith("/admin/fans/")) {
+        // Fan 11 hits pass-1 local; fan 10 misses and falls through to pass-2 /users/list
+        return {
+          fans: {
+            "11": { id: 11, name: "Fan 11", username: "fan11", avatar: null, customNickname: null },
+          },
+        };
+      }
+      if (path.startsWith("/api/of/v2/users/list")) {
+        return {
+          "10": {
+            id: 10,
+            name: "Fan 10",
+            username: "fan10",
+            displayName: "ListNick",
+            notice: "ListNote",
+          },
+        };
+      }
+      if (path === "/api/of/v2/users/10") {
+        return {
+          id: 10,
+          name: "Fan 10",
+          displayName: "FullNick",
+          notice: "FullNote",
+          subscribedOnData: { totalSumm: 777 },
+        };
+      }
+      return serve("acct-a", 0);
+    });
+
+    const listH = renderHook(() => useChatList(), { wrapper });
+    await until("enriched", () => listH.result.current.data.length === 2);
+    const stub10 = client.getQueryData<Record<string, unknown>>(["of-user", "acct-a", 10]);
+    const stub11 = client.getQueryData<Record<string, unknown>>(["of-user", "acct-a", 11]);
+    expect(stub10?._slim).toBe(true);
+    expect(stub11?._slim).toBe(true);
+    expect(isSlimOFUser(stub10)).toBe(true);
+    expect(isSlimOFUser(stub11)).toBe(true);
+
+    const userH = renderHook(() => useOFUser("acct-a", 10), { wrapper });
+    await until("full profile", () => userH.result.current.data?.subscribedOnData?.totalSumm === 777);
+    expect(isSlimOFUser(userH.result.current.data)).toBe(false);
+    expect(relayGet.mock.calls.some((c) => c[0] === "/api/of/v2/users/10")).toBe(true);
+  });
+
+  it("full entry survives list reload (pass-1 and pass-2) without refetching on open", async () => {
+    client.setQueryData(["of-user", "acct-a", 10], {
+      id: 10,
+      name: "Fan 10",
+      displayName: "Full10",
+      notice: "Note10",
+      subscribedOnData: { totalSumm: 500 },
+    });
+    client.setQueryData(["of-user", "acct-a", 11], {
+      id: 11,
+      name: "Fan 11",
+      displayName: "Full11",
+      notice: "Note11",
+      subscribedOnData: { totalSumm: 600 },
+    });
+    serve = () => ({
+      list: [row(10, "2026-08-25T10:00:00Z"), row(11, "2026-08-25T09:00:00Z")],
+      hasMore: false,
+    });
+    relayGet.mockImplementation(async (path: string) => {
+      if (path.startsWith("/admin/fans/")) {
+        // Fan 10 hits pass-1 local; fan 11 falls through to pass-2 /users/list
+        return {
+          fans: {
+            "10": { id: 10, name: "Fan 10", username: "fan10", avatar: null, customNickname: null },
+          },
+        };
+      }
+      if (path.startsWith("/api/of/v2/users/list")) {
+        return {
+          "11": {
+            id: 11,
+            name: "Fan 11",
+            username: "fan11",
+            displayName: "Full11",
+            notice: "Note11",
+          },
+        };
+      }
+      return serve("acct-a", 0);
+    });
+
+    const listH = renderHook(() => useChatList(), { wrapper });
+    await until("both loaded", () => listH.result.current.data.length === 2);
+
+    const c10 = client.getQueryData<Record<string, unknown>>(["of-user", "acct-a", 10]);
+    const c11 = client.getQueryData<Record<string, unknown>>(["of-user", "acct-a", 11]);
+    expect(isSlimOFUser(c10)).toBe(false);
+    expect(isSlimOFUser(c11)).toBe(false);
+    expect((c10?.subscribedOnData as { totalSumm?: number })?.totalSumm).toBe(500);
+    expect((c11?.subscribedOnData as { totalSumm?: number })?.totalSumm).toBe(600);
+
+    relayGet.mockClear();
+    renderHook(() => useOFUser("acct-a", 10), { wrapper });
+    renderHook(() => useOFUser("acct-a", 11), { wrapper });
+    await settle(10);
+    expect(relayGet).not.toHaveBeenCalled();
   });
 });

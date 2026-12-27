@@ -44,7 +44,7 @@ export function useChatPinned(
       if (!accountId || !fanId) return [];
       const r = await relay.get<PinnedResp>(
         `/api/of/v2/chats/${fanId}/pinned`,
-        { accountId },
+        { accountId, priority: "background" },
       );
       return r.list ?? [];
     },

@@ -102,6 +102,9 @@ interface FeedPage {
   nextCursor: string | null;
 }
 
+export const myFeedQueryKey = (accountId: string | null, type: FeedMediaType) =>
+  ["my-feed", accountId, type] as const;
+
 /**
  * useMyFeed — the account's OWN profile-wall posts.
  *
@@ -115,7 +118,7 @@ interface FeedPage {
  */
 export function useMyFeed(accountId: string | null, type: FeedMediaType = "all") {
   return useInfiniteQuery<FeedPage>({
-    queryKey: ["my-feed", accountId, type],
+    queryKey: myFeedQueryKey(accountId, type),
     enabled: !!accountId,
     initialPageParam: null as string | null,
     getNextPageParam: (last) => last.nextCursor ?? undefined,

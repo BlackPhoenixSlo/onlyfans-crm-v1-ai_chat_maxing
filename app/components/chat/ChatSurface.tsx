@@ -41,8 +41,10 @@ import {
 } from "@/hooks/useServerScheduledSends";
 import { useEmployee } from "@/contexts/EmployeeContext";
 import { relay, type OFChatItem, type OFMessage, type OFUserMini } from "@/lib/relay";
+import { markNextRefresh } from "@/lib/refreshBypass";
 import { proxyImage } from "@/lib/mediaUrl";
 import { sameUserId, type FanId } from "@/lib/fanId";
+import { deriveNumericOwnerId, readAccountPlatform } from "@/lib/ownerId";
 import { stripHtmlPreview } from "@/lib/htmlPreview";
 import { perfPaintOnce } from "@/lib/perfLog";
 
@@ -127,6 +129,19 @@ export function ChatSurface({
   const { refreshOne: refreshRosterOne, patchLocal: patchRosterLocal } =
     useRosterCountActions();
 
+  const [isMdUp, setIsMdUp] = useState(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return true;
+    return window.matchMedia("(min-width: 768px)").matches;
+  });
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(min-width: 768px)");
+    setIsMdUp(mq.matches);
+    const onChange = (e: MediaQueryListEvent) => setIsMdUp(e.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
   const [drawerKeepOpenPref] = useFanDrawerDefault();
   const drawerKeepOpen = forceDrawerOpen || drawerKeepOpenPref;
   const [drawerOpen, setDrawerOpen] = useState(
@@ -200,10 +215,13 @@ export function ChatSurface({
   }, [drawerKeepOpen]);
 
   // Resolve the model account's OF user id — needed to decide direction
-  // (outgoing if message.fromUser.id === ownerUserId).
+  // (outgoing if message.fromUser.id === ownerUserId). Numeric OF account IDs
+  // already carry the creator's user id, so skip /users/me unless non-numeric.
+  const derivedOwnerId = deriveNumericOwnerId(accountId, readAccountPlatform(qc, accountId));
   const meQ = useQuery<MeResp>({
     queryKey: ["of-me", accountId],
     queryFn: () => relay.get<MeResp>("/api/of/v2/users/me", { accountId }),
+    enabled: derivedOwnerId == null,
     staleTime: 60 * 60 * 1000,
     refetchOnWindowFocus: false,
   });
@@ -213,7 +231,7 @@ export function ChatSurface({
   // in flight). meQ is the source of truth once it lands; until then the
   // cached value from the previous visit stands in. The component is keyed
   // per-account by the parent, so this initializer re-reads when the
-  // account changes. ownerUserId below prefers the fresh meQ id.
+  // account changes. ownerUserId below prefers the derived/fresh id.
   const [cachedOwnerId, setCachedOwnerId] = useState<number | null>(
     () => readCachedOwnerId(accountId),
   );
@@ -225,7 +243,7 @@ export function ChatSurface({
       window.localStorage.setItem(ownerIdCacheKey(accountId), String(id));
     } catch { /* quota / privacy mode — the async meQ still drives this session */ }
   }, [accountId, meQ.data?.id]);
-  const ownerUserId = meQ.data?.id ?? cachedOwnerId;
+  const ownerUserId = derivedOwnerId ?? meQ.data?.id ?? cachedOwnerId;
 
   const handle = useChatMessages({ accountId, fanId, enabled: true });
 
@@ -363,6 +381,10 @@ export function ChatSurface({
   const handleRefresh = useCallback(async () => {
     if (!accountId || fanId == null) return;
     setIsRefreshing(true);
+    markNextRefresh(`of-user:${accountId}:${fanId}`);
+    markNextRefresh(`fan-chat-media:${accountId}:${fanId}:true`);
+    markNextRefresh(`fan-chat-media:${accountId}:${fanId}:false`);
+    markNextRefresh(`last-purchases:${accountId}`);
     try {
       await Promise.all([
         // Live OF re-pull — messages, fan profile (nickname/notice/spend),
@@ -465,8 +487,8 @@ export function ChatSurface({
   const sender = useSendMessage({
     accountId,
     fanId,
-    fromUserId: meQ.data?.id,
-    fromUserName: meQ.data?.name ?? meQ.data?.username ?? "you",
+    fromUserId: ownerUserId ?? undefined,
+    fromUserName: meQ.data?.name ?? meQ.data?.username ?? accountLabel ?? "you",
     hookHandle: handle,
   });
   const liker = useLikeMessage(accountId, fanId);
@@ -586,7 +608,7 @@ export function ChatSurface({
   useEffect(() => {
     if (!accountId || fanId == null) return;
     const messages = handle.data ?? [];
-    const myId = meQ.data?.id;
+    const myId = ownerUserId;
     if (!myId || messages.length === 0) return;
 
     const items: Array<{
@@ -635,7 +657,7 @@ export function ChatSurface({
         }
       })
       .catch((err) => console.warn("[vault backfill] failed", err));
-  }, [accountId, fanId, handle.data, meQ.data?.id, qc]);
+  }, [accountId, fanId, handle.data, ownerUserId, qc]);
 
   // #19: the vault "restock" — the SENT / PURCHASED / UNSEEN badges the picker
   // reads from ["vault-history"] — must refresh every time a chat is opened,
@@ -792,7 +814,9 @@ export function ChatSurface({
   // on a thread whose only pin sat outside the head page and showed as none.
   // The backlog filter stays as the fallback for the moment before the fetch
   // resolves, and for any account where the call fails.
-  const pinnedQ = useChatPinned(accountId, fanId);
+  // PinnedBar is hidden below md; skip the OF /pinned call on phone when no
+  // pinned panel is rendered.
+  const pinnedQ = useChatPinned(accountId, fanId, forcePinnedPanelOpen || isMdUp);
   const pinnedMessages = useMemo(
     () => (pinnedQ.data?.length ? pinnedQ.data
                                 : (handle.data ?? []).filter((m) => m.isPinned)),
@@ -805,7 +829,12 @@ export function ChatSurface({
   // oldestId as a separate key and serves the previous data while the
   // wider fetch resolves.
   const oldestVisibleId = useMemo(() => oldestRealId(mergedMessages), [mergedMessages]);
-  const attributionQ = useChatAttribution(accountId, fanId, oldestVisibleId);
+  const attributionQ = useChatAttribution(
+    accountId,
+    fanId,
+    oldestVisibleId,
+    mergedMessages.length > 0,
+  );
   const attributionMap = attributionQ.data?.by_msg_id ?? null;
 
   // 👁 inbound photo/gif reads — same id-keyed overlay shape, but deliberately
@@ -1142,34 +1171,18 @@ export function ChatSurface({
         cannotSendReason={liveChat?.canNotSendReason ?? null}
       />
 
-      {/* Overlay drawer. Renders whenever the drawer is open — on mobile
-       *  it's the only branch (the pinned column wouldn't fit at 360px).
-       *  On desktop with keep-open ON, the overlay is hidden via
-       *  `overlayHideOnDesktopWhenPinned` so the in-flow pinned column
-       *  below takes over. */}
+      </div>
+      {/* Single FanDrawer instance in one tree slot: flips only its `pinned`
+       *  layout across the 768px breakpoint so unsaved edits (notes, nickname,
+       *  tags) are never lost on resize, while keeping a single desktop mount. */}
       {drawerOpen && (
         <FanDrawer
+          pinned={drawerKeepOpen && isMdUp}
+          alwaysOn={drawerKeepOpen && isMdUp && forceDrawerOpen}
           open={drawerOpen}
-          onClose={() => setDrawerOpen(false)}
-          accountId={accountId}
-          fanId={fanId}
-          chat={chat}
-          overlayHideOnDesktopWhenPinned={drawerKeepOpen}
-          onComposeWith={(t) => composerApiRef.current?.applyTemplate(t)}
-        />
-      )}
-      </div>
-      {/* Pinned drawer — in-flow side column when keep-open is ON. Acts as
-       *  a third column inside the inbox (list | chat | drawer). When the
-       *  popout passes forceDrawerOpen, the close button becomes a no-op
-       *  so the panel stays glued to the right edge for the whole session.
-       *  Hidden below md by FanDrawer itself — see its pinned className. */}
-      {drawerKeepOpen && drawerOpen && (
-        <FanDrawer
-          pinned
-          alwaysOn={forceDrawerOpen}
-          open={drawerOpen}
-          onClose={() => { if (!forceDrawerOpen) setDrawerOpen(false); }}
+          onClose={() => {
+            if (!(drawerKeepOpen && isMdUp && forceDrawerOpen)) setDrawerOpen(false);
+          }}
           accountId={accountId}
           fanId={fanId}
           chat={chat}

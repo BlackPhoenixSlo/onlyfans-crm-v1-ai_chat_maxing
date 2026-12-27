@@ -64,6 +64,7 @@ import json
 import logging
 import random
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from random import Random
 import re
 from datetime import datetime, timedelta
@@ -84,8 +85,8 @@ from db.engine import get_session
 from db.models import (
     CATALOG_IS_SINGLE, AccountAiConfig, Blacklist, CatalogItem,
     ContentOffer, Fan, FanProfile, LadderQuote, LadderState, MassRun, Message,
-    PendingOffer, QuotaAudit, RhythmState, ScheduledJob, SkipList, Transaction,
-    VaultSend, created_at_text, parse_ts,
+    PendingOffer, PostBuyClaim, QuotaAudit, RhythmState, ScheduledJob, SkipList,
+    Transaction, VaultSend, created_at_text, parse_ts,
 )
 from llm_client import LLMCapExceeded
 from . import _daylog  # what SHE did today — the creator-side twin of recent_events
@@ -946,13 +947,12 @@ _DEFAULTS: dict = {
     # turned sexual. Counted since the last ask (ours OR a human chatter's), so it can't
     # stack on a price he's already looking at.
     #
-    # It is NOT a bypass: the gate, the brakes (broke / declined / companion / bot-
-    # accused) and the offer caps all still apply, so a man who said he's out of money is
-    # never asked no matter how long he talks. 0 = off.
+    # It is NOT a bypass: the gate, the brakes (declined / dispute / companion /
+    # bot-accused) and the offer caps all still apply. 0 = off.
     "ask_after_fan_msgs": 0,
     # ── Post-purchase objection judge (08-04) ────────────────────────────────
     # The decline regexes are tuned for PRECISION, because a false hard stop costs
-    # a 72h selling blackout on a live thread. That trade has a price, and fan
+    # a 12h selling blackout on a live thread. That trade has a price, and fan
     # one buyer paid it: a polite "why did you have me pay for them?" scored None,
     # argued with him for four bubbles and re-priced him twelve minutes later.
     # `is_content_dispute` closes that exact sentence; it cannot close the ones
@@ -1095,12 +1095,16 @@ _DEFAULTS: dict = {
     # to the shipped default — script_packs.render never sends an empty message.
     "script_pack_overrides": {},
 
-    # ── v2 safe-seller lane (spec §11). ALL OFF/invariant at ship: with these
-    # false ai_chatter behaves byte-identically to today. Each rides the gate.
+    # ── v2 safe-seller lane (spec §11). Each ships OFF unless it says otherwise,
+    # and each rides the gate.
     #   post_buy_rung_enabled — the ONE unsolicited priced message (§4.4b). A free
     #     post_buy_bridge bubble still fires without it; only the follow-up RUNG is
     #     gated. OFF is the genuine consent question.
     "post_buy_rung_enabled": False,
+    #   post_buy_all_sales — the free bridge and the HOT ladder also follow a PPV
+    #     that is not our own offer (mass, scheduled; human-sent: HOT only). Never a
+    #     price, whatever `post_buy_rung_enabled` says. Ships ON.
+    "post_buy_all_sales": True,
     #   hook_upsell_enabled — the FOURTH after-a-buy surface (plans/hook-upsell): a
     #     few of his messages after an unlock she reads the thread for a reason to
     #     sell one more set (his ask, what he is doing, or the step up from what he
@@ -1111,6 +1115,10 @@ _DEFAULTS: dict = {
     #     also carry a hook, ASKS ONLY. Off (shipped): an ask that soon belongs to
     #     the ordinary ask lane and its caps — "keep waiting".
     "hook_upsell_early_ask": False,
+    #   hook_upsell_early_any — On: his 2nd-4th message can carry a hook for ANY
+    #     reason, still one send for that window. His 1st stays asks-only, above.
+    #     Ships ON, inert until `hook_upsell_enabled` is.
+    "hook_upsell_early_any": True,
     #   hook_upsell_effort — R4-c. The hook READ's reasoning effort, one of
     #     `_hook_upsell.EFFORT_PICKS`. "auto" is one step above the model's weakest
     #     setting; a pick the account's model does not offer falls back to auto.
@@ -1122,9 +1130,7 @@ _DEFAULTS: dict = {
     #   filming_stall_enabled — the "im filming it rn" active fiction (§3.7), logged
     #     as a deception surface. 0-EV; default OFF.
     "filming_stall_enabled": False,
-    #   Second chance after a refusal (§11 checkbox #3): 1 = tap out after one unpaid
-    #     rung (today's behaviour); 2 = one win-back discount then stop. A real
-    #     risk/volume tradeoff the operator owns.
+    #   Win-back discounts allowed per session. `may_discount` caps it at one too.
     "stop_after_unpaid_rungs": upsell.STOP_AFTER_UNPAID_RUNGS,
     #   §6.2 rolling 7-day paid-PPV brake → COMPANION for the window. Operator-editable
     #     VALUE (not a checkbox-off). 0/absent ⇒ the module constant.
@@ -2819,6 +2825,8 @@ async def _offer_caps_ok(account_id: str, fan_id: int, cfg: dict) -> bool:
                     ContentOffer.account_id == str(account_id),
                     ContentOffer.fan_id == int(fan_id),
                     ContentOffer.status.in_(("expired", "cancelled")),
+                    # Pulled to be re-sent cheaper: the same offer, not a second miss.
+                    func.coalesce(ContentOffer.resolved_by, "") != "discounted",
                     ContentOffer.offered_at > now - timedelta(hours=24),
                     _not_hook)
             )).scalar_one()
@@ -3340,7 +3348,9 @@ async def _mark_media_purchased(account_id: str, fan_id: int, media: list[int]) 
 
 async def _resolve_offer(offer_id: int, *, status: str, resolved_by: str | None,
                          delivery_message_id: int | None = None,
-                         tips_accum_cents: int | None = None) -> None:
+                         tips_accum_cents: int | None = None,
+                         also: tuple = ()) -> None:
+    """`also`: statements that must land with the status or not at all."""
     now = datetime.utcnow()
     vals: dict = {"status": status, "resolved_by": resolved_by, "updated_at": now}
     if status in ("delivered", "expired", "cancelled"):
@@ -3352,6 +3362,8 @@ async def _resolve_offer(offer_id: int, *, status: str, resolved_by: str | None,
     async with get_session() as s:
         await s.execute(update(ContentOffer)
                         .where(ContentOffer.id == int(offer_id)).values(**vals))
+        for stmt in also:
+            await s.execute(stmt)
 
 
 async def _tip_sum_since(account_id: str, fan_id: int, since: datetime) -> int:
@@ -3381,8 +3393,9 @@ async def _message_is_paid(account_id: str, message_id: int) -> bool:
 
 
 async def _ppv_txn_since(account_id: str, fan_id: int, since: datetime,
-                         price_cents: int) -> bool:
-    """True when a `ppv_message` transaction for this fan landed since `since`
+                         price_cents: int):
+    """(id, claimed) of the ledger row that paid, else None; one no follow-up has
+    claimed (`PostBuyClaim`) comes first. Set when a `ppv_message` transaction for this fan landed since `since`
     at (about) `price_cents` — the ledger-side unlock signal that survives the
     payment→message linker REFUSING to link. That linker (transaction_ingest.
     _select_ppv_link_candidate) demands an unambiguous same-priced message and
@@ -3393,20 +3406,33 @@ async def _ppv_txn_since(account_id: str, fan_id: int, since: datetime,
     THIS offer. Tolerance mirrors the ingest fingerprint (max(10c, 1%)) for OF
     fee/VAT rounding."""
     if price_cents <= 0:
-        return False
+        return None
     tol = max(10, price_cents // 100)
     async with get_session() as s:
         row = (await s.execute(
-            select(Transaction.id).where(
+            select(Transaction.id,
+                   PostBuyClaim.transaction_id.is_not(None).label("claimed"))
+            .outerjoin(PostBuyClaim, PostBuyClaim.transaction_id == Transaction.id)
+            .where(
                 Transaction.account_id == str(account_id),
                 Transaction.fan_id == int(fan_id),
                 Transaction.kind == "ppv_message",
                 Transaction.status.in_(("cleared", "pending")),
                 Transaction.occurred_at >= since,
                 Transaction.amount_cents >= price_cents - tol,
-                Transaction.amount_cents <= price_cents + tol).limit(1)
+                Transaction.amount_cents <= price_cents + tol)
+            .order_by("claimed", Transaction.occurred_at, Transaction.id).limit(1)
         )).first()
-    return row is not None
+    return row
+
+
+def _paid_flip(account_id: str, message_id: int):
+    now = datetime.utcnow()
+    return update(Message).where(
+        Message.account_id == str(account_id),
+        Message.message_id == int(message_id),
+        or_(Message.is_paid.is_(False), Message.is_paid.is_(None))
+    ).values(is_paid=True, purchased_at=now)
 
 
 async def _flip_message_paid(account_id: str, message_id: int) -> None:
@@ -3414,13 +3440,8 @@ async def _flip_message_paid(account_id: str, message_id: int) -> None:
     `_fastpath_check_opened`; used when the ledger-txn path resolves an offer the
     global linker left unlinked, so bought-media dedup and every other is_paid
     reader converge on the truth instead of re-offering a piece he already owns."""
-    now = datetime.utcnow()
     async with get_session() as s:
-        await s.execute(update(Message).where(
-            Message.account_id == str(account_id),
-            Message.message_id == int(message_id),
-            or_(Message.is_paid.is_(False), Message.is_paid.is_(None)))
-            .values(is_paid=True, purchased_at=now))
+        await s.execute(_paid_flip(account_id, message_id))
         await s.commit()
 
 
@@ -3568,7 +3589,8 @@ async def _deliver_unlocked(client, account_id: str, offer: ContentOffer,
 async def _send_free_bubble(client, account_id: str, fan_id: int, line: str,
                             *, typing_wpm: float, typing_indicator, now: datetime,
                             hold: bool = True,
-                            look: "_instant_hours.LastLook | None" = None) -> int | None:
+                            look: "_instant_hours.LastLook | None" = None,
+                            last_look=None) -> int | None:
     """Send ONE free (unpriced) bubble with full attribution + reply bookkeeping,
     the way every deterministic-line path (soft-broke ack, companion ack, aftercare,
     post-buy bridge) must. Returns the OF message id, or None on any failure. Keeps
@@ -3583,6 +3605,8 @@ async def _send_free_bubble(client, account_id: str, fan_id: int, line: str,
         await hold_with_typing(account_id, fan_id,
                                typing_delay_seconds(line, typing_wpm),
                                typing_indicator=typing_indicator)
+    if last_look is not None and not await last_look():
+        return None
     try:
         res = await asyncio.to_thread(lambda p=line: client.send_message(fan_id, p))
     except Exception as e:
@@ -3721,9 +3745,10 @@ def _is_404(exc: Exception) -> bool:
     a previous attempt landed). That is SUCCESS, not failure — see MEMORY
     of_unsend_windows. Any OTHER error means the original may still be live."""
     resp = getattr(exc, "response", None)
-    if getattr(resp, "status_code", None) == 404:
-        return True
-    return "404" in str(exc)
+    code = getattr(resp, "status_code", None)
+    if code is not None:
+        return code == 404
+    return re.match(r"\s*404\b", str(exc)) is not None      # OFAPIError leads with it
 
 
 # spec §4.1 — a PRICE-VALIDATION 400 is NOT an undeliverable fan. OF rejects a
@@ -3759,10 +3784,22 @@ def _is_price_error(exc: Exception) -> bool:
     return hit
 
 
+async def _already_cut(account_id: str, fan_id: int, offer: ContentOffer) -> bool:
+    """This box is itself a discount, and a cut is never cut again. Read off the quote
+    log because the ladder forgets its counters when the session ends."""
+    async with get_session() as s:
+        return (await s.execute(select(LadderQuote.id).where(
+            LadderQuote.account_id == str(account_id),
+            LadderQuote.fan_id == int(fan_id),
+            LadderQuote.message_id == int(offer.offer_message_id or 0),
+            or_(LadderQuote.kind == "discount",
+                LadderQuote.clamped_by == "discount")).limit(1))).first() is not None
+
+
 async def _maybe_discount_resend(client, account_id: str, cfg: dict,
                                  offer: ContentOffer, now: datetime) -> bool:
-    """The ONE answer to an unpaid rung: unsend it, re-send it cheaper, ONCE, then
-    tap out. Measured on the corpus, after an unpaid rung:
+    """The ONE answer to an unpaid rung: unsend it, re-send it cheaper, ONCE. The
+    selling carries on after it (owner, 2026-12-27). Measured on the corpus, after an unpaid rung:
         repeat the same price → 6.8% paid   (the single WORST action measured)
         discount 0.75-0.9x    → 15.6%       ($5.43 EV — the best)
         halve                 → 19.7%       (converts, but gives it away: $2.62 EV)
@@ -3783,22 +3820,20 @@ async def _maybe_discount_resend(client, account_id: str, cfg: dict,
     if lad is None:
         return False
     # ⚠️ THE BRAKE THE REPLY LOOP HONOURS AND THIS PATH USED TO IGNORE.
-    # A SOFT decline ("im broke rn") sets offers_paused_until = +24h and KEEPS TALKING.
-    # But this watcher only checked `status`, so 90 minutes after a man told us he had no
-    # money we unsent his PPV and put a CHEAPER PAYWALL in front of him — the single
-    # thing upsell.py's own docstring says we must never do. Caught by the simulator's
-    # broke_guy persona; it is the one violation it found on the first clean run.
+    # `offers_paused_until` is the dispute/"stop" pause. A man whose last message says he
+    # is broke is refused further down, by `may_discount` — never answered with a
+    # CHEAPER PAYWALL.
     if lad.status in (upsell.STATUS_STOPPED, upsell.STATUS_TAPPED):
         return False
     if lad.offers_paused_until and lad.offers_paused_until > datetime.utcnow():
         return False
-    # A COMPANION/cooldown fan (§6) is not sold to at all — belt-and-suspenders with
-    # the offers_paused_until guard above (spend_regret sets BOTH).
+    # A COMPANION fan (§6) is not sold to at all — belt-and-suspenders with
+    # the offers_paused_until guard above.
     if lad.status == upsell.STATUS_COMPANION:
         return False
     if lad.companion_until and lad.companion_until > datetime.utcnow():
         return False
-    if lad.cooldown_until and lad.cooldown_until > datetime.utcnow():
+    if await _already_cut(account_id, fan_id, offer):
         return False
     # ── §5 EARNED DISCOUNT. The cut is now CONTINGENT ON A VOICED OBJECTION. The v1
     # behaviour — a bare 90-min timer, no objection check — was exactly the 95.8%-
@@ -3808,7 +3843,11 @@ async def _maybe_discount_resend(client, account_id: str, cfg: dict,
     # timer path too — no voiced objection on file ⇒ no cut (silence, not a beg).
     # SPEND_REGRET is never eligible (a broke man met with a cheaper offer is the one
     # move upsell.py's docstring forbids); detect_spend_regret gates it out.
-    last_text, last_in_at = await _last_inbound(account_id, fan_id)
+    last_text, last_in_at, last_mid = await _last_inbound(account_id, fan_id)
+    async with get_session() as s:
+        fan = await s.get(Fan, (str(account_id), fan_id))
+    if _objection.unanswered_letdown(fan, last_mid):
+        return False                       # he is owed an apology, not a cheaper price
     # A DECLINE kills the resend outright. This path only ever consulted
     # detect_spend_regret, which does NOT see a hard stop or a bare no:
     #     "im disputing this charge and reporting you" -> classify=hard,   regret=False
@@ -3823,6 +3862,20 @@ async def _maybe_discount_resend(client, account_id: str, cfg: dict,
         log.info("ai_chatter discount resend BLOCKED — he declined account=%s fan=%s",
                  account_id, fan_id)
         return False
+    # He bought something newer and has not said a word since (a tip is not a word):
+    # no price until he does.
+    money = (await _human_money_signals(account_id, [fan_id], now)).get(fan_id, _NO_MONEY)
+    bought, known = await _bought_at(account_id, fan_id, money.paid, now)
+    if not known:
+        return False
+    if bought is not None and bought > offer.offered_at:
+        async with get_session() as s:
+            wrote = (await s.execute(select(Message.message_id).where(
+                Message.account_id == str(account_id), Message.fan_id == int(fan_id),
+                Message.direction == "in", Message.is_unsent.is_(False),
+                Message.is_tip.is_not(True), Message.created_at > bought).limit(1))).first()
+        if wrote is None:
+            return False
     cuts30, asks30 = await _cuts_asks_last_30d(account_id, fan_id, now)
     ok_disc, why_disc = upsell.may_discount(upsell.DiscountCtx(
         last_inbound_text=last_text or "",
@@ -3855,7 +3908,7 @@ async def _maybe_discount_resend(client, account_id: str, cfg: dict,
     hero = (await _hero_media_map(account_id, [item]))[int(item.id)]
     if (await _owned_or_seen_media(account_id, fan_id)) & set(hero):
         await _resolve_offer(int(offer.id), status="cancelled", resolved_by="owned")
-        await _close_ladder(account_id, fan_id, upsell.STATUS_TAPPED)
+        await _close_ladder(account_id, fan_id, upsell.STATUS_IDLE)
         return False
     seen_cents = int(offer.price_cents or 0)
     if seen_cents <= upsell.OF_PRICE_FLOOR_CENTS:
@@ -3869,6 +3922,13 @@ async def _maybe_discount_resend(client, account_id: str, cfg: dict,
         try:
             await asyncio.to_thread(client.unsend_message,
                                     int(offer.offer_message_id), fan_id)
+            try:
+                import relay_cache  # noqa: PLC0415
+                fid = int(fan_id)
+                relay_cache.invalidate("chat_pinned", str(account_id), match=lambda ex: ex == (fid,))
+                relay_cache.invalidate("chat_media", str(account_id), match=lambda ex: ex[:1] == (fid,))
+            except Exception:
+                pass
         except Exception as e:
             if not _is_404(e):
                 log.warning("ai_chatter discount resend ABORTED — unsend failed "
@@ -3942,9 +4002,7 @@ async def _maybe_discount_resend(client, account_id: str, cfg: dict,
                          band_lo=upsell.OF_PRICE_FLOOR_CENTS, band_hi=seen_cents),
             rung_index=int(lad.rung_index or 0), kind="discount",
             message_id=int(msg_id), media_key=upsell.media_key(media))
-        # One discount, then the ladder is done with him. It reopens only if HE
-        # buys (the watcher flips him hot) — never by us asking a third time.
-        await _save_ladder(account_id, fan_id, status=upsell.STATUS_TAPPED,
+        await _save_ladder(account_id, fan_id, status=upsell.STATUS_OPEN,
                            unpaid_rungs=int(lad.unpaid_rungs or 0) + 1,
                            discount_count=int(lad.discount_count or 0) + 1,
                            last_ask_at=now, session_idle_at=now)
@@ -3985,6 +4043,52 @@ async def _anchor_was_mass(account_id: str, fan_id: int,
     return 1 if hit is not None else 0
 
 
+async def _bought_at(account_id: str, fan_id: int, paid_at: datetime | None,
+                     now: datetime) -> tuple[datetime | None, bool]:
+    """(when he really last bought, is that certain); what he wrote before it says
+    nothing about it.
+
+    `paid_at` (newest dated money, else a SEND time) misses two cases: a buy that is
+    only in the ledger, so the newest ledger row counts whoever it belongs to, and an
+    unlock stored without a date. That one needs a ledger row of its own by the
+    linker's rule: same price, not before the send, one row per message (a reversed
+    one still says when). With none left for it, nobody knows when he bought."""
+    since = now - timedelta(days=30)       # the linker's lookback
+    async with get_session() as s:
+        unlocks = (await s.execute(
+            select(Message.message_id, Message.price_cents, Message.created_at,
+                   Message.purchased_at).where(
+                Message.account_id == str(account_id), Message.fan_id == int(fan_id),
+                Message.direction == "out", Message.is_paid.is_(True),
+                Message.is_unsent.is_(False), Message.price_cents > 0,
+                Message.created_at >= since)
+            .order_by(Message.created_at, Message.message_id))).all()
+        rows = (await s.execute(
+            select(Transaction.message_id, Transaction.amount_cents,
+                   Transaction.occurred_at).where(
+                Transaction.account_id == str(account_id),
+                Transaction.fan_id == int(fan_id),
+                Transaction.kind == "ppv_message",
+                Transaction.occurred_at >= since)
+            .order_by(Transaction.occurred_at, Transaction.id))).all()
+    linked = {r.message_id for r in rows if r.message_id is not None}
+    waiting = [m for m in unlocks if m.message_id not in linked]
+    # Oldest row first, to the unlock that can wait least: a dated one cannot take
+    # a row later than its date, an undated one can take any.
+    for r in rows:
+        fits = [m for m in waiting
+                if r.message_id is None and m.price_cents == r.amount_cents
+                and m.created_at <= r.occurred_at
+                and (m.purchased_at is None
+                     or r.occurred_at <= m.purchased_at + timedelta(minutes=5))]
+        if fits:
+            waiting.remove(min(fits, key=lambda m: m.purchased_at or datetime.max))
+    # The unlocks too: one can land after the caller read `paid_at`.
+    return (_newest(paid_at, *(m.purchased_at for m in unlocks),
+                    *(r.occurred_at for r in rows)),
+            all(m.purchased_at is not None for m in waiting))
+
+
 async def _human_live_ask(account_id: str, fan_id: int, now: datetime) -> bool:
     """Is a PERSON'S unpaid price already in front of this fan right now?
 
@@ -4020,7 +4124,7 @@ async def _human_live_ask(account_id: str, fan_id: int, now: datetime) -> bool:
 
 
 async def _expire_open_offer(client, account_id: str, offer: ContentOffer,
-                             cfg: dict) -> bool:
+                             cfg: dict, *, must_pull: bool = False) -> bool:
     """Retire one open offer: unsend the box, mark it expired, stand the ladder down.
 
     Three steps that must happen together and IN THIS ORDER, which is the whole
@@ -4034,6 +4138,9 @@ async def _expire_open_offer(client, account_id: str, offer: ContentOffer,
     Returns True when a message was actually pulled off the wire, so the sweep
     can keep counting `offers_unsent` exactly as it did.
 
+    `must_pull` is for a caller about to send a replacement: a box that could not be
+    pulled is still buyable, so nothing is retired and it returns False.
+
     ⚠️ Writes. The caller owns the dry-run question — the sweep asks it before
     calling, and so must anyone else.
     """
@@ -4046,10 +4153,20 @@ async def _expire_open_offer(client, account_id: str, offer: ContentOffer,
             await asyncio.to_thread(client.unsend_message,
                                     int(offer.offer_message_id), int(offer.fan_id))
             unsent = True
-        except Exception:
+            try:
+                import relay_cache  # noqa: PLC0415
+                fid = int(offer.fan_id)
+                relay_cache.invalidate("chat_pinned", str(account_id), match=lambda ex: ex == (fid,))
+                relay_cache.invalidate("chat_media", str(account_id), match=lambda ex: ex[:1] == (fid,))
+            except Exception:
+                pass
+        except Exception as e:
+            unsent = must_pull and _is_404(e)      # already gone is as good as pulled
             log.debug("ai_chatter expired-offer unsend failed account=%s "
                       "fan=%s msg=%s", account_id, offer.fan_id,
                       offer.offer_message_id, exc_info=True)
+    if must_pull and not unsent:
+        return False
     await _resolve_offer(int(offer.id), status="expired", resolved_by=None)
     if bool(cfg.get("qualification_gate_enabled")):
         # The rung died on the vine — close the ladder to IDLE, NOT tapped.
@@ -4093,7 +4210,7 @@ async def _resolve_open_offers_locked(account_id: str, client, cfg: dict,
     With the gate on it is ALSO where the ladder turns: a PAID rung flips the fan
     HOT (post-purchase re-offer conversion decays 66.7% <5min → 45.0% >24h, so the
     hot window is the whole game), and an UNPAID one gets exactly one unsend-first
-    discount resend before the ladder taps out."""
+    discount resend."""
     stats = {"unlocked_tip": 0, "unlocked_ppv": 0, "offers_expired": 0,
              "offers_unsent": 0, "deliveries_failed": 0, "would_unlock": 0,
              "discount_resends": 0}
@@ -4122,18 +4239,24 @@ async def _resolve_open_offers_locked(account_id: str, client, cfg: dict,
                 continue
 
         paid_by: str | None = None
+        credit, settle = None, ()
         if offer.mode in ("ppv", "both") and offer.offer_message_id:
             if await _message_is_paid(account_id, int(offer.offer_message_id)):
                 paid_by = "ppv_ledger"
-            elif offer.offered_at and await _ppv_txn_since(
-                    account_id, fan_id, offer.offered_at, int(offer.price_cents or 0)):
+            elif offer.offered_at and (credit := await _ppv_txn_since(
+                    account_id, fan_id, offer.offered_at, int(offer.price_cents or 0))):
                 # The money is in the ledger but the global payment→message linker
                 # bailed 'ambiguous' (this fan has >1 same-priced PPV) so is_paid
                 # never flipped and `_message_is_paid` above missed it. Scoped by
                 # THIS offer's offered_at the price match is unambiguous — flip
                 # is_paid so bought-media dedup is correct, then resolve. Cheaper
                 # than the fastpath (DB read, no OF call) so it runs before it.
-                if not dry_run:
+                if credit.claimed or _all_sales_on(cfg):
+                    # Lands with the resolve instead: flipped now, a locked tick
+                    # retries as "ppv_ledger", which knows no claim, and the one
+                    # purchase earns two follow-ups.
+                    settle = (_paid_flip(account_id, int(offer.offer_message_id)),)
+                elif not dry_run:
                     await _flip_message_paid(account_id, int(offer.offer_message_id))
                 paid_by = "ppv_txn"
             elif (not dry_run and await _fan_active_recently(
@@ -4153,7 +4276,7 @@ async def _resolve_open_offers_locked(account_id: str, client, cfg: dict,
                 paid_by = "tip"
         if paid_by is None:
             # Still unpaid. Past RESEND_AFTER_M that earns ONE discounted resend —
-            # unsend-first, then the ladder taps out (see _maybe_discount_resend).
+            # unsend-first (see _maybe_discount_resend).
             if gate_on and allow_resend and not dry_run:
                 try:
                     if await _maybe_discount_resend(client, account_id, cfg, offer, now):
@@ -4168,7 +4291,8 @@ async def _resolve_open_offers_locked(account_id: str, client, cfg: dict,
 
         item = await _get_item(int(offer.item_id))
         if item is None:
-            await _resolve_offer(int(offer.id), status="cancelled", resolved_by=None)
+            await _resolve_offer(int(offer.id), status="cancelled", resolved_by=None,
+                                 also=settle)
             continue
         # A delivery is a send — same lease/cooldown discipline as a reply.
         if not await ax.acquire_fan_lease(account_id, fan_id, _PURPOSE):
@@ -4178,9 +4302,12 @@ async def _resolve_open_offers_locked(account_id: str, client, cfg: dict,
             if msg_id is None and paid_by == "tip":
                 stats["deliveries_failed"] += 1
                 continue  # keep the offer open; delivery retries next tick
+            if credit and _all_sales_on(cfg):
+                settle = (*settle, _claim_sale(account_id, fan_id, credit.id))
             await _resolve_offer(int(offer.id), status="delivered",
                                  resolved_by=paid_by, delivery_message_id=msg_id,
-                                 tips_accum_cents=tips if paid_by == "tip" else None)
+                                 tips_accum_cents=tips if paid_by == "tip" else None,
+                                 also=settle)
             # Ownership stamp — the moment the money is real. UNCONDITIONAL (tip AND ppv),
             # independent of the reaction-send msg_id (a PPV whose reaction send failed still
             # resolves 'delivered' above), and OUTSIDE the gate_on block below (gate-off
@@ -4200,18 +4327,6 @@ async def _resolve_open_offers_locked(account_id: str, client, cfg: dict,
                     status=upsell.STATUS_HOT, last_paid_at=paid_at, unpaid_rungs=0,
                     session_idle_at=paid_at,
                     hot_until=paid_at + timedelta(minutes=upsell.HOT_WINDOW_M))
-                # §6.2 — after a session with >=3 PAID rungs, ease off: a 12-18h talk-
-                # only cooldown (the humane reading of "make them happy" + the operator's
-                # instinct to back off after several buys). This rung is already marked
-                # paid, so the count includes it. Both qualify's callers and post_buy
-                # honour cooldown_until (call-site checks in run()/_run_post_buy).
-                if await _session_paid_rungs(account_id, fan_id, paid_at) >= 3:
-                    cd_rng = random.Random(f"cooldown:{account_id}:{fan_id}:{offer.id}")
-                    lo, hi = upsell.MULTIBUY_COOLDOWN_H
-                    ladder_vals["cooldown_until"] = paid_at + timedelta(
-                        hours=cd_rng.uniform(lo, hi))
-                    log.info("ai_chatter >=3 paid rungs → cooldown account=%s fan=%s",
-                             account_id, fan_id)
                 await _save_ladder(account_id, fan_id, **ladder_vals)
                 # §4.4b — a purchase is an EVENT, not a turn: a man who pays and silently
                 # watches is never re-offered by qualify() (it needs fan_spoke_last). So
@@ -4221,9 +4336,10 @@ async def _resolve_open_offers_locked(account_id: str, client, cfg: dict,
                 # so this branch runs exactly once for it (idempotent by construction).
                 pb_rng = random.Random(f"postbuy:{account_id}:{fan_id}:{offer.id}")
                 try:
-                    await ax.enqueue_job(
-                        account_id, _PURPOSE, payload={"post_buy": int(offer.id)},
-                        run_at=paid_at + timedelta(seconds=pb_rng.uniform(90, 240)))
+                    if not (credit and credit.claimed):
+                        await ax.enqueue_job(
+                            account_id, _PURPOSE, payload={"post_buy": int(offer.id)},
+                            run_at=paid_at + timedelta(seconds=pb_rng.uniform(90, 240)))
                 except Exception:
                     log.debug("ai_chatter post_buy enqueue failed account=%s fan=%s",
                               account_id, fan_id, exc_info=True)
@@ -4245,7 +4361,274 @@ async def _resolve_open_offers_locked(account_id: str, client, cfg: dict,
                             account_id, fan_id, exc_info=True)
         finally:
             await ax.release_fan_lease(account_id, fan_id)
+    if _all_sales_on(cfg) and not dry_run:
+        try:
+            await _follow_up_all_sales(account_id, cfg, now, only_fan_ids=only_fan_ids)
+        except Exception:
+            log.warning("ai_chatter post_buy_all_sales failed account=%s",
+                        account_id, exc_info=True)
     return stats
+
+
+# ── post_buy_all_sales: PPV sales that are not our own offers ────────────────
+_SALE_FRESH = timedelta(minutes=60)
+_SALE_JOB_SLACK = timedelta(minutes=10)    # a claimed sale's job runs minutes later
+
+
+def _all_sales_on(cfg: dict) -> bool:
+    return bool(cfg.get("enabled") and cfg.get("qualification_gate_enabled")
+                and cfg.get("post_buy_all_sales"))
+
+
+def _claim_sale(account_id: str, fan_id: int, tx_id: int):
+    """rowcount 1 = this lane owns the purchase's one follow-up."""
+    return (sqlite_insert(PostBuyClaim)
+            .values(transaction_id=int(tx_id), account_id=str(account_id),
+                    fan_id=int(fan_id), claimed_at=datetime.utcnow())
+            .on_conflict_do_nothing(index_elements=["transaction_id"]))
+
+
+async def _claimed_now(stmt) -> bool:
+    async with get_session() as s:
+        return bool((await s.execute(stmt)).rowcount)
+
+
+async def _load_fans(account_id: str, fan_ids) -> dict[int, Fan]:
+    async with get_session() as s:
+        rows = (await s.execute(select(Fan).where(
+            Fan.account_id == str(account_id),
+            Fan.fan_id.in_([int(x) for x in fan_ids])))).scalars().all()
+        s.expunge_all()
+    return {int(f.fan_id): f for f in rows}
+
+
+async def _fresh_sales(account_id: str, now: datetime, *, tx_id: int | None = None,
+                       fan_id: int | None = None):
+    """Linked PPV purchases of the last hour that no content_offer owns, oldest
+    first: the unclaimed ones, or just `fan_id`'s `tx_id` (SQLite can hand a deleted
+    row's id to another fan's purchase). The age test is on the BUY, so a late
+    ingest never backfills."""
+    fresh = _SALE_FRESH if tx_id is None else _SALE_FRESH + _SALE_JOB_SLACK
+    where = [Transaction.account_id == str(account_id),
+             Transaction.kind == "ppv_message",
+             Transaction.status.in_(("cleared", "pending")),
+             Transaction.occurred_at >= now - fresh,
+             Message.direction == "out", Message.price_cents > 0,
+             ~select(ContentOffer.id).where(
+                 ContentOffer.account_id == Transaction.account_id,
+                 ContentOffer.offer_message_id == Transaction.message_id).exists()]
+    where.append(PostBuyClaim.transaction_id.is_(None) if tx_id is None
+                 else and_(Transaction.id == int(tx_id),
+                           Transaction.fan_id == int(fan_id)))
+    async with get_session() as s:
+        return (await s.execute(
+            select(Transaction.id, Transaction.fan_id, Transaction.occurred_at,
+                   Message.automation_kind, Message.mass_run_id, PostBuyClaim.fired_at)
+            .join(Message, and_(Message.account_id == Transaction.account_id,
+                                Message.fan_id == Transaction.fan_id,
+                                Message.message_id == Transaction.message_id))
+            .outerjoin(PostBuyClaim, PostBuyClaim.transaction_id == Transaction.id)
+            .where(*where).order_by(Transaction.occurred_at, Transaction.id)
+        )).all()
+
+
+async def _offers_since(account_id: str, fan_id: int, since: datetime):
+    async with get_session() as s:
+        return (await s.execute(
+            select(ContentOffer.resolved_by, ContentOffer.delivery_message_id).where(
+                ContentOffer.account_id == str(account_id),
+                ContentOffer.fan_id == int(fan_id),
+                ContentOffer.status == "delivered",
+                ContentOffer.resolved_at >= since)
+        )).all()
+
+
+async def _sale_brakes(account_id: str, cfg: dict, fans: dict[int, Fan],
+                       threads: "dict[int, _Cand]", ladders: dict[int, LadderState],
+                       now: datetime, sold_at: dict[int, datetime]) -> dict[int, str]:
+    """{fan_id: why} for every fan a follow-up must leave alone. "human" is tested
+    last, so it means nothing else holds him."""
+    import audience_include as _audiences
+    blacklist, skips = await _load_stop_lists(account_id)
+    funnel = await _load_mid_funnel_fans(account_id)
+    promo = await load_promo_spam_ids(account_id)
+    audience = set(await _audiences.filter_candidates(
+        account_id, list(fans), kind=_PURPOSE))
+    engage_old = bool(cfg.get("engage_old_fans"))
+    whale = int(cfg.get("max_lifetime_spend_cents") or 0)
+    resume_h = max(0, int(cfg.get("resume_after_manual_hours") or 0))
+    out: dict[int, str] = {}
+    for fan_id, f in fans.items():
+        c = threads.get(fan_id)
+        if (fan_id in blacklist
+                or skip_reason_blocks(skips.get(fan_id), engage_old_fans=engage_old)):
+            out[fan_id] = "listed"
+        elif fan_id in funnel:
+            out[fan_id] = "mid_funnel"
+        elif f.automation_paused_until and f.automation_paused_until > now:
+            out[fan_id] = "paused"
+        elif should_skip_muted_creator(f):
+            out[fan_id] = "muted_creator"
+        elif fan_id in promo:
+            out[fan_id] = "promo_spam"
+        elif int(f.lifetime_spend_cents or 0) >= whale:
+            out[fan_id] = "whale"
+        elif fan_id not in audience:
+            out[fan_id] = "audience"
+        elif _customs.is_owed(f):
+            out[fan_id] = "custom_owed"
+        elif await _post_buy_blocked(account_id, cfg, fan_id, ladders.get(fan_id), now,
+                                     since=sold_at[fan_id]):
+            out[fan_id] = "ladder"
+        elif (resume_h and c is not None and c.last_human_out_at is not None
+                and c.last_human_out_at > now - timedelta(hours=resume_h)):
+            out[fan_id] = "human"
+    return out
+
+
+async def _follow_up_all_sales(account_id: str, cfg: dict, now: datetime, *,
+                               only_fan_ids: set[int] | None = None) -> None:
+    """Ladder HOT, then the claim, then the job: `enqueue_job` does not dedupe, so a
+    crash in between must lose a follow-up rather than double it. A braked sale is
+    left unclaimed and retried until it is an hour old."""
+    sales = [r for r in await _fresh_sales(account_id, now)
+             if not only_fan_ids or int(r.fan_id) in only_fan_ids]
+    if not sales:
+        return
+    fans = await _load_fans(account_id, {r.fan_id for r in sales})
+    # An own offer delivered since carries its own follow-up.
+    sales = [r for r in sales if r.fan_id in fans
+             and not await _offers_since(account_id, r.fan_id, r.occurred_at)]
+    if not sales:
+        return
+    fans = {fid: f for fid, f in fans.items() if fid in {r.fan_id for r in sales}}
+    threads = await _gather(account_id, set(fans))
+    ladders = await _load_ladders(account_id, fans)
+    sold_at: dict[int, datetime] = {}
+    for r in sales:
+        sold_at[int(r.fan_id)] = max(r.occurred_at,
+                                     sold_at.get(int(r.fan_id), r.occurred_at))
+    brakes = await _sale_brakes(account_id, cfg, fans, threads, ladders, now, sold_at)
+    for r in sales:
+        fan_id = int(r.fan_id)
+        human_sent = r.automation_kind is None and r.mass_run_id is None
+        why = brakes.get(fan_id)
+        # The human's own PPV opens the resume window. HOT sends nothing, and the
+        # reply lane still waits that window out.
+        if why and not (human_sent and why == "human"):
+            continue
+        at = r.occurred_at
+        lad = ladders.get(fan_id)
+        if lad is None or lad.last_paid_at is None or lad.last_paid_at < at:
+            await _save_ladder(
+                account_id, fan_id, status=upsell.STATUS_HOT, last_paid_at=at,
+                unpaid_rungs=0, session_idle_at=at,
+                hot_until=at + timedelta(minutes=upsell.HOT_WINDOW_M))
+        if not await _claimed_now(_claim_sale(account_id, fan_id, r.id)) or human_sent:
+            continue
+        rng = random.Random(f"postbuytx:{account_id}:{fan_id}:{r.id}")
+        await ax.enqueue_job(
+            account_id, _PURPOSE, payload={"post_buy_tx": int(r.id), "fan_id": fan_id},
+            run_at=now + timedelta(seconds=rng.uniform(90, 240)))
+
+
+async def _answered_since(account_id: str, fan_id: int, since: datetime,
+                          ignore: list[int]) -> bool:
+    async with get_session() as s:
+        return (await s.execute(
+            select(Message.message_id).where(
+                Message.account_id == str(account_id), Message.fan_id == int(fan_id),
+                Message.direction == "out", Message.mass_run_id.is_(None),
+                Message.is_unsent.is_(False), Message.created_at > since,
+                Message.message_id.not_in(ignore)).limit(1)
+        )).first() is not None
+
+
+async def _newer_claim(account_id: str, fan_id: int, at: datetime, tx_id: int) -> bool:
+    async with get_session() as s:
+        return (await s.execute(
+            select(Transaction.id)
+            .join(PostBuyClaim, PostBuyClaim.transaction_id == Transaction.id)
+            .where(Transaction.account_id == str(account_id),
+                   Transaction.fan_id == int(fan_id),
+                   or_(Transaction.occurred_at > at,
+                       and_(Transaction.occurred_at == at, Transaction.id > int(tx_id))))
+            .limit(1)
+        )).first() is not None
+
+
+async def _sale_stand_down(account_id: str, cfg: dict, fan_id: int,
+                           tx_id: int) -> "tuple[str | None, Fan | None]":
+    """(why not, his row), read fresh under the lease."""
+    now = datetime.utcnow()
+    sale = next(iter(await _fresh_sales(account_id, now, tx_id=tx_id,
+                                        fan_id=fan_id)), None)
+    fans = await _load_fans(account_id, [fan_id])
+    f = fans.get(fan_id)
+    if sale is None or f is None:
+        return "no_sale", f
+    if sale.fired_at is not None:
+        return "already_fired", f
+    threads = await _gather(account_id, {fan_id})
+    c = threads.get(fan_id)
+    if c is not None and c.last_dir == "in":
+        return "he_spoke", f
+    # The one own offer that does not supersede this sale is the one credited with
+    # its ledger row; its unlock reaction is not an answer either.
+    at = sale.occurred_at
+    offers = await _offers_since(account_id, fan_id, at)
+    if (any(o.resolved_by != "ppv_txn" for o in offers)
+            or await _newer_claim(account_id, fan_id, at, tx_id)):
+        return "superseded", f
+    if await _answered_since(account_id, fan_id, at,
+                             [o.delivery_message_id for o in offers
+                              if o.delivery_message_id]):
+        return "answered", f
+    brakes = await _sale_brakes(account_id, cfg, fans, threads,
+                                await _load_ladders(account_id, [fan_id]), now,
+                                {fan_id: at})
+    return brakes.get(fan_id), f
+
+
+async def _run_post_buy_sale(account_id: str, payload: dict, cfg: dict) -> dict:
+    """The silent buyer's one free bridge after a mass or scheduled PPV. Never a
+    price (owner, 2026-12-27): that is the reply lane's, once he writes back."""
+    def skipped(reason: str) -> dict:
+        return {"status": "skipped", "reason": reason, "post_buy": True}
+
+    if payload.get("dry_run"):
+        return skipped("dry_run")
+    if not _all_sales_on(cfg):
+        return skipped("post_buy_disabled")
+    fan_id, tx_id = int(payload["fan_id"]), int(payload["post_buy_tx"])
+    if await ax.fan_on_cooldown(account_id, fan_id):
+        return skipped("cooldown")
+    if not await ax.acquire_fan_lease(account_id, fan_id, _PURPOSE):
+        return skipped("locked")
+    why: str | None = "error"
+    try:
+        why, f = await _sale_stand_down(account_id, cfg, fan_id, tx_id)
+    finally:
+        if why:
+            await ax.release_fan_lease(account_id, fan_id)
+    if why:
+        return skipped(why)
+
+    async def last_look() -> bool:
+        """The thread or the switches may have moved while she "typed". `fired_at`
+        lands BEFORE the send: jobs are at-least-once (boot requeue, retry), and a
+        lost bridge is cheaper than a second one."""
+        live = await _load_config(account_id)
+        return (_all_sales_on(live)
+                and not (await _sale_stand_down(account_id, live, fan_id, tx_id))[0]
+                and await _claimed_now(update(PostBuyClaim).where(
+                    PostBuyClaim.transaction_id == tx_id,
+                    PostBuyClaim.account_id == str(account_id),
+                    PostBuyClaim.fan_id == fan_id,
+                    PostBuyClaim.fired_at.is_(None)).values(fired_at=datetime.utcnow())))
+
+    return await _send_post_buy(account_id, cfg, fan_id, f, datetime.utcnow(),
+                                rung=False, last_look=last_look)
 
 
 async def has_open_tip_offer(account_id: str, fan_id: int) -> bool:
@@ -4615,10 +4998,11 @@ async def _run_post_buy(account_id: str, payload: dict, cfg: dict) -> dict:
     fan_id = int(offer.fan_id)
     now = datetime.utcnow()
     # He replied since he paid → the normal reply loop owns him; a scripted bridge over
-    # a live thread is a bot tell. And a newer rung means a newer post_buy job owns him.
+    # a live thread is a bot tell, and so is a price behind her answer to "im broke".
+    # And a newer rung means a newer post_buy job owns him.
     by = await _gather(account_id, {fan_id})
     c = by.get(fan_id)
-    if (c is not None and c.last_dir == "in" and c.last_in_at is not None
+    if (c is not None and c.last_in_at is not None
             and offer.resolved_at is not None and c.last_in_at > offer.resolved_at):
         return {"status": "skipped", "reason": "he_spoke", "post_buy": True}
     if await _newer_delivered_offer(account_id, fan_id, offer.resolved_at):
@@ -4634,41 +5018,78 @@ async def _run_post_buy(account_id: str, payload: dict, cfg: dict) -> dict:
         return {"status": "skipped", "reason": "cooldown", "post_buy": True}
     if not await ax.acquire_fan_lease(account_id, fan_id, _PURPOSE):
         return {"status": "skipped", "reason": "locked", "post_buy": True}
+    return await _send_post_buy(account_id, cfg, fan_id, f, now,
+                                rung=bool(cfg.get("post_buy_rung_enabled")),
+                                since=offer.offered_at)
 
+
+async def _post_buy_blocked(account_id: str, cfg: dict, fan_id: int,
+                            lad: LadderState | None, now: datetime, *,
+                            since: datetime) -> bool:
+    """`since`: the sale, or the offer he unlocked when only the watcher's clock says
+    when he paid. Older words do not hold a man who has bought since."""
+    cap7 = int(cfg.get("spend_velocity_cap_7d_cents")
+               or upsell.SPEND_VELOCITY_CAP_7D)
+    async with get_session() as s:
+        fan = await s.get(Fan, (str(account_id), int(fan_id)))
+    text, said_at, mid = await _last_inbound(account_id, fan_id)
+    if said_at is not None and said_at > since and (
+            _objection.unanswered_letdown(fan, mid)
+            or upsell.detect_spend_regret(text)
+            or upsell.classify_decline(text) == upsell.DECLINE_SOFT):
+        return True
+    return bool(
+        (lad is not None and lad.status
+         in (upsell.STATUS_STOPPED, upsell.STATUS_COMPANION))
+        or (lad is not None and lad.companion_until and lad.companion_until > now)
+        or (lad is not None and lad.offers_paused_until
+            and lad.offers_paused_until > now)
+        or (cap7 and await _paid_cents_7d(account_id, fan_id, now) >= cap7))
+
+
+async def _send_post_buy(account_id: str, cfg: dict, fan_id: int, f: Fan | None,
+                         now: datetime, *, rung: bool, since: datetime | None = None,
+                         last_look=None) -> dict:
+    """The send half of a post-buy job. The caller holds the fan lease; this
+    releases it. With a `last_look`, an unsent bridge starts no cooldown, and no
+    cooldown shortens a pause somebody set while she "typed"."""
     typing_wpm = await load_typing_wpm(account_id)
     typing_indicator = await load_typing_indicator(account_id)
     client = await asyncio.to_thread(ax._make_client, account_id)
     bridged = rung_fired = 0
+    cool = last_look is None
+
+    async def look() -> bool:
+        nonlocal cool
+        cool = await last_look()
+        return cool
+
     try:
         name = _greetable(f, await load_voice_blocks(account_id))
         bridge = _pack_line("post_buy_bridge", cfg, fan_id, name=name)
         if bridge and await _send_free_bubble(client, account_id, fan_id, bridge,
                                               typing_wpm=typing_wpm,
-                                              typing_indicator=typing_indicator, now=now):
+                                              typing_indicator=typing_indicator, now=now,
+                                              last_look=last_look and look):
             bridged = 1
+        elif last_look is not None:
+            cool = False
 
         # ── The follow-up RUNG. OFF at ship — the only change that adds an unsolicited
         # PRICED message, so it is the genuine consent question (§11). Rides the §6
-        # brakes: COMPANION/cooldown window live, or 7d spend cap hit ⇒ no rung.
-        if bool(cfg.get("post_buy_rung_enabled")):
+        # brakes: COMPANION window live, or 7d spend cap hit ⇒ no rung.
+        if rung:
             lad = (await _load_ladders(account_id, [fan_id])).get(fan_id)
-            cap7 = int(cfg.get("spend_velocity_cap_7d_cents")
-                       or upsell.SPEND_VELOCITY_CAP_7D)
-            blocked = (
-                (lad is not None and lad.status
-                 in (upsell.STATUS_STOPPED, upsell.STATUS_COMPANION))
-                or (lad is not None and lad.companion_until and lad.companion_until > now)
-                or (lad is not None and lad.cooldown_until and lad.cooldown_until > now)
-                or (lad is not None and lad.offers_paused_until
-                    and lad.offers_paused_until > now)
-                or (cap7 and await _paid_cents_7d(account_id, fan_id, now) >= cap7))
-            if not blocked:
+            if not await _post_buy_blocked(account_id, cfg, fan_id, lad, now,
+                                           since=since or now):
                 rung_fired = await _fire_post_buy_rung(
                     client, account_id, cfg, fan_id, f, lad, now,
                     typing_wpm=typing_wpm, typing_indicator=typing_indicator)
     finally:
         try:
-            await ax.start_fan_cooldown(account_id, fan_id, cooldown_s=_REPLY_COOLDOWN_S)
+            if cool and not (last_look and await ax.fan_on_cooldown(account_id, fan_id)):
+                await ax.start_fan_cooldown(account_id, fan_id,
+                                            cooldown_s=_REPLY_COOLDOWN_S)
         finally:
             await ax.release_fan_lease(account_id, fan_id)
     return {"status": "ok", "post_buy": True,
@@ -5148,7 +5569,7 @@ def _fan_hot(c: "_Cand") -> bool:
 def _fan_pull(c: "_Cand") -> bool:
     """Is HE explicitly PULLING to buy — a content-ask ("send it", "show me the video")
     or a named price? This is STRICTER than _fan_hot on purpose: it is the ONLY thing
-    that lifts a self-declared-broke man's 24h offers-pause, and pure arousal ("so
+    that lifts an offers-pause, and pure arousal ("so
     horny", "so hard") is NOT consent to be re-priced. A broke man mid-sext trips
     ESCALATION_RE every turn; only a real buy-signal — or a price HE names — proves the
     "broke" wasn't final. (Validated: 37/37 broke-then-buyers bought a FRESH offer.)"""
@@ -5344,8 +5765,8 @@ async def _close_ladder(account_id: str, fan_id: int, status: str, *,
     dead-session flag. Resets the rung so a fan who comes back years later opens
     COLD instead of resuming at rung 4 with a $79 ask. Also clears the §5 objection/
     discount state — a new session earns its own cut, it does not inherit the last
-    one's 'already cut' bar. companion/cooldown windows are time-based and left to
-    lapse on their own (a close must not un-companion a fan who asked to just talk).
+    one's 'already cut' bar. The companion window is time-based and left to
+    lapse on its own (a close must not un-companion a fan who asked to just talk).
     `offers_paused_until` rides in the SAME upsert — a close that must also stamp
     a pause (the hard decline) stays one atomic write, never close-then-pause in
     two. It is the ONLY extra column a close may touch; omitted (None) leaves it
@@ -5547,7 +5968,7 @@ async def _session_paid_rungs(account_id: str, fan_id: int, now: datetime,
     """spec §6.2/§7.2 — how many PAID rungs he has bought in the CURRENT session
     (a 12h window is the session proxy — SESSION_TTL is 90min but a multi-buy night
     spans hours of talk between rungs). Counts paid ladder_quote rows. Drives the
-    ≥3-buy cooldown and the ≥2-buy free-gift gate."""
+    ≥2-buy free-gift gate."""
     since = now - timedelta(hours=hours)
     async with get_session() as s:
         n = (await s.execute(
@@ -5560,12 +5981,13 @@ async def _session_paid_rungs(account_id: str, fan_id: int, now: datetime,
     return int(n or 0)
 
 
-async def _last_inbound(account_id: str, fan_id: int) -> tuple[str | None, datetime | None]:
-    """The fan's NEWEST non-unsent inbound (HTML-stripped text, created_at) — what
+async def _last_inbound(account_id: str, fan_id: int,
+                        ) -> tuple[str | None, datetime | None, int | None]:
+    """The fan's NEWEST non-unsent inbound (HTML-stripped text, created_at, id) — what
     may_discount reads on the TIMER path, where there is no live `_Cand`."""
     async with get_session() as s:
         row = (await s.execute(
-            select(Message.body, Message.created_at).where(
+            select(Message.body, Message.created_at, Message.message_id).where(
                 Message.account_id == str(account_id),
                 Message.fan_id == int(fan_id),
                 Message.direction == "in",
@@ -5574,8 +5996,8 @@ async def _last_inbound(account_id: str, fan_id: int) -> tuple[str | None, datet
             .limit(1)
         )).first()
     if row is None:
-        return None, None
-    return _strip_html(row[0] or ""), row[1]
+        return None, None, None
+    return _strip_html(row[0] or ""), row[1], int(row[2])
 
 
 async def _cuts_asks_last_30d(account_id: str, fan_id: int,
@@ -5761,28 +6183,24 @@ async def _handle_decline(account_id: str, fan_id: int, kind: str,
     "No problem!" and "talk to you a lil bit later beautiful 🥰".)
 
     Pure state transition — the hard decline's OTHER consequence (the make_right
-    apology) is enqueued by the caller, which owns dry_run."""
+    apology) is enqueued by the caller, which owns dry_run.
+
+    SOFT ("i'm broke", a disappointing set) writes nothing: he gets the kind reply or
+    the apology on this turn, and offers carry on (owner, 2026-12-27)."""
     if kind == upsell.DECLINE_HARD:
         # Chargeback / report / unsubscribe words. POLICY (07-23): the bot never
         # ghosts a fan over its own classifier verdict — this regex once read a
         # forwarded "unsubscribe and block anyone who…" game as a threat and
         # skip-listed a real fan into permanent silence. The consequence now: the
-        # ladder closes to IDLE with a 72h offers-pause (selling stops, talking
+        # ladder closes to IDLE with a 12h offers-pause (selling stops, talking
         # doesn't — the pause is ladder-scoped and liftable by an explicit pull).
         # ONE upsert: close-then-pause as two writes would leave a crash window
         # where the ladder is idle and UNPAUSED — the exact state the policy
         # forbids. A PERMANENT stop is an OPERATOR's move (a hand-written
         # skip_list row), never the bot's.
         await _close_ladder(account_id, fan_id, upsell.STATUS_IDLE,
-                            offers_paused_until=now + timedelta(hours=72))
-    elif kind == upsell.DECLINE_SOFT:
-        # A poverty plea. Stop SELLING for 24h, KEEP TALKING — he is still here, he
-        # is just broke this week, and this is the highest-value moment to be a
-        # person and the worst possible moment to be a salesman. Ladder-scoped:
-        # writing this into fans.automation_paused_until would silence welcome,
-        # followup and mass for him too.
-        await _save_ladder(account_id, fan_id,
-                           offers_paused_until=now + timedelta(hours=24))
+                            offers_paused_until=now + timedelta(
+                                hours=upsell.HARD_DECLINE_PAUSE_H))
     elif kind == upsell.DECLINE_BARE_NO:
         await _close_ladder(account_id, fan_id, upsell.STATUS_TAPPED)
 
@@ -6840,6 +7258,22 @@ _NOTES_SPEAK_RE = re.compile(
     r"physique|build|torso|girth|grip|veins|shaft)\b", re.I)
 
 
+def _norm_phrase(text: str) -> str:
+    return re.sub(r"[\s-]+", " ", text).lower()
+
+
+def _copied_note(text: str, desc: str) -> str | None:
+    """A describer phrase in `text` that this turn's photo notes ALSO contain. The
+    vocabulary alone is not copying — "tight grip" is something she can say unprompted."""
+    d = _norm_phrase(desc or "")
+    if not d:
+        return None
+    for m in _NOTES_SPEAK_RE.finditer(text):
+        if _norm_phrase(m.group(0)) in d:
+            return m.group(0)
+    return None
+
+
 def _words_only(content: str | None) -> str:
     """A re-draft may only rewrite WORDS: every protocol line is dropped."""
     text, _ = _parse_offer_marker((content or "").strip())
@@ -6868,8 +7302,10 @@ async def _redraft_beside_pack(msgs: list[dict], plan: "sell_lane.SellPlan", *,
     return _words_only(res.content)
 
 
-async def _scored_or_re_asked(raw: str, msgs: list[dict], *, model: str,
-                              account_id: str, fan_id: int) -> tuple[str, bool, bool]:
+async def _scored_or_re_asked(raw: str, msgs: list[dict], *, desc: str, model: str,
+                              account_id: str, fan_id: int,
+                              shape: Callable[[str], str] = lambda t: t,
+                              ) -> tuple[str, bool, bool]:
     """(the reply to send, a re-ask was PAID FOR, the re-ask RESCUED it).
 
     Two booleans and not one: a counter that ticks only when the second call worked
@@ -6888,9 +7324,10 @@ async def _scored_or_re_asked(raw: str, msgs: list[dict], *, model: str,
     If the re-ask also comes back bare, the original ships: a weak reaction still beats
     silence, which is what the whole incident was about.
 
-    A rating that reads the photo notes back (`_NOTES_SPEAK_RE`) takes the same one
+    A rating that reads THIS photo's notes (`desc`) back (`_copied_note`) takes the same one
     re-ask, but never at the price of the number: a scored first draft is only replaced
-    by a retry that is scored AND clean.
+    by a retry that is scored AND clean — judged as it will ship (`shape`, e.g. the pack
+    filter), so a retry whose score line is cut afterwards never replaces it.
 
     `raw` arrives with the protocol markers ALREADY parsed off, and the re-ask is
     stripped the same way, because it may only rewrite WORDS. The offer decision was
@@ -6903,13 +7340,13 @@ async def _scored_or_re_asked(raw: str, msgs: list[dict], *, model: str,
     # draft trivially has no number, and re-asking it bills a second full-prompt call
     # with an empty assistant turn just to produce a second empty reply.
     scored = bool(_RATING_SCORE_RE.search(raw))
-    copied = _NOTES_SPEAK_RE.search(raw)
+    copied = _copied_note(raw, desc)
     if not raw or (scored and not copied):
         return raw, False, False
     log.info("ai_chatter rating re-ask account=%s fan=%s scored=%s copied=%s",
-             account_id, fan_id, scored, copied and copied.group(0))
+             account_id, fan_id, scored, copied)
     wrong = ("That's not a rating — you didn't give him a number." if not scored else
-             f'"{copied.group(0)}" is a photo caption, not a text.')
+             f'"{copied}" is a photo caption, not a text.')
     res = await llm_client.chat(
         model=model,
         messages=msgs + [
@@ -6924,8 +7361,8 @@ async def _scored_or_re_asked(raw: str, msgs: list[dict], *, model: str,
         fan_id=fan_id,
         temperature=_REPLY_TEMPERATURE,
     )
-    retry = _words_only(res.content)
-    if _RATING_SCORE_RE.search(retry) and not (scored and _NOTES_SPEAK_RE.search(retry)):
+    retry = shape(_words_only(res.content))
+    if _RATING_SCORE_RE.search(retry) and not (scored and _copied_note(retry, desc)):
         return retry, True, True
     return raw, True, False
 
@@ -7392,6 +7829,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     # ai_chatter job kind (NO new job kinds, per §3.8). Their own gating lives inside.
     if payload.get("post_buy") is not None:
         return await _run_post_buy(account_id, payload, cfg)
+    if payload.get("post_buy_tx") is not None:
+        return await _run_post_buy_sale(account_id, payload, cfg)
     if payload.get("aftercare") is not None:
         return await _run_aftercare(account_id, payload, cfg)
     if not cfg.get("enabled"):
@@ -7542,6 +7981,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     # read once here so no per-fan branch has to remember the nesting.
     hook_on = gate_on and bool(cfg.get("hook_upsell_enabled"))
     early_on = hook_on and bool(cfg.get("hook_upsell_early_ask"))
+    any_on = hook_on and bool(cfg.get("hook_upsell_early_any"))
     # Not validated here: `_hook_upsell.effort_for` picks from the MODEL's own
     # list and falls back to auto on anything it does not offer, so a junk string
     # that got past the validator costs an INFO line, never a raise on the wire.
@@ -7879,8 +8319,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     quota_held_fans: list[str] = []   # "fan:used/quota@waith(dryNd)" for the log line
     quota_rows: list[tuple[int, "_Quota"]] = []   # every verdict → the audit ledger
     hard_stops = 0          # gate: chargeback/report/unsubscribe → ladder STOPPED
-    letdown_stops = 0       # post-purchase: he paid and was disappointed → 24h brake
-    soft_acks = 0           # gate: "i'm broke" → keep talking, stop selling 24h
+    letdown_stops = 0       # post-purchase: he paid and was disappointed → apology
+    soft_acks = 0           # gate: "i'm broke" → a kind line, no price this turn
     gate_blocked = 0        # gate: no price in front of this fan right now
     customs_owed_skips = 0  # a paid custom has not shipped — talk, never sell
     offers_parked = 0       # …and the reason was transient → PendingOffer row
@@ -7906,7 +8346,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     cover_lines_sent = 0    # "sorry babe was in the shower 🚿" before the reply
     stickers_sent = 0       # cat reaction gifs delivered (incl. sticker-only replies)
     price_errors = 0        # §4.1: priced attaches OF rejected → offer dropped, resent unpriced
-    spend_regret_stops = 0  # §6.1: "im out of money" → 24h soft stop + COOLDOWN
+    spend_regret_stops = 0  # §6.1: "im out of money" → a kind line, no price this turn
     companion_routed = 0    # §6.3: "i just wanna talk" → seller OFF, conversation ON
     bot_accusations = 0     # §6.4: "are you a bot" → offer suppressed (2nd strike ⇒ COMPANION)
     rate_pic_turns = 0      # turns that carried a rating directive — the DENOMINATOR
@@ -7915,7 +8355,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     # where pic_offer climbs while rate_pic stays flat means she is telling men to send
     # pictures that never arrive — the copy has gone coy again.
     pic_offer_turns = 0
-    ratings_re_asked = 0    # rate_pic replies that came back scoreless — SECOND CALL PAID
+    ratings_re_asked = 0    # rate_pic replies scoreless or copying the notes — SECOND CALL PAID
     ratings_rescued = 0     # …of those, the ones that second call actually scored
     spend_capped = 0        # §6.2: 7d paid-spend brake → COMPANION for the window
     ppv_drops = 0           # §3.6: inline setup→attach pacing holds
@@ -8093,6 +8533,9 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             if _customs.is_owed(f):
                 seller_off = True
                 customs_owed_skips += 1
+            letdown_turn = _objection.unanswered_letdown(f, c.last_in_mid)
+            if letdown_turn:
+                seller_off = True
             bot_accused_turn = False
             # Both re-armed further down (next to hot_thread, which the dare reads).
             # Initialised HERE, per fan, because every one of these is a plain local in
@@ -8111,7 +8554,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             # A HARD decline WINS over the poverty/companion brakes — always. Otherwise a
             # message that carries both a distress token and a chargeback ("im tapped out,
             # im disputing this charge and reporting you") hits detect_spend_regret first
-            # and takes the 24h regret pause instead of the HARD consequence — the 72h
+            # and gets the kind line instead of the HARD consequence — the 12h
             # offers-pause + the make_right de-escalation apology. The hard signal must
             # keep its own, stronger handling even when softer tokens ride along.
             #
@@ -8124,9 +8567,13 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 last_paid_at=human_money.get(fan_id, _NO_MONEY).paid, now=now,
                 dry_run=dry_run)
             if objection:
-                # The brake rides WITH the apology — a billing claim takes the 72h
-                # stop, a man who is merely disappointed takes 24h. Both keep talking.
+                # The brake rides WITH the apology — a billing claim takes the 12h
+                # pause, a man who is merely disappointed takes none.
                 await _handle_decline(account_id, fan_id, objection.decline, now)
+                if (gate_on and objection.decline != upsell.DECLINE_HARD
+                        and upsell.detect_companion_intent(c.last_body)):
+                    await _save_ladder(account_id, fan_id, status=upsell.STATUS_COMPANION,
+                                       companion_until=now + timedelta(hours=24))
                 if not dry_run:
                     await _trigger_make_right_apology(account_id, fan_id,
                                                       objection.reason)
@@ -8140,20 +8587,15 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 else:
                     letdown_stops += 1
                 log.info("ai_chatter post-purchase objection account=%s fan=%s "
-                         "reason=%s brake=%s — offers-pause + make_right apology "
+                         "reason=%s brake=%s — make_right apology "
                          "(never a permanent bot stop)",
                          account_id, fan_id, objection.reason, objection.decline)
                 continue
-            if gate_on and upsell.detect_spend_regret(c.last_body):
-                # §6.1 — poverty brake. 24h offers-PAUSE (never a proactive push, never a
-                # discount), and she keeps talking. We do NOT force full COMPANION here:
-                # measured, 11% of fans who say "broke" still buy within 24h, 18% within
-                # 7d. So the pause is LIFTABLE BY HIM — if he comes back PULLING (an
-                # explicit "send it" / content-ask), qualify()'s fan_pull honours it. That
-                # is not farming a broke man; it is a man telling us the "broke" wasn't
-                # final. (COMPANION stays reserved for an explicit "just want to talk.")
-                await _save_ladder(account_id, fan_id,
-                                   offers_paused_until=now + timedelta(hours=24))
+            just_talk = upsell.detect_companion_intent(c.last_body)
+            if gate_on and upsell.detect_spend_regret(c.last_body) and not just_talk:
+                # §6.1 — a kind line and no price on THIS turn; offers carry on after it
+                # (owner, 2026-12-27). Never a discount: `may_discount` refuses a man
+                # whose last message says he is out of money.
                 name = _greetable(f, v)
                 ack = _pack_line("soft_broke_ack", cfg, fan_id, name=name)
                 if ack and not dry_run and await _send_free_bubble(
@@ -8165,7 +8607,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 soft_acks += 1
                 spend_regret_stops += 1
                 continue
-            if gate_on and upsell.detect_companion_intent(c.last_body):
+            if gate_on and just_talk:
                 # §6.3 — he wants to talk, not buy. Seller OFF, conversation ON for the
                 # window; a companion fan re-enters SELLING only on his OWN future buy.
                 await _save_ladder(account_id, fan_id, status=upsell.STATUS_COMPANION,
@@ -8189,10 +8631,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 if decline == upsell.DECLINE_SOFT:
                     # KEEP TALKING, stop selling. Deterministic line from the pack —
                     # no LLM, so there is no way for a model to "handle the objection"
-                    # its way back into a pitch. A soft decline is a VOICED price
-                    # objection: stamp objection_at so an EARNED discount (§5) may
-                    # follow a LATER fan turn (the "beat"), never this one.
-                    await _save_ladder(account_id, fan_id, objection_at=now)
+                    # its way back into a pitch. No `objection_at` stamp: "i have no
+                    # money" is not a haggle, and must not earn a cheaper resend later.
                     name = _greetable(f, v)
                     ack = _pack_line("soft_broke_ack", cfg, fan_id, name=name)
                     if ack and not dry_run and await _send_free_bubble(
@@ -8220,12 +8660,9 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             # §6.2) is honoured below — a bot accusation just no longer creates one.
             _lad_now = ladders.get(fan_id)
             if gate_on and _lad_now is not None:
-                # These two ARE selling decisions — a qualification-gate account's
-                # companion / post-multibuy windows — so they stay behind the gate.
+                # This one IS a selling decision, so it stays behind the gate.
                 if _lad_now.companion_until and _lad_now.companion_until > now:
                     seller_off = True         # §6.3/§6.1 window still live
-                if _lad_now.cooldown_until and _lad_now.cooldown_until > now:
-                    seller_off = True         # §6.2 post-multibuy ease-off (talk only)
             # ⚠️ OUTSIDE `if gate_on:`, for the same reason the picture dare was moved
             # out of it. "He thinks she is a bot" is a REALISM signal, not a selling
             # decision — and while the detection sat behind the gate it was dead on the
@@ -8703,8 +9140,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                     if not ok:
                         gate_blocked += 1
                         # EXPLICIT-ASK OVERRIDE: he DIRECTLY asked to see/unlock content
-                        # and he isn't braked (seller_off already caught the broke/
-                        # declined/companion fan, and the 7d spend cap above sets it too).
+                        # and he isn't braked (seller_off already caught the
+                        # companion fan, and the 7d spend cap above sets it too).
                         # The gate's deferral is for thin/quiet threads; on a direct ask,
                         # sending nothing is the worst outcome. Keep the inventory so the
                         # ask-trigger forces a REAL PPV — still ownership-checked so we
@@ -8763,7 +9200,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 # modest discount rather than the same cold quote again.
                 if (second_offer and haggling and pricing_on
                         and int(pending.item_id) in offerable
-                        and int(pending.item_id) in quotes):
+                        and int(pending.item_id) in quotes
+                        and not await _already_cut(account_id, fan_id, pending)):
                     orig = int(pending.price_cents or pending.tip_unlock_cents or 0)
                     disc = int(round(orig * (1.0 - haggle_pct)))
                     disc = max(upsell.OF_PRICE_FLOOR_CENTS, min(disc, orig - 1))
@@ -8892,14 +9330,18 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 # the windows, whichever row it arrived on. The life-tip keeps its
                 # own cadence off `.tip` below, untouched.
                 _paid = _newest(_m.paid, _m.tip)
-                if _paid is not None:
-                    _hs = _hook_upsell.cycle(fan_state(f, _hook_upsell.KEY), _paid)
-                    _hook_n = await _fan_msgs_since(account_id, fan_id, _paid)
+                _bought, _known = await _bought_at(account_id, fan_id, _paid, now)
+                if _bought is not None and _known:
+                    _hs = _hook_upsell.cycle(
+                        fan_state(f, _hook_upsell.KEY), _bought,
+                        slack_s=_hook_upsell.ANY_SLACK_S)
+                    _hook_n = await _fan_msgs_since(account_id, fan_id, _bought)
                     _hook_w = _hook_upsell.due(
-                        _hs, _paid, n_since=_hook_n, now=now,
+                        _hs, _bought, n_since=_hook_n, now=now,
                         message_id=c.last_in_mid,
-                        # R4-b: W0 is ASKS ONLY, so a turn with no ask never opens it.
-                        early=(early_on and vault_ask))
+                        # R4-b: W0 is ASKS ONLY, so a turn with no ask never opens it
+                        # unless `hook_upsell_early_any` does.
+                        early=(early_on and vault_ask), early_any=any_on)
                 if _hook_w is not None and not await _human_live_ask(account_id, fan_id, now):
                     free = pending is None
                     _own = (None if free else
@@ -8914,16 +9356,27 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                     # unsend on the wire. A dry run reports the window as blocked,
                     # which is the honest preview: nothing was retired, so nothing
                     # could have been sent.
-                    if not free and _own is not None and _own < _hook_w and not dry_run:
-                        await _expire_open_offer(client, account_id, pending, cfg)
+                    # A braked fan keeps his box: the plan below would refuse anyway,
+                    # and retiring it resets his status to IDLE.
+                    if (not free and _own is not None and _own < _hook_w and not dry_run
+                            and not seller_off
+                            and (_lad_now is None or not (
+                                _lad_now.status in (upsell.STATUS_TAPPED,
+                                                    upsell.STATUS_STOPPED,
+                                                    upsell.STATUS_COMPANION)
+                                or (_lad_now.offers_paused_until or now) > now))
+                            and await _expire_open_offer(client, account_id, pending,
+                                                         cfg, must_pull=True)):
                         hook_superseded += 1
                         free = True
                         log.info("ai_chatter hook upsell SUPERSEDES its own w=%d box "
                                  "account=%s fan=%s msg=%s", _own, account_id, fan_id,
                                  pending.offer_message_id)
                     if free:
+                        _asks_only = _hook_w == 0 and not (
+                            any_on and _hook_n >= _hook_upsell.ANY_FROM)
 
-                        async def _read(_w=_hook_w):
+                        async def _read(_asks_only=_asks_only):
                             # Counted HERE, not at the call site: `hook_lane.plan`
                             # runs its brakes BEFORE the contract callable, so a fan
                             # a brake refuses (offers_paused, rung_gap…) spends no
@@ -8939,12 +9392,13 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                             h = await content_prompts.read_hook(
                                 account_id, fan_id, voice=v.voice,
                                 saved_effort=cfg_row.reasoning_effort,
-                                effort_pick=effort_pick, ask_only=(_w == 0))
+                                effort_pick=effort_pick, ask_only=_asks_only)
                             # Belt and braces: the prompt is TOLD only kind 1 counts
-                            # in W0, and a result that ignores it is dropped here too.
+                            # on an asks-only read, and a result that ignores it is
+                            # dropped here too.
                             # One code path, and the expensive half (the call) is
                             # already paid either way.
-                            if h is not None and _w == 0 and h.source != "ask":
+                            if h is not None and _asks_only and h.source != "ask":
                                 log.info("ai_chatter hook upsell W0 drops source=%s "
                                          "account=%s fan=%s", h.source, account_id, fan_id)
                                 h = None
@@ -8957,7 +9411,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                             dataclasses.replace(_sell_turn(c, fan_lang), wide_ask="hook"),
                             fan=f, blocked=seller_off,
                             # R2-a: the per-fan ask count is deliberately zero — the
-                            # hook's budget is two per purchase, not the day's asks.
+                            # hook's budget is one per window, not the day's asks.
                             # The ACCOUNT ceilings are the run's real numbers.
                             counters=sell_lane.AskCounters(
                                 asks_today=0, account_hour=acct_hour_asks,
@@ -9015,7 +9469,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             # BEFORE the `_TURNS_NOT_SELLING` clear below, so the membership does the
             # rest — the prompt sells nothing on this turn and no price can attach.
             if (life_tip_on and kind == "" and pending is None
-                    and not _customs.is_owed(f)
+                    and not _customs.is_owed(f) and not letdown_turn
                     and human_money.get(fan_id, _NO_MONEY).ask is None):
                 _lt_state = fan_state(f, _life_tip.KEY)
                 _lt_money = human_money.get(fan_id, _NO_MONEY)
@@ -9281,41 +9735,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                     account_id=account_id, fan_id=fan_id, engine=_PURPOSE,
                     via=_jev_adv.with_wide(_wide, _model_ask))
 
-            # A rating with no number, or one that reads the notes back — re-ask once. AFTER
-            # the marker parse on purpose; see _scored_or_re_asked for why.
-            #
-            # SCOPED TO `_TURN_RATE_PIC` ON PURPOSE, and the reason is worth stating
-            # because it is a judgement, not an oversight: `_TURN_REACT_PIC` now asks for
-            # a score too, but a missing number on a dick pic loses the whole product of
-            # the beat, while a missing number on his dog is a shrug. So the rating is
-            # worth a second paid call and the reaction is not.
-            #
-            # `rate_pic_turns` counts the same set for the same reason — it is the
-            # denominator for the re-ask spend, so it has to cover exactly the turns the
-            # re-ask can fire on.
-            #
-            # (This read `_is_rateable` and quoted the prompt as saying "Do NOT score it";
-            # neither survived — the branch reads `kind`, and that directive was reversed
-            # with the operator's 08-09 change. A comment justifying a guard by quoting a
-            # string that no longer exists is worse than none.)
             rate_pic_turns += kind == _TURN_RATE_PIC
             pic_offer_turns += kind == _TURN_PIC_OFFER
-            if kind == _TURN_RATE_PIC:
-                try:
-                    raw, re_asked, rescued = await _scored_or_re_asked(
-                        raw, msgs, model=model, account_id=account_id, fan_id=fan_id)
-                    ratings_re_asked += re_asked
-                    ratings_rescued += rescued
-                except LLMCapExceeded:
-                    # Keep the first draft and let it send — it is already paid for and
-                    # silence is the worse answer. The sweep stops on the NEXT fan, whose
-                    # generation raises the same cap above and breaks the loop there.
-                    cap_hit = True
-                    log.warning("ai_chatter cap reached on rating re-ask account=%s",
-                                account_id)
-                except Exception:
-                    log.warning("ai_chatter rating re-ask failed account=%s fan=%s",
-                                account_id, fan_id, exc_info=True)
             if sticker_mode == "skip":
                 sticker_tag = None
             # Never the same reaction twice running — see cat_stickers.keep_tag.
@@ -9349,14 +9770,14 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             # deliberate talk-only turn), and `offerable` is already empty whenever the
             # gate refused him or the offer caps are spent.
             # Two independent triggers, both riding the gate and both respecting
-            # seller_off — so neither can ever price a man who said he is broke:
+            # seller_off — so neither can ever price a turn that is talk-only:
             #   • force_ask  — the thread is HOT (24.3x on the purchase). The moment.
             #   • ask        — he EXPLICITLY asked to see/unlock content this turn and the
             #                  gate cleared him. Sending nothing (or narrating a phantom
             #                  "sending it now") on a direct ask is the worst outcome; the
             #                  ask regex bounds it (not every message), gate_ok means he
             #                  qualified, and the block below still respects seller_off /
-            #                  the broke-declined pause. Real content beats silence.
+            #                  the offers-pause. Real content beats silence.
             #   • stale_ask  — he has talked this long and nobody has ever asked him for
             #                  anything. The floor.
             # A turn whose whole instruction is "no price, no offer line" must not have
@@ -9523,6 +9944,44 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                     log.info("ai_chatter FORCED ask (%s; model wrote no marker) "
                              "account=%s fan=%s item=%s",
                              _trigger, account_id, fan_id, offer_item.id)
+            # A rating with no number, or one that reads the notes back — re-ask once. AFTER
+            # the marker parse (see _scored_or_re_asked) AND any pack re-draft: the draft
+            # that ships is the one checked, and no re-ask is paid for a replaced draft.
+            #
+            # SCOPED TO `_TURN_RATE_PIC` ON PURPOSE, and the reason is worth stating
+            # because it is a judgement, not an oversight: `_TURN_REACT_PIC` now asks for
+            # a score too, but a missing number on a dick pic loses the whole product of
+            # the beat, while a missing number on his dog is a shrug. So the rating is
+            # worth a second paid call and the reaction is not.
+            #
+            # `rate_pic_turns` counts the same set for the same reason — it is the
+            # denominator for the re-ask spend, so it has to cover exactly the turns the
+            # re-ask can fire on.
+            #
+            # (This read `_is_rateable` and quoted the prompt as saying "Do NOT score it";
+            # neither survived — the branch reads `kind`, and that directive was reversed
+            # with the operator's 08-09 change. A comment justifying a guard by quoting a
+            # string that no longer exists is worse than none.)
+            if kind == _TURN_RATE_PIC:
+                try:
+                    raw, re_asked, rescued = await _scored_or_re_asked(
+                        raw, _with_pack_note(msgs, _pack_plan) if _pack_plan else msgs,
+                        desc=c.last_in_desc, model=model, account_id=account_id,
+                        fan_id=fan_id, shape=(
+                            (lambda t: sell_lane.drop_what_the_pack_is_not(t, _pack_plan))
+                            if _pack_plan else (lambda t: t)))
+                    ratings_re_asked += re_asked
+                    ratings_rescued += rescued
+                except LLMCapExceeded:
+                    # Keep the first draft and let it send — it is already paid for and
+                    # silence is the worse answer. The sweep stops on the NEXT fan, whose
+                    # generation raises the same cap above and breaks the loop there.
+                    cap_hit = True
+                    log.warning("ai_chatter cap reached on rating re-ask account=%s",
+                                account_id)
+                except Exception:
+                    log.warning("ai_chatter rating re-ask failed account=%s fan=%s",
+                                account_id, fan_id, exc_info=True)
             if _pack_plan:
                 raw = sell_lane.drop_what_the_pack_is_not(raw, _pack_plan)
             # The shared send chokepoint — off-platform guard, then PHASE 2. See
@@ -9574,16 +10033,16 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             # Conversational ladder — the NON-hot path. If the hot teaser didn't fire and
             # he's chatted `after` messages since his last tease, drop the next rung
             # (free → $10 → $50). Same brakes: never on a bot-accused/companion turn
-            # (seller_off), and a PAID rung never reaches an offers-paused (broke/declined)
+            # (seller_off), and a PAID rung never reaches an offers-paused
             # fan — a FREE rung still may, to keep an ordinary chat warm.
             # No `pending is None` guard here either — the convo ladder likewise rides
             # alongside an open PPV (see the hot-teaser note above). A PAID rung still
-            # obeys the broke/declined pause brake below.
+            # obeys the offers-pause below.
             #
             # TEASER RESEND: he balked on a priced teaser he hasn't unlocked ("cheaper?")
             # → resend that SAME media up to `teaser_disc_pct` off (max 20%). A believable
-            # one-time drop, not a fresh rung; the rung doesn't climb. Skipped for a broke/
-            # declined fan (seller_off / _leak) exactly like a paid rung.
+            # one-time drop, not a fresh rung; the rung doesn't climb. Skipped for a
+            # seller_off / _leak turn exactly like a paid rung.
             # NOTE: teaser_convo_ignore_brakes deliberately does NOT apply here — it lifts
             # the brakes for the PROACTIVE escalation ladder (0/10/40/80), not for a
             # reactive discount-on-balk. A haggle re-push at a companion/broke fan stays
@@ -9591,8 +10050,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             if (teaser is None and haggling and not dry_run and not _leak
                     and not seller_off and offer_item is None and not _pack_plan):
                 _prev = await _last_unpaid_teaser(account_id, fan_id)
-                # A resend is a PAID send — obey the broke/declined pause brake, same as
-                # any priced rung, so a man who said he's out is never re-pitched.
+                # A resend is a PAID send — obey the offers-pause, same as any priced
+                # rung.
                 _lad2 = (fan_ladder if fan_ladder is not None
                          else (await _load_ladders(account_id, [fan_id])).get(fan_id))
                 _paused2 = (_lad2 is not None and _lad2.offers_paused_until
@@ -9683,7 +10142,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                     # A priced rung obeys the broke/declined brake. `ladders` is only
                     # loaded under the gate (§3152), so on a gate-off account fan_ladder
                     # is None here — read the pause AUTHORITATIVELY (one query, only for a
-                    # paid rung) so a broke man is never sent a $10/$50 tease.
+                    # paid rung) so a disputing man is never sent a $10/$50 tease.
                     # teaser_convo_ignore_brakes lifts THIS brake too (operator override —
                     # a paid rung then reaches a broke/declined fan); the per-tick paid
                     # cap is infra rate-limiting, not a fan-state brake, so it always holds.
@@ -9708,7 +10167,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             # and a $15 hot teaser and an $8 haggle resend both went out on a dare. One
             # rule, one site, after all three, is what "said ONCE" has to mean.
             if teaser is not None and teaser["price_cents"] > 0 \
-                    and (lane.instant_brake or kind in _TURNS_NOT_SELLING):
+                    and (lane.instant_brake or letdown_turn
+                         or kind in _TURNS_NOT_SELLING):
                 log.info("ai_chatter priced teaser dropped on a no-sale beat "
                          "account=%s fan=%s kind=%s", account_id, fan_id, kind)
                 teaser = None

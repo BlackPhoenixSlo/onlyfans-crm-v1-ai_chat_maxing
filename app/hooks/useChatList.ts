@@ -32,6 +32,7 @@ import { useScope } from "@/contexts/ScopeContext";
 import { relay, type OFChatItem, type OFChatsResp, type OFUserMini } from "@/lib/relay";
 import { compareFanIds, fanIdFromParam, type FanId } from "@/lib/fanId";
 import { perfDelivered, perfError, perfLog, perfOpId, perfPaintPending } from "@/lib/perfLog";
+import { isSlimOFUser } from "./useOFUser";
 import { useActiveAccounts } from "./useAccounts";
 import { useAllModelsInclude } from "./useAllModelsInclude";
 
@@ -154,6 +155,7 @@ async function enrichWithUsers(
             profile.customNickname
             ?? (prev as { customNickname?: string | null } | undefined)?.customNickname
             ?? null,
+          ...(prev && !isSlimOFUser(prev) ? {} : { _slim: true }),
         }),
       );
     }
@@ -206,6 +208,7 @@ async function enrichWithUsers(
                 ?? null,
               displayName: profile.displayName,
               notice: profile.notice,
+              ...(prev && !isSlimOFUser(prev) ? {} : { _slim: true }),
             }),
           );
         }
@@ -439,6 +442,16 @@ export function prefetchModelChatList(
  * through a real refetch is a key with NO pages (cold or errored), where a
  * spinner and an error state are exactly what should be showing.
  */
+const headCatchUpListeners = new Set<() => void>();
+
+/** Trigger a page-0-only refresh on every active chat list (used on SSE
+ *  reconnect catch-up so deep loaded pages are never re-walked). */
+export function triggerChatHeadCatchUp(): void {
+  for (const fn of headCatchUpListeners) {
+    try { fn(); } catch { /* ignore */ }
+  }
+}
+
 function useHeadPagePoll(args: {
   enabled: boolean;
   queryKey: QueryKey;
@@ -505,7 +518,13 @@ function useHeadPagePoll(args: {
     };
 
     schedule();
-    return () => { cancelled = true; if (timer) clearTimeout(timer); };
+    const onCatchUp = () => { void tick(); };
+    headCatchUpListeners.add(onCatchUp);
+    return () => {
+      cancelled = true;
+      headCatchUpListeners.delete(onCatchUp);
+      if (timer) clearTimeout(timer);
+    };
     // `keyHash` stands in for `queryKey` (read through `latest`): re-arm the
     // timer when the cache it writes to changes, not on every render.
   }, [enabled, keyHash, qc]);

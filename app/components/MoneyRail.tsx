@@ -61,6 +61,7 @@ import { useQueries, useQueryClient } from "@tanstack/react-query";
 
 import { chatTabName, openChatTab } from "@/lib/chatPopout";
 import { useActiveAccounts } from "@/hooks/useAccounts";
+import { useMinWidth } from "@/hooks/useMinWidth";
 import { useRailSettings } from "@/hooks/useRailSettings";
 import { relay, type OFChatItem } from "@/lib/relay";
 import { proxyImage } from "@/lib/mediaUrl";
@@ -147,6 +148,20 @@ export function clampToViewport(x: number, y: number, panelH: number): { x: numb
   };
 }
 
+function clampDockToViewport(cur: DockState, panelH: number): DockState {
+  if (cur.x == null || cur.y == null) return cur;
+  // clampToViewport works in top-space, so a bottom-anchored offset has
+  // to be converted in and back out — clamping it directly would treat a
+  // distance-from-bottom as a distance-from-top.
+  const top = cur.anchor === "bottom" ? window.innerHeight - cur.y - panelH : cur.y;
+  const c = clampToViewport(cur.x, top, panelH);
+  const y = cur.anchor === "bottom"
+    ? Math.max(0, window.innerHeight - (c.y + panelH))
+    : c.y;
+  if (c.x === cur.x && y === cur.y) return cur;
+  return { ...cur, x: c.x, y };
+}
+
 interface MergedItem {
   n: NotificationItem;
   accountId: string;
@@ -182,7 +197,7 @@ export function lastOutboundOf(
   // limit=1, but don't depend on that — take the highest id.
   //
   // The id stays the exact key text. `Number(id)` rounded every Fansly
-  // snowflake (900605852249276416 -> ...400), and the rounded value was then
+  // snowflake (951605852249276416 -> ...400), and the rounded value was then
   // `===`-compared against the wire's string id below — a comparison that is
   // false for BOTH reasons at once, so `byBot` never fired on Fansly and the
   // rail could not tell a bot's reply from a chatter's.
@@ -342,7 +357,8 @@ export function MoneyRailRestoreButton() {
 export function MoneyRail() {
   const surface = surfaceOf(usePathname());
   const { settings, commit } = useRailSettings();
-  if (!settings || !railVisibleOn(settings, surface)) return null;
+  const isMdUp = useMinWidth(768);
+  if (!isMdUp || !settings || !railVisibleOn(settings, surface)) return null;
   return <MoneyRailPanel surface={surface} settings={settings} onSettingsChange={commit} />;
 }
 
@@ -373,7 +389,10 @@ function MoneyRailPanel({
   // Timestamp of the newest money row the user has actually had on screen.
   const [seenTs, setSeenTs] = useState(0);
   useEffect(() => {
-    setDock(readDock(surface));
+    const saved = readDock(surface);
+    const clamped = clampDockToViewport(saved, panelRef.current?.offsetHeight ?? ROW_H);
+    setDock(clamped);
+    if (clamped !== saved) writeDock(surface, clamped);
     setSnapshot(readMoneySnapshot());
     // First-ever use: nothing that predates the rail counts as "new" — a
     // fresh install greeting the user with "50 new" is noise, not signal.
@@ -487,18 +506,8 @@ function MoneyRailPanel({
     const onResize = () => {
       setViewportH(window.innerHeight);
       setDock((cur) => {
-        if (cur.x == null || cur.y == null) return cur;
-        const h = panelRef.current?.offsetHeight ?? ROW_H;
-        // clampToViewport works in top-space, so a bottom-anchored offset has
-        // to be converted in and back out — clamping it directly would treat a
-        // distance-from-bottom as a distance-from-top.
-        const top = cur.anchor === "bottom" ? window.innerHeight - cur.y - h : cur.y;
-        const c = clampToViewport(cur.x, top, h);
-        const y = cur.anchor === "bottom"
-          ? Math.max(0, window.innerHeight - (c.y + h))
-          : c.y;
-        if (c.x === cur.x && y === cur.y) return cur;
-        const next = { ...cur, x: c.x, y };
+        const next = clampDockToViewport(cur, panelRef.current?.offsetHeight ?? ROW_H);
+        if (next === cur) return cur;
         writeDock(surface, next);
         return next;
       });
@@ -547,7 +556,8 @@ function MoneyRailPanel({
   const listQueries = useQueries({
     queries: queryDefs.map(({ aid, type }) => ({
       queryKey: ["notif-list", aid, type] as const,
-      queryFn: async () => parseList(await relay.get(notifPath(type), { accountId: aid })),
+      queryFn: async () =>
+        parseList(await relay.get(notifPath(type), { accountId: aid, priority: "background" })),
       enabled: mounted,
       staleTime: 30_000,
       refetchOnWindowFocus: false,

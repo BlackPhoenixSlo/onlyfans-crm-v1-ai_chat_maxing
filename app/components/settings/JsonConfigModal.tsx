@@ -130,7 +130,14 @@ function JsonConfigModal({
   const save = useMutation({
     mutationFn: (config: unknown) =>
       relay.put(path, { account_id: accountId, config }),
-    onSuccess: () => {
+    onSuccess: (resp) => {
+      // The Tip Reward form spreads its cached config into a whole-blob PUT; a save
+      // before the refetch lands must not revert what was just written here.
+      const saved = (resp as { config?: unknown } | undefined)?.config;
+      if (surface === "tip-reward-config" && saved) {
+        qc.setQueryData<{ config?: unknown }>(queryKey(accountId), (old) =>
+          old ? { ...old, config: saved } : old);
+      }
       qc.invalidateQueries({ queryKey: queryKey(accountId) });
       // The account-config surface carries the VOICE column, and the seller payload
       // is derived from it server-side — same coupling as useSaveAccountConfig.

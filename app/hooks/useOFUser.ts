@@ -5,16 +5,20 @@
  * block that holds the live spend breakdown + subscription state. Powers
  * the FanDrawer's stats grid (matches what the desktop app shows).
  *
- * 5-minute staleTime, NO refetch-on-mount, focus refetch kept. Every drawer
- * or actions-menu open used to spend a live OF /users/{id} on the USER lane —
- * the lane reserved for what a click is actually waiting on — for data that
- * barely moves. The freshness that matters here is PUSHED, not polled: inbound
- * money invalidates this key through `invalidateFanRevenue`
- * ([useInboxRealtime.ts]) and the restrict toggle invalidates it directly
- * ([ChatActionsMenu.tsx]). Window focus is the cheap catch-all for a fan
- * changed somewhere else entirely. (Before that it was 3 days, which pinned a
- * stale nickname/note long after OF had changed; 30s + refetch-on-mount fixed
- * the staleness by paying the lane cost on every open.)
+ * 5-minute staleTime, refetch-on-mount ONLY when the cached entry is a slim
+ * identity stub (`isSlimOFUser`), focus refetch kept. Full cached profiles skip
+ * mount refetch because every drawer or actions-menu open used to spend a live
+ * OF /users/{id} on the USER lane — the lane reserved for what a click is
+ * actually waiting on — for data that barely moves. Slim stubs written into the
+ * same `["of-user", aid, fid]` key by `enrichWithUsers`, `GroupPane`,
+ * `NotificationToaster`, or `useFan` carry `_slim: true` so the first full
+ * drawer open upgrades them to `/users/{id}`. The freshness that matters here
+ * is PUSHED, not polled: inbound money invalidates this key through
+ * `invalidateFanRevenue` ([useInboxRealtime.ts]) and the restrict toggle
+ * invalidates it directly ([ChatActionsMenu.tsx]). Window focus is the cheap
+ * catch-all for a fan changed somewhere else entirely. (Before that it was 3
+ * days, which pinned a stale nickname/note long after OF had changed; 30s +
+ * refetch-on-mount fixed the staleness by paying the lane cost on every open.)
  *
  * The one consumer that needs more than this is FanDrawer's EDITABLE
  * nickname/note pair: a stale prefill can be typed over and saved, silently
@@ -32,6 +36,7 @@
 import { useQuery } from "@tanstack/react-query";
 
 import { relay } from "@/lib/relay";
+import { markNextRefresh, takeNextRefresh } from "@/lib/refreshBypass";
 import { type FanId } from "@/lib/fanId";
 
 /** How long a cached read is trusted. Exported because FanDrawer's pre-edit
@@ -93,12 +98,38 @@ export interface OFUser {
   [k: string]: unknown;
 }
 
-export function useOFUser(accountId: string, fanId: FanId) {
+/** True when a cached `["of-user", aid, fid]` entry only holds a slim identity
+ *  stub (from `enrichWithUsers` or `NotificationToaster`) rather than a full
+ *  `/api/of/v2/users/{id}` response. */
+export function isSlimOFUser(u: unknown): boolean {
+  if (!u || typeof u !== "object") return true;
+  const o = u as Record<string, unknown>;
+  if (o._slim) return true;
+  return !(
+    "subscribedOnData" in o ||
+    "listsStates" in o ||
+    "isRestricted" in o ||
+    "displayName" in o ||
+    "notice" in o
+  );
+}
+
+export function useOFUser(accountId: string, fanId: FanId | null) {
   return useQuery<OFUser>({
     queryKey: ["of-user", accountId, fanId],
-    enabled: !!accountId && !!fanId,
-    queryFn: () =>
-      relay.get<OFUser>(`/api/of/v2/users/${fanId}`, { accountId }),
+    enabled: !!accountId && fanId != null,
+    queryFn: async () => {
+      const key = `of-user:${accountId}:${fanId}`;
+      const bypass = takeNextRefresh(key);
+      try {
+        return await (bypass
+          ? relay.get<OFUser>(`/api/of/v2/users/${fanId}`, { accountId }, undefined, { refresh: true })
+          : relay.get<OFUser>(`/api/of/v2/users/${fanId}`, { accountId }));
+      } catch (e) {
+        if (bypass) markNextRefresh(key);
+        throw e;
+      }
+    },
     // Policy + its invalidation sources are documented in the header above.
     // Also persisted across reloads ([providers.tsx] PERSIST_PREFIXES
     // "of-user"), so the 5 minutes survive a refresh.
@@ -110,6 +141,6 @@ export function useOFUser(accountId: string, fanId: FanId) {
     // nickname/note — is handled at the edit site, not here.
     staleTime: OF_USER_STALE_MS,
     refetchOnWindowFocus: true,
-    refetchOnMount: false,
+    refetchOnMount: (query) => (isSlimOFUser(query.state.data) ? "always" : false),
   });
 }

@@ -45,11 +45,11 @@ const GATE_WHY: Record<string, string> = {
   stale: "His last message is too old for a live ask. Parked, not deleted.",
   declined: "He turned an offer down. The chat keeps going; no new price follows a 'no'.",
   tapped:
-    "He ignored the last ask, so the ladder tapped out. It decays — he isn't retired forever.",
+    "He said no to the last ask. It wears off within a day — he isn't retired forever.",
   hard_stop:
     "He threatened a chargeback or told the account to stop. Only an operator clearing skip_list brings him back.",
   offers_paused:
-    "He said he's broke. Countering that with a cheaper offer is the one thing we never do — but if HE initiates a buy, it's honoured.",
+    "He disputed a charge or said stop. No offers for 12 hours — but if HE asks for content, it's honoured.",
   no_inbound: "He hasn't said anything yet.",
   rung_gap: "The last ask was seconds ago. No second price stacks on top of it.",
   near_bedtime:

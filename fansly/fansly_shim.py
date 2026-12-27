@@ -33,9 +33,10 @@ from collections.abc import Set as AbstractSet
 import logging
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import requests
+if TYPE_CHECKING:
+    import requests
 
 from fansly_client import MEDIA_BASE, FanslyAPIError, FanslyClient
 from fansly_vault import VaultMixin
@@ -389,6 +390,7 @@ def _klipy_resolve_via_api(page_url: str) -> str | None:
     slug = page_url.rstrip("/").rsplit("/", 1)[-1]
     if not slug:
         return None
+    import requests
     try:
         resp = requests.get(f"https://api.klipy.com/api/v1/gifs/{slug}",
                             timeout=_KLIPY_API_TIMEOUT_S)
@@ -1585,6 +1587,7 @@ class FanslyShimClient(VaultMixin, FanslyClient):
         PUT authenticates by URL, so a worker needs nothing off the client
         session except its proxy settings. Also the seam the offline tests stub
         instead of `self.http.put`."""
+        import requests
         sess = requests.Session()
         if getattr(self.http, "proxies", None):
             sess.proxies.update(self.http.proxies)
@@ -2566,6 +2569,7 @@ class FanslyShimClient(VaultMixin, FanslyClient):
             cached = getattr(self, "_purchase_cache", None)
             if cached and (time.time() - cached[0]) < _PURCHASE_TTL_S:
                 return cached[1]
+            import requests
             try:
                 rows = self._notification_rows()
             except (FanslyAPIError, requests.RequestException):

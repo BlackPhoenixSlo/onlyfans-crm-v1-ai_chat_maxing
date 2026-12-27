@@ -27,7 +27,7 @@ EXHAUSTED_FOR_FAN = "exhausted_for_fan"  # he already owns/has seen all of it
 # only act on them once they are named: `no_media_of_kind` means describe (or
 # shoot) some videos, `no_solo_media` means every match has company in frame.
 NO_MEDIA_OF_KIND = "no_media_of_kind"    # he named photo/video; none of that kind fits
-NO_SOLO_MEDIA = "no_solo_media"          # everything that fits has company in frame
+NO_SOLO_MEDIA = "no_solo_media"          # all that fits has company in frame / is unsendable
 INSUFFICIENT_QUANTITY = "insufficient_quantity"  # fewer than asked for
 NO_MATCH = "no_match"                    # the matcher found nothing that fits
 CUSTOM_REQUEST = "custom_request"        # he wants something that would be FILMED

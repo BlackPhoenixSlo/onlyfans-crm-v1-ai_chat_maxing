@@ -79,6 +79,16 @@ async def get_session() -> AsyncIterator[AsyncSession]:
             raise
 
 
+def _set_sqlite_pragmas(dbapi_conn, _connection_record) -> None:
+    cur = dbapi_conn.cursor()
+    cur.execute("PRAGMA journal_mode=WAL")
+    cur.execute("PRAGMA synchronous=NORMAL")
+    cur.execute("PRAGMA foreign_keys=ON")
+    cur.execute("PRAGMA cache_size=-64000")   # 64 MiB
+    cur.execute("PRAGMA busy_timeout=30000")  # 30 s — concurrent writers
+    cur.close()
+
+
 async def init_db() -> None:
     """Apply migrations + set SQLite pragmas. Called from the FastAPI
     startup hook. Idempotent.
@@ -103,82 +113,84 @@ async def init_db() -> None:
     if _is_sqlite:
         from sqlalchemy import event
 
-        @event.listens_for(engine.sync_engine, "connect")
-        def _set_sqlite_pragmas(dbapi_conn, _connection_record):
-            cur = dbapi_conn.cursor()
-            cur.execute("PRAGMA journal_mode=WAL")
-            cur.execute("PRAGMA synchronous=NORMAL")
-            cur.execute("PRAGMA foreign_keys=ON")
-            cur.execute("PRAGMA cache_size=-64000")   # 64 MiB
-            cur.execute("PRAGMA busy_timeout=30000")  # 30 s — concurrent writers
-            cur.close()
+        if not event.contains(engine.sync_engine, "connect", _set_sqlite_pragmas):
+            event.listen(engine.sync_engine, "connect", _set_sqlite_pragmas)
 
-    # Detect whether the DB has ever been initialized + create-if-missing.
-    # We intentionally do NOT run `alembic upgrade head` here — Alembic in
-    # 1.13.3 has a behavioral quirk with our env.py on Python 3.13 where
-    # re-entering the upgrade flow on an already-current DB loops in the
-    # migration-context logger. Since phase A has exactly one migration
-    # (the initial schema), there's nothing to upgrade once the DB exists.
-    # When we add a second migration in phase D, this function gets a
-    # version-comparison branch that calls `command.upgrade(...)` only
-    # when the on-disk revision != head.
     from sqlalchemy import create_engine, inspect, text
+    from sqlalchemy.schema import CreateIndex
+    import logging as _logging
 
+    _log = _logging.getLogger("of-relay.engine")
     sync_url = DATABASE_URL.replace("+aiosqlite", "").replace("+asyncpg", "")
+    sync_is_sqlite = sync_url.startswith("sqlite")
     sync_engine = create_engine(sync_url)
     try:
-        # PRAGMAs the async engine sets per-connection (above) need to also
-        # land on the sync_engine we use here for create_all() / stamp, so
-        # the DB file gets WAL mode set at creation time (persistent on disk).
-        if _is_sqlite:
+        if sync_is_sqlite:
+            existing_tables: set[str] = set()
+            existing_indexes: dict[str, set[str]] = {}
             with sync_engine.connect() as conn:
-                conn.exec_driver_sql("PRAGMA journal_mode=WAL")
+                mode = conn.exec_driver_sql("PRAGMA journal_mode").scalar()
+                if str(mode or "").lower() != "wal":
+                    conn.exec_driver_sql("PRAGMA journal_mode=WAL")
                 conn.exec_driver_sql("PRAGMA synchronous=NORMAL")
                 conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+                for obj_type, name, tbl_name in conn.exec_driver_sql(
+                    "SELECT type, name, tbl_name FROM sqlite_master "
+                    "WHERE type IN ('table', 'index')"
+                ).all():
+                    if obj_type == "table":
+                        existing_tables.add(name)
+                    elif obj_type == "index" and tbl_name:
+                        existing_indexes.setdefault(tbl_name, set()).add(name)
                 conn.commit()
 
-        inspector = inspect(sync_engine)
-        has_alembic = "alembic_version" in inspector.get_table_names()
+            has_alembic = "alembic_version" in existing_tables
+            from .models import Base
 
-        if not has_alembic:
-            from .models import Base
-            Base.metadata.create_all(bind=sync_engine)
-            with sync_engine.begin() as conn:
-                conn.execute(text(
-                    "CREATE TABLE IF NOT EXISTS alembic_version "
-                    "(version_num VARCHAR(32) PRIMARY KEY)"
-                ))
-                conn.execute(text("DELETE FROM alembic_version"))
-                conn.execute(text(
-                    "INSERT INTO alembic_version (version_num) VALUES ('0001_initial')"
-                ))
-        else:
-            # Cheap idempotent catch-up for additive schema changes: any new
-            # tables defined in models.py that aren't in the DB yet get
-            # created. Full Alembic upgrade lands in phase D — until then
-            # this covers the saved_replies / future additive cases without
-            # making the user wipe their DB.
-            from .models import Base
-            Base.metadata.create_all(bind=sync_engine)
-            # Additive-column catch-up. `create_all()` doesn't ALTER existing
-            # tables, so columns added to a model after the table existed
-            # would cause SELECTs to 500 ("no such column"). Walk the model
-            # metadata against the live DB and ALTER TABLE for missing cols.
-            # Only safe for ADDITIVE changes with a default / nullable spec
-            # — destructive ALTERs still need Alembic.
-            inspector = inspect(sync_engine)
-            for table_name, table_obj in Base.metadata.tables.items():
-                if table_name not in inspector.get_table_names():
-                    continue
-                live_cols = {c["name"] for c in inspector.get_columns(table_name)}
+            if not has_alembic:
+                Base.metadata.create_all(bind=sync_engine)
                 with sync_engine.begin() as conn:
+                    conn.execute(text(
+                        "CREATE TABLE IF NOT EXISTS alembic_version "
+                        "(version_num VARCHAR(32) PRIMARY KEY)"
+                    ))
+                    conn.execute(text("DELETE FROM alembic_version"))
+                    conn.execute(text(
+                        "INSERT INTO alembic_version (version_num) VALUES ('0001_initial')"
+                    ))
+            else:
+                missing_tables = [
+                    table_obj
+                    for table_name, table_obj in Base.metadata.tables.items()
+                    if table_name not in existing_tables
+                ]
+                if missing_tables:
+                    Base.metadata.create_all(bind=sync_engine, tables=missing_tables)
+                    for table_obj in missing_tables:
+                        existing_tables.add(table_obj.name)
+                        idx_set = existing_indexes.setdefault(table_obj.name, set())
+                        for ix in table_obj.indexes:
+                            if ix.name:
+                                idx_set.add(ix.name)
+
+                cols_by_table: dict[str, set[str]] = {}
+                with sync_engine.connect() as conn:
+                    for tbl_name, col_name in conn.exec_driver_sql(
+                        "SELECT m.name, p.name "
+                        "FROM sqlite_master AS m "
+                        "JOIN pragma_table_info(m.name) AS p "
+                        "WHERE m.type = 'table'"
+                    ).all():
+                        cols_by_table.setdefault(tbl_name, set()).add(col_name)
+
+                alter_stmts: list[str] = []
+                for table_name, table_obj in Base.metadata.tables.items():
+                    live_cols = cols_by_table.get(table_name)
+                    if live_cols is None:
+                        continue
                     for col in table_obj.columns:
                         if col.name in live_cols:
                             continue
-                        # Build a minimal ADD COLUMN clause. Only NULLABLE
-                        # columns or columns with a server_default are safe
-                        # to add online without a default value; skip
-                        # anything that would require a non-null backfill.
                         if not col.nullable and col.server_default is None:
                             continue
                         col_type = col.type.compile(dialect=sync_engine.dialect)
@@ -189,85 +201,135 @@ async def init_db() -> None:
                             if sd_text is not None:
                                 default_clause = f" DEFAULT {sd_text}"
                         null_clause = "" if col.nullable else " NOT NULL"
-                        conn.execute(text(
+                        alter_stmts.append(
                             f"ALTER TABLE {table_name} "
                             f"ADD COLUMN {col.name} {col_type}{default_clause}{null_clause}"
-                        ))
-
-            # Additive-INDEX catch-up. `create_all()` adds indexes for
-            # newly-created tables but does NOT retroactively add new
-            # indexes declared in `__table_args__` on tables that
-            # already existed (verified behavior on SQLAlchemy 2.0.x —
-            # `create_all` skips the table entirely when present). So
-            # we walk every model-side Index and CREATE IF NOT EXISTS
-            # via raw SQL using the dialect compiler. Without this, the
-            # chatter→employee resolver's race-safety (which depends on
-            # the partial unique index uq_employees_chatter_owner)
-            # silently degrades on boxes that came up via init_db()
-            # before the index was declared.
-            from sqlalchemy.schema import CreateIndex
-            import logging as _logging
-            _log = _logging.getLogger("of-relay.engine")
-            inspector = inspect(sync_engine)
-            for table_name, table_obj in Base.metadata.tables.items():
-                if table_name not in inspector.get_table_names():
-                    continue
-                live_index_names = {ix["name"] for ix in inspector.get_indexes(table_name)}
-                for ix in table_obj.indexes:
-                    if ix.name in live_index_names:
-                        continue
-                    try:
-                        with sync_engine.begin() as conn:
-                            # CreateIndex emits the dialect-correct DDL
-                            # including partial-index WHERE clauses (we
-                            # use these for uq_employees_chatter_owner).
-                            conn.execute(CreateIndex(ix, if_not_exists=True))
-                        _log.info("created missing index %s on %s", ix.name, table_name)
-                    except Exception:
-                        _log.exception(
-                            "failed to create missing index %s on %s",
-                            ix.name, table_name,
                         )
-
-            # One-way DATA catch-up (07-23 decline policy): nothing writes
-            # ladder status 'stopped' or skip_list('ladder_stop') anymore — a
-            # hard decline now takes a 72h offers-pause + a make_right apology.
-            # Convert the bot-era rows to the new shape so the fans they
-            # silenced re-open under the same policy. Idempotent: once no
-            # 'stopped'/'ladder_stop' rows remain this is a no-op forever (an
-            # operator hand-writing either state afterwards is honoured by the
-            # readers, but boot converts it — permanent stops belong in
-            # manual_restrict). SQLite-dialect SQL (datetime modifier), hence
-            # the gate. Ran on prod 2026-07-23 — DELETE this block once every
-            # box has booted the new code (it earns nothing after that).
-            if _is_sqlite:
-                try:
+                if alter_stmts:
                     with sync_engine.begin() as conn:
-                        r1 = conn.execute(text(
-                            "UPDATE ladder_state SET status='idle', "
-                            "offers_paused_until=datetime(COALESCE(updated_at, "
-                            "CURRENT_TIMESTAMP), '+72 hours') WHERE status='stopped'"))
-                        r2 = conn.execute(text(
-                            "DELETE FROM skip_list WHERE reason='ladder_stop'"))
-                        if r1.rowcount or r2.rowcount:
-                            _log.info("decline-policy catch-up: %s stopped ladders "
-                                      "reopened (72h pause), %s ladder_stop skip rows "
-                                      "cleared", r1.rowcount, r2.rowcount)
+                        for stmt in alter_stmts:
+                            conn.execute(text(stmt))
+
+                # Additive-INDEX catch-up (create_all skips existing tables; protects uq_employees_chatter_owner).
+                for table_name, table_obj in Base.metadata.tables.items():
+                    if table_name not in existing_tables:
+                        continue
+                    live_index_names = existing_indexes.get(table_name, set())
+                    for ix in table_obj.indexes:
+                        if ix.name in live_index_names:
+                            continue
+                        try:
+                            with sync_engine.begin() as conn:
+                                conn.execute(CreateIndex(ix, if_not_exists=True))
+                            _log.info("created missing index %s on %s", ix.name, table_name)
+                        except Exception:
+                            _log.exception(
+                                "failed to create missing index %s on %s",
+                                ix.name, table_name,
+                            )
+
+                # One-way decline-policy catch-up (ran on prod 2026-07-23 — delete once every box has booted); read-check first so warm boots take no write lock.
+                try:
+                    with sync_engine.connect() as conn:
+                        row = conn.execute(text(
+                            "SELECT EXISTS(SELECT 1 FROM ladder_state WHERE status='stopped'), "
+                            "EXISTS(SELECT 1 FROM skip_list WHERE reason='ladder_stop')"
+                        )).first()
+                    has_stopped = bool(row and row[0])
+                    has_skip = bool(row and row[1])
+                    if has_stopped or has_skip:
+                        with sync_engine.begin() as conn:
+                            r1_cnt = 0
+                            r2_cnt = 0
+                            if has_stopped:
+                                r1_cnt = conn.execute(text(
+                                    "UPDATE ladder_state SET status='idle', "
+                                    "offers_paused_until=datetime(COALESCE(updated_at, "
+                                    "CURRENT_TIMESTAMP), '+12 hours') WHERE status='stopped'"
+                                )).rowcount or 0
+                            if has_skip:
+                                r2_cnt = conn.execute(text(
+                                    "DELETE FROM skip_list WHERE reason='ladder_stop'"
+                                )).rowcount or 0
+                            if r1_cnt or r2_cnt:
+                                _log.info(
+                                    "decline-policy catch-up: %s stopped ladders "
+                                    "reopened (12h pause), %s ladder_stop skip rows cleared",
+                                    r1_cnt, r2_cnt,
+                                )
                 except Exception:
                     _log.exception("decline-policy data catch-up failed")
+        else:
+            inspector = inspect(sync_engine)
+            existing_tables = set(inspector.get_table_names())
+            has_alembic = "alembic_version" in existing_tables
+            from .models import Base
 
-            # The creator-clock timezone catch-up (07-25 audit) used to live here as
-            # a table of (account_id, wrong value, correct IANA zone) driving seven
-            # guarded UPDATEs. It has moved to service/seed_creator_clock_fix.sql —
-            # apply it once per box.
-            #
-            # It could not stay: deploy-fastt.sh scrubs creator account ids out of
-            # every synced file, AND Flow B rsyncs that same scrubbed tree to the
-            # VPS, so a scrub does not merely redact what gets published — it
-            # rewrites the source production runs. Scrubbed, the table read
-            # ("ACCOUNT_ID", None, "Europe/Ljubljana"), matched no account, and the
-            # fix silently never applied while the leak scan reported all clear.
-            # Real account ids and synced source are mutually exclusive; data that
-            # is keyed by them belongs in data, not in code.
+            if not has_alembic:
+                Base.metadata.create_all(bind=sync_engine)
+                with sync_engine.begin() as conn:
+                    conn.execute(text(
+                        "CREATE TABLE IF NOT EXISTS alembic_version "
+                        "(version_num VARCHAR(32) PRIMARY KEY)"
+                    ))
+                    conn.execute(text("DELETE FROM alembic_version"))
+                    conn.execute(text(
+                        "INSERT INTO alembic_version (version_num) VALUES ('0001_initial')"
+                    ))
+            else:
+                missing_tables = [
+                    table_obj
+                    for table_name, table_obj in Base.metadata.tables.items()
+                    if table_name not in existing_tables
+                ]
+                if missing_tables:
+                    Base.metadata.create_all(bind=sync_engine, tables=missing_tables)
+                    inspector = inspect(sync_engine)
+                    existing_tables = set(inspector.get_table_names())
+
+                for table_name, table_obj in Base.metadata.tables.items():
+                    if table_name not in existing_tables:
+                        continue
+                    live_cols = {c["name"] for c in inspector.get_columns(table_name)}
+                    alter_stmts = []
+                    for col in table_obj.columns:
+                        if col.name in live_cols:
+                            continue
+                        if not col.nullable and col.server_default is None:
+                            continue
+                        col_type = col.type.compile(dialect=sync_engine.dialect)
+                        default_clause = ""
+                        if col.server_default is not None:
+                            sd = col.server_default
+                            sd_text = getattr(sd, "arg", None)
+                            if sd_text is not None:
+                                default_clause = f" DEFAULT {sd_text}"
+                        null_clause = "" if col.nullable else " NOT NULL"
+                        alter_stmts.append(
+                            f"ALTER TABLE {table_name} "
+                            f"ADD COLUMN {col.name} {col_type}{default_clause}{null_clause}"
+                        )
+                    if alter_stmts:
+                        with sync_engine.begin() as conn:
+                            for stmt in alter_stmts:
+                                conn.execute(text(stmt))
+
+                # Additive-INDEX catch-up (create_all skips existing tables; protects uq_employees_chatter_owner).
+                for table_name, table_obj in Base.metadata.tables.items():
+                    if table_name not in existing_tables:
+                        continue
+                    live_index_names = {ix["name"] for ix in inspector.get_indexes(table_name)}
+                    for ix in table_obj.indexes:
+                        if ix.name in live_index_names:
+                            continue
+                        try:
+                            with sync_engine.begin() as conn:
+                                conn.execute(CreateIndex(ix, if_not_exists=True))
+                            _log.info("created missing index %s on %s", ix.name, table_name)
+                        except Exception:
+                            _log.exception(
+                                "failed to create missing index %s on %s",
+                                ix.name, table_name,
+                            )
     finally:
         sync_engine.dispose()

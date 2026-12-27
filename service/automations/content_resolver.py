@@ -266,7 +266,7 @@ async def _described_pool(account_id: str, seen: set[int],
     return out
 
 async def solo_only(account_id: str, media_ids: list[int]) -> list[int]:
-    """Drop anything with someone else in it — or a photo with nobody in it.
+    """Drop anything with someone else in it, or that may never be sent.
 
     🚨 Operator ruling 2026-08-11, marked "very important": unless he asked for
     company, she is ALONE in what he gets. A fan who asked for her and was sent
@@ -285,11 +285,11 @@ async def solo_only(account_id: str, media_ids: list[int]) -> list[int]:
     filter turns the whole lane silent. That is the same mistake `_rank_by_tier`
     documents, and it cost this file 8 red tests an hour apart.
 
+      * never sendable     → DROPPED (`_vault_pool._denied`, e.g. a photo of
+        nobody). Re-read live here: the pool is cached, and a row re-described
+        inside that window must not reach a send or pass the paid-send audit.
       * confirmed company  → DROPPED. This is the rule, and it is absolute.
       * confirmed solo     → first.
-      * a photo of nobody  → DROPPED. `people_count: 0` is the agency's own cards
-        ("Upsell 1 / TARGET PRICE $25+"), receipts and promo art; three of those
-        went to a fan as a $10 set. PHOTOS ONLY: a real clip can open on black.
       * never asked        → kept, behind the confirmed. Composition consumes
         this order, so an unknown is only reached once the certain ones are out.
 
@@ -300,17 +300,19 @@ async def solo_only(account_id: str, media_ids: list[int]) -> list[int]:
         return []
     async with get_session() as s:
         rows = (await s.execute(
-            select(VaultItem.media_id, VaultItem.kind, VaultItem.ai_fields_json).where(
+            select(VaultItem.media_id, VaultItem.kind, VaultItem.ai_fields_json,
+                   VaultItem.removed_at).where(
                 VaultItem.account_id == str(account_id),
                 VaultItem.media_id.in_(media_ids))
         )).all()
-    fields = {int(m): (load_json(blob, {}) or {}) for m, _, blob in rows}
-    photos = {int(m) for m, kind, _ in rows if kind == "photo"}
+    fields = {int(m): (load_json(blob, {}) or {}) for m, _, blob, _ in rows}
+    denied = {int(m) for m, kind, _, gone in rows
+              if _vault_pool._denied(kind, fields[int(m)], gone is not None)}
     solo, unknown = [], []
     for mid in media_ids:
-        f = fields.get(mid, {})
-        if mid in photos and f.get("people_count") == 0:
+        if mid in denied:
             continue
+        f = fields.get(mid, {})
         if vault_scripts.is_solo(f):
             solo.append(mid)
         elif not vault_scripts.solo_known(f):
@@ -722,7 +724,8 @@ async def resolve(account_id: str, fan_id: int, *, count: int,
         pool = [(mid, t) for mid, t in pool if mid in keep]
         trusted_ids &= keep
         if not pool:
-            # Every match has someone else in frame. A shelf problem, not a fan
+            # Every match has someone else in frame (or was found unsendable since
+            # the pool was cached). A shelf problem, not a fan
             # who has run out — and `_alternatives` re-applies SOLO, so the
             # consolation draw can never leak the company media we just refused.
             return _empty(contract, NO_SOLO_MEDIA,

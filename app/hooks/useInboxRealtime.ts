@@ -26,7 +26,9 @@ import { useEffect, useMemo, useRef } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 
 import { eventBus, type EventEnvelope } from "@/lib/events";
+import { useScope } from "@/contexts/ScopeContext";
 import { useActiveAccounts } from "@/hooks/useAccounts";
+import { triggerChatHeadCatchUp } from "@/hooks/useChatList";
 import {
   useRosterCountActions,
   rosterPriorFromRow,
@@ -224,8 +226,10 @@ export function insertByCreatedAt(list: OFMessage[], row: OFMessage): OFMessage[
     : [...list.slice(0, i), row, ...list.slice(i)];
 }
 
-export function useInboxRealtime() {
+export function useInboxRealtime({ roster = true }: { roster?: boolean } = {}) {
   const qc = useQueryClient();
+  const rosterRef = useRef(roster);
+  rosterRef.current = roster;
 
   // Accounts the current principal actually owns/has a session for. The
   // SSE `all` scope can carry events for models outside this principal —
@@ -250,6 +254,19 @@ export function useInboxRealtime() {
   refreshOneRef.current = refreshOne;
   const patchLocalRef = useRef(patchLocal);
   patchLocalRef.current = patchLocal;
+
+  let eventScope: string | null = null;
+  try {
+    eventScope = useScope().eventScope;
+  } catch {
+    eventScope = null;
+  }
+  const prevEventScopeRef = useRef<string | null>(eventScope);
+  const scopeSwitchRef = useRef(false);
+  if (prevEventScopeRef.current !== null && eventScope !== null && prevEventScopeRef.current !== eventScope) {
+    scopeSwitchRef.current = true;
+  }
+  prevEventScopeRef.current = eventScope;
 
   useEffect(() => {
     const offMsg = eventBus.on("api2_chat_message", (env: EventEnvelope) => {
@@ -296,7 +313,7 @@ export function useInboxRealtime() {
       // the guard above lets events through for LIST patching, but a roster patch
       // for a foreign/unknown account is wasted and could hit the pre-auth cache.
       // (rosterDeltaForEvent re-checks staleness itself, so no `isStale` guard here.)
-      if (owned) {
+      if (rosterRef.current && owned) {
         if (!priorRow) {
           void refreshOneRef.current(accountId);
         } else {
@@ -312,6 +329,7 @@ export function useInboxRealtime() {
       if (isOutbound) {
         void qc.invalidateQueries({ queryKey: scheduledSendsKey(accountId, fanId) });
       }
+      void qc.invalidateQueries({ queryKey: ["ai-status", accountId, fanId] });
 
       const candidate: OFMessage = {
         id: msg.id,
@@ -458,7 +476,57 @@ export function useInboxRealtime() {
       // (our is_paid stamp already flips it via the DB seed, but an already-
       // open thread renders off the OF `["messages"]` cache, not the seed).
       void qc.invalidateQueries({ queryKey: ["messages", accountId, fanId] });
+      void qc.invalidateQueries({ queryKey: ["ai-status", accountId, fanId] });
+      void qc.invalidateQueries({ queryKey: ["ai-chatter", "sessions", accountId] });
     });
+
+    // Catch up active chat/inbox caches after a real SSE drop -> reconnect so
+    // any messages or status changes missed during the outage land immediately.
+    // Jittered (0-5s) and rate-limited (at most once per 30s) to avoid thundering
+    // herds across open tabs; uses page-0-only head catch-up for ["chats"] and
+    // skips reconnects caused by setScope().
+    const CATCHUP_JITTER_MS = 5_000;
+    const CATCHUP_COOLDOWN_MS = 30_000;
+    let sawConnected = false;
+    let needsCatchUp = false;
+    let lastCatchUpAt = -Infinity;
+    let catchUpTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearCatchUpTimer = () => {
+      if (catchUpTimer != null) {
+        clearTimeout(catchUpTimer);
+        catchUpTimer = null;
+      }
+    };
+    const offState =
+      typeof eventBus.onStateChange === "function"
+        ? eventBus.onStateChange((connected) => {
+            if (connected) {
+              scopeSwitchRef.current = false;
+              if (needsCatchUp && catchUpTimer == null) {
+                const cooldownWait = Math.max(0, CATCHUP_COOLDOWN_MS - (Date.now() - lastCatchUpAt));
+                const delay = cooldownWait + Math.floor(Math.random() * CATCHUP_JITTER_MS);
+                catchUpTimer = setTimeout(() => {
+                  catchUpTimer = null;
+                  needsCatchUp =
+                    typeof eventBus.isConnected === "function" ? !eventBus.isConnected() : false;
+                  lastCatchUpAt = Date.now();
+                  triggerChatHeadCatchUp();
+                  void qc.invalidateQueries({ queryKey: ["messages"], refetchType: "active" });
+                  void qc.invalidateQueries({ queryKey: ["roster-counts"], refetchType: "active" });
+                  void qc.invalidateQueries({ queryKey: ["scheduled-sends"], refetchType: "active" });
+                  void qc.invalidateQueries({ queryKey: ["ai-status"], refetchType: "active" });
+                  void qc.invalidateQueries({ queryKey: ["ai-chatter", "sessions"], refetchType: "active" });
+                }, delay);
+              }
+              sawConnected = true;
+            } else if (scopeSwitchRef.current) {
+              // Intentional teardown from setScope() — not a transport drop.
+              clearCatchUpTimer();
+            } else if (sawConnected) {
+              needsCatchUp = true;
+            }
+          })
+        : () => {};
 
     // Note: we used to invalidate ["chats"] on every "chat_messages" event,
     // but with useInfiniteQuery that refetches *every* loaded page — after a
@@ -469,6 +537,6 @@ export function useInboxRealtime() {
     // that slipped through near the top. Deep rows keep moving on this handler
     // alone, which is exactly why the poll no longer needs to re-walk them.
 
-    return () => { offMsg(); offTx(); };
+    return () => { offMsg(); offTx(); offState(); clearCatchUpTimer(); };
   }, [qc]);
 }

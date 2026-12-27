@@ -21,6 +21,8 @@ import { lastOutboundOf, replyStateOf } from "@/components/MoneyRail";
 
 const ACCT = "789937824869654528";
 const MSG = "951605852249276416";        // real id; Number() rounds it to ...400
+const OF_ACCT = "ACCOUNT_ID";
+const OF_MSG = 5123456789;
 
 const chat = (over: Record<string, unknown> = {}) => ({
   lastMessage: { id: MSG, fromUser: { id: ACCT }, text: "hi", createdAt: "2026-09-02T12:00:00Z" },
@@ -78,5 +80,11 @@ describe("seen (read receipt ✓✓)", () => {
     // code reported "read" for a message they had not read.
     const st = replyStateOf(chat() as never, { lastReadMessageId: "951605852249276415" } as never, ACCT);
     expect(st?.seen).toBe(false);
+  });
+
+  it("still works for numeric OnlyFans ids", () => {
+    const ofChat = { lastMessage: { id: OF_MSG, fromUser: { id: OF_ACCT }, text: "hi", createdAt: "2026-09-02T12:00:00Z" } };
+    expect(replyStateOf(ofChat as never, { lastReadMessageId: OF_MSG } as never, OF_ACCT)?.seen).toBe(true);
+    expect(replyStateOf(ofChat as never, { lastReadMessageId: OF_MSG - 1 } as never, OF_ACCT)?.seen).toBe(false);
   });
 });

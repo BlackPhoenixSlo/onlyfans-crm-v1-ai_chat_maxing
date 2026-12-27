@@ -265,6 +265,28 @@ async def reconcile_rest_media(
     )
     if not existing:
         return
+    cur_rows = (
+        await s.execute(
+            select(
+                MessageMedia.message_id,
+                MessageMedia.media_id,
+                MessageMedia.type,
+                MessageMedia.width,
+                MessageMedia.height,
+                MessageMedia.thumb_url,
+                MessageMedia.source_url,
+                MessageMedia.duration_ms,
+            ).where(
+                MessageMedia.account_id == account_id,
+                MessageMedia.fan_id == fan_id,
+                MessageMedia.message_id.in_(list(existing)),
+            )
+        )
+    ).all()
+    cur_by_key = {
+        (int(r[0]), int(r[1])): (r[2], r[3], r[4], r[5], r[6], r[7])
+        for r in cur_rows
+    }
     now = datetime.utcnow()
     wrote = False
     for mid, media in by_msg.items():
@@ -275,17 +297,27 @@ async def reconcile_rest_media(
                 continue
             w, h = extract_media_dims(item)
             thumb_url, source_url = media_urls(item)
+            mtype = item.get("type")
+            dur_ms = _media_duration_ms(item)
+            key = (mid, item["id"])
+            cur = cur_by_key.get(key)
+            eff = (mtype, w, h, thumb_url, source_url, dur_ms)
+            if cur is not None:
+                eff = tuple(n if n is not None else c for n, c in zip(eff, cur))
+                if eff == cur:
+                    continue
+            cur_by_key[key] = eff
             ins = sqlite_insert(MessageMedia).values(
                 account_id=account_id,
                 fan_id=fan_id,
                 message_id=mid,
                 media_id=item["id"],
-                type=item.get("type"),
+                type=mtype,
                 width=w,
                 height=h,
                 thumb_url=thumb_url,
                 source_url=source_url,
-                duration_ms=_media_duration_ms(item),
+                duration_ms=dur_ms,
                 updated_at=now,
             )
             stmt = ins.on_conflict_do_update(
@@ -1207,11 +1239,10 @@ def _iso(v: Any) -> datetime | None:
         return None
 
 
-async def reconcile_chats_from_of(
-    account_id: str, of_chats: list[dict], *, raise_on_error: bool = False,
-) -> int:
+async def reconcile_chats_from_of(account_id: str, of_chats: list[dict]) -> int:
     """Reconcile local `chats` from a fresh OF /chats payload — read state +
-    last-message direction. Returns the number of chats touched.
+    last-message direction. Returns the number of chats written (0 when
+    nothing changed or the write failed).
 
     Why this exists: OF's `unreadMessagesCount` is the SOURCE OF TRUTH for read
     state (cleared when a chat is read on OF web OR via our mark-as-read), but
@@ -1222,92 +1253,169 @@ async def reconcile_chats_from_of(
     (NO new OF calls) to pull OF's truth into the tables the roster aggregate reads.
 
     Per chat we:
-      • set `unread_count` = OF's count (unconditional — OF is authoritative), and
+      • set `unread_count` = OF's count whenever it differs from ours (OF is
+        authoritative), and
       • advance the last message + persist its direction MONOTONICALLY, so an
         OF-web reply (which the WS pump skips) flips the chat off the owe-reply
         badge without waiting for the next scrape.
 
     Monotonic-on-message_id makes the last-message advance safe against a
-    concurrent WS write landing a newer inbound mid-reconcile; unread_count is set
-    every time because read state isn't monotonic. Best-effort: own session,
-    swallows errors — a sync hiccup must never break the inbox response it rides on.
+    concurrent WS write landing a newer inbound mid-reconcile; unread_count is not
+    monotonic, so it is overwritten whenever the preflight read differs. Rows that
+    already match are skipped so an unchanged page takes no write lock, except an
+    outbound-last chat whose thread still holds a placeholder: adoption runs
+    under the write lock there.
+    Best-effort: own session, swallows errors — a sync hiccup must never break
+    the inbox response it rides on.
     """
-    from attribution import adopt_thread_placeholders  # local: circular import
+    from attribution import (  # local: circular import
+        _MASS_PLACEHOLDER_BASE, _MASS_PLACEHOLDER_CEIL, adopt_thread_placeholders,
+    )
 
     own = str(account_id)
     touched = 0
     try:
-        async with get_session() as s:
-            for c in of_chats:
-                wu = c.get("withUser") or {}
-                fan_id = wu.get("id")
-                if fan_id is None:
-                    continue
-                unread = int(c.get("unreadMessagesCount") or 0)
-                lm = c.get("lastMessage") or {}
-                lm_id = lm.get("id")
-                from_id = (lm.get("fromUser") or {}).get("id")
+        parsed: list[tuple[int, int, int | None, Any, str, datetime | None]] = []
+        for c in of_chats:
+            wu = c.get("withUser") or {}
+            fan_id = wu.get("id")
+            if fan_id is None:
+                continue
+            unread = int(c.get("unreadMessagesCount") or 0)
+            lm = c.get("lastMessage") or {}
+            lm_id = lm.get("id")
+            from_id = (lm.get("fromUser") or {}).get("id")
+            parsed.append((
+                int(fan_id),
+                unread,
+                int(lm_id) if lm_id is not None else None,
+                from_id,
+                lm.get("text") or "",
+                _iso(lm.get("createdAt")),
+            ))
+        if not parsed:
+            return 0
 
-                # (a) Ensure the last message exists locally WITH its direction so
-                #     the roster's last_message_id→direction join can classify it.
-                #     do_nothing: never clobber a fuller row the WS/scrape wrote.
-                if lm_id is not None and from_id is not None:
-                    direction = "out" if str(from_id) == own else "in"
+        async with get_session() as s:
+            fan_ids = [p[0] for p in parsed]
+            existing_chats = {
+                int(r[0]): (int(r[1] or 0), int(r[2]) if r[2] is not None else None)
+                for r in (await s.execute(
+                    select(Chat.fan_id, Chat.unread_count, Chat.last_message_id).where(
+                        Chat.account_id == own,
+                        Chat.fan_id.in_(fan_ids),
+                    )
+                )).all()
+            }
+            msg_keys = [
+                (fid, lm_id) for fid, _u, lm_id, from_id, _t, _at in parsed
+                if lm_id is not None and from_id is not None
+            ]
+            existing_msgs: set[tuple[int, int]] = set()
+            if msg_keys:
+                existing_msgs = {
+                    (int(r[0]), int(r[1]))
+                    for r in (await s.execute(
+                        select(Message.fan_id, Message.message_id).where(
+                            Message.account_id == own,
+                            tuple_(Message.fan_id, Message.message_id).in_(msg_keys),
+                        )
+                    )).all()
+                }
+
+            for fan_id, unread, lm_id, from_id, text_body, lm_at in parsed:
+                chat_wrote = False
+                cur_chat = existing_chats.get(fan_id)
+                msg_missing = (
+                    lm_id is not None
+                    and from_id is not None
+                    and (fan_id, lm_id) not in existing_msgs
+                )
+                direction = (
+                    ("out" if str(from_id) == own else "in")
+                    if (lm_id is not None and from_id is not None)
+                    else None
+                )
+                need_unread = cur_chat is None or cur_chat[0] != unread
+                need_advance = (
+                    lm_id is not None
+                    and (cur_chat is None or cur_chat[1] is None or cur_chat[1] < lm_id)
+                )
+                # Outbound last message: adoption may run, and it reads then
+                # deletes placeholders, so those reads must happen under the
+                # write lock (a PPV ingest committing a Transaction onto the
+                # stub between them would be orphaned). pysqlite only BEGINs
+                # before DML, so the INSERT OR IGNORE below is the lock-taker.
+                # Threads with no placeholder skip both: 0 write locks.
+                adopt = direction == "out" and (await s.execute(
+                    select(Message.message_id).where(
+                        Message.account_id == own,
+                        Message.fan_id == fan_id,
+                        Message.message_id >= _MASS_PLACEHOLDER_BASE,
+                        Message.message_id < _MASS_PLACEHOLDER_CEIL,
+                    ).limit(1)
+                )).first() is not None
+
+                if msg_missing or adopt:
                     await s.execute(
                         sqlite_insert(Message)
-                        .values(account_id=own, fan_id=int(fan_id),
-                                message_id=int(lm_id), direction=direction,
-                                body=(lm.get("text") or ""),
-                                created_at=_iso(lm.get("createdAt")) or datetime.utcnow())
+                        .values(account_id=own, fan_id=fan_id,
+                                message_id=lm_id, direction=direction,
+                                body=text_body,
+                                created_at=lm_at or datetime.utcnow())
                         .on_conflict_do_nothing(
                             index_elements=["account_id", "fan_id", "message_id"])
                     )
-                    # Fastest place we ever see OF's real id for an un-echoed
-                    # optimistic send: this rides the inbox poll (60-90s) where
-                    # the scrape is hours behind. Folding the stub in here keeps
-                    # the thread from showing the PPV twice for a whole afternoon,
-                    # and keeps the real row from reading as a human send. Gated
-                    # on an OUTBOUND last message so an all-inbound inbox page
-                    # doesn't pay a lookup per chat for something that can only
-                    # ever pair with an outbound row.
-                    if direction == "out":
-                        await adopt_thread_placeholders(
-                            s, account_id=own, fan_id=int(fan_id))
+                    chat_wrote = msg_missing
+                # Fastest place we ever see OF's real id for an un-echoed
+                # optimistic send: this rides the inbox poll (60-90s) where the
+                # scrape is hours behind. Gated on an OUTBOUND last message so
+                # an all-inbound page doesn't pay a lookup per chat for
+                # something that can only ever pair with an outbound row.
+                if adopt:
+                    if await adopt_thread_placeholders(
+                        s, account_id=own, fan_id=fan_id
+                    ):
+                        chat_wrote = True
 
-                # (b) unread_count = OF truth, unconditionally (create row if new).
-                await s.execute(
-                    sqlite_insert(Chat)
-                    .values(account_id=own, fan_id=int(fan_id), unread_count=unread)
-                    .on_conflict_do_update(
-                        index_elements=["account_id", "fan_id"],
-                        set_={"unread_count": unread})
-                )
-
-                # (c) Advance the chat's last message forward-only.
-                if lm_id is not None:
-                    preview = (lm.get("text") or "")[:120]
+                if need_unread:
                     await s.execute(
                         sqlite_insert(Chat)
-                        .values(account_id=own, fan_id=int(fan_id),
-                                last_message_id=int(lm_id),
-                                last_message_at=_iso(lm.get("createdAt")),
+                        .values(account_id=own, fan_id=fan_id, unread_count=unread)
+                        .on_conflict_do_update(
+                            index_elements=["account_id", "fan_id"],
+                            set_={"unread_count": unread})
+                    )
+                    chat_wrote = True
+                # Once this chat writes it holds the lock, so the conditional
+                # upsert is free and catches a last_message_id another writer
+                # moved (e.g. adopted down from the placeholder band) after
+                # the preflight read.
+                if lm_id is not None and (need_advance or chat_wrote):
+                    preview = text_body[:120]
+                    await s.execute(
+                        sqlite_insert(Chat)
+                        .values(account_id=own, fan_id=fan_id,
+                                last_message_id=lm_id,
+                                last_message_at=lm_at,
                                 last_message_preview=preview)
                         .on_conflict_do_update(
                             index_elements=["account_id", "fan_id"],
-                            set_={"last_message_id": int(lm_id),
-                                  "last_message_at": _iso(lm.get("createdAt")),
+                            set_={"last_message_id": lm_id,
+                                  "last_message_at": lm_at,
                                   "last_message_preview": preview},
                             where=(Chat.last_message_id.is_(None))
-                                  | (Chat.last_message_id < int(lm_id)),
+                                  | (Chat.last_message_id < lm_id),
                         )
                     )
-                touched += 1
-            await s.commit()
+                    chat_wrote = True
+                touched += int(chat_wrote)
+            if touched:
+                await s.commit()
     except Exception:
         log.warning("reconcile_chats_from_of(%s) failed — best-effort", account_id,
                     exc_info=True)
-        if raise_on_error:
-            raise
+        return 0
     return touched
 
 
@@ -1329,6 +1437,15 @@ async def mark_chat_read(account_id: str, fan_id: int) -> dict[str, Any]:
     refetch."""
     assert_account_owned(account_id)
     async with get_session() as s:
+        current_unread = (
+            await s.execute(
+                select(Chat.unread_count).where(
+                    Chat.account_id == account_id, Chat.fan_id == fan_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if not current_unread:
+            return {"account_id": account_id, "fan_id": fan_id, "cleared": False}
         stmt = (
             update(Chat)
             .where(Chat.account_id == account_id, Chat.fan_id == fan_id,

@@ -584,16 +584,27 @@ async def _account_warmed(account_id: str) -> bool:
     return row is not None
 
 
+_UPSERT_CHUNK_SIZE = 150  # 6 binds/row + 2 conflict binds = 902 (under SQLite's 999 limit)
+
+
 async def _upsert_last_seen(account_id: str, fan_ids: list[int], now: datetime) -> None:
     if not fan_ids:
         return
+    aid = str(account_id)
     async with get_session() as s:
-        for fid in fan_ids:
+        for i in range(0, len(fan_ids), _UPSERT_CHUNK_SIZE):
+            chunk = [
+                {
+                    "account_id": aid,
+                    "fan_id": int(fid),
+                    "last_seen_online_at": now,
+                    "updated_at": now,
+                }
+                for fid in fan_ids[i:i + _UPSERT_CHUNK_SIZE]
+            ]
+            stmt = sqlite_insert(NudgeState).values(chunk)
             await s.execute(
-                sqlite_insert(NudgeState)
-                .values(account_id=str(account_id), fan_id=int(fid),
-                        last_seen_online_at=now, updated_at=now)
-                .on_conflict_do_update(
+                stmt.on_conflict_do_update(
                     index_elements=["account_id", "fan_id"],
                     set_={"last_seen_online_at": now, "updated_at": now})
             )

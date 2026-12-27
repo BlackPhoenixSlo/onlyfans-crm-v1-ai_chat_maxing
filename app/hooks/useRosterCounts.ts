@@ -20,6 +20,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { relay, type OFChatItem } from "@/lib/relay";
 import { useOptionalUser } from "@/contexts/UserContext";
 import { useOptionalChatter } from "@/contexts/ChatterContext";
+import { useSseConnected } from "@/hooks/useSseConnected";
 
 export interface RosterCount {
   unread: number;
@@ -49,6 +50,7 @@ export function useRosterCounts(): Record<string, RosterCount> {
   const chatter = useOptionalChatter()?.chatter;
   const principalId = usePrincipalId();
   const qc = useQueryClient();
+  const sseConnected = useSseConnected();
 
   const q = useQuery<RosterCountsResp>({
     queryKey: rosterCountsKey(principalId),
@@ -70,7 +72,7 @@ export function useRosterCounts(): Record<string, RosterCount> {
       );
     },
     enabled: !!user || !!chatter,
-    refetchInterval: 60_000,
+    refetchInterval: sseConnected ? 120_000 : 60_000,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
   });
@@ -207,9 +209,11 @@ export function useRosterCountActions(): RosterCountActions {
       if (!existing) return;
       const counts = existing.counts ?? {};
       const cur = counts[accountId] ?? { unread: 0, owe_reply: 0 };
-      qc.setQueryData<RosterCountsResp>(rosterCountsKey(principalId), {
-        counts: { ...counts, [accountId]: fn(cur) },
-      });
+      qc.setQueryData<RosterCountsResp>(
+        rosterCountsKey(principalId),
+        { counts: { ...counts, [accountId]: fn(cur) } },
+        { updatedAt: qc.getQueryState(rosterCountsKey(principalId))?.dataUpdatedAt ?? 0 },
+      );
       // Stamp so an older targeted refresh (which read OF before this patch) can't
       // resolve later and revert it. See lastLocalPatchAt.
       lastLocalPatchAt.set(`${principalId}:${accountId}`, Date.now());
@@ -263,11 +267,24 @@ export function useRosterCountActions(): RosterCountActions {
           // skips a from-nothing write to avoid fabricating an optimistic baseline
           // — see its guard). Stamp so a racing poll can't clobber this fresh read.
           if (fresh) {
-            qc.setQueryData<RosterCountsResp>(rosterCountsKey(principalId), (old) => {
-              const counts = old?.counts ?? {};
-              return { counts: { ...counts, [accountId]: fresh } };
-            });
+            const key = rosterCountsKey(principalId);
+            const hadCachedMap = !!qc.getQueryData<RosterCountsResp>(key);
+            qc.setQueryData<RosterCountsResp>(
+              key,
+              (old) => {
+                const counts = old?.counts ?? {};
+                return { counts: { ...counts, [accountId]: fresh } };
+              },
+              { updatedAt: qc.getQueryState(key)?.dataUpdatedAt ?? 0 },
+            );
             lastLocalPatchAt.set(cacheKey, Date.now());
+            // Writing a single-account map into an empty cache would otherwise
+            // mark the whole roster-counts query fresh for 60s; invalidating
+            // ensures mounting AccountRoster later still fetches all accounts
+            // while lastLocalPatchAt preserves this account's fresh count.
+            if (!hadCachedMap) {
+              void qc.invalidateQueries({ queryKey: key });
+            }
           }
         } catch {
           // Best-effort: the 60s poll reconciles if the targeted read fails.

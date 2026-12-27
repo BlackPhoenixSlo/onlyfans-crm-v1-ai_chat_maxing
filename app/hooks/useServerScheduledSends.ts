@@ -17,10 +17,12 @@
  * the ghost drops the instant the real bubble lands.
  */
 
+import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { relay, type OFMessage } from "@/lib/relay";
 import { type FanId } from "@/lib/fanId";
+import { useSseConnected } from "@/hooks/useSseConnected";
 
 const KEY = "scheduled-sends";
 
@@ -52,20 +54,26 @@ export function scheduledSendsKey(accountId: string, fanId: FanId) {
 
 /** Reader hook — ChatSurface calls this; empty array when nothing is queued. */
 export function useServerScheduledSends(accountId: string | null, fanId: FanId | null) {
+  const [ready, setReady] = useState(false);
+  const sseConnected = useSseConnected();
+  useEffect(() => {
+    const t = window.setTimeout(() => setReady(true), 150);
+    return () => window.clearTimeout(t);
+  }, []);
   return useQuery<ServerScheduledSend[]>({
     queryKey: scheduledSendsKey(accountId ?? "", fanId ?? 0),
     queryFn: async () => {
       const resp = await relay.get<ListResp>(
         `/api/of/v2/scheduled-sends?fan_id=${fanId}`,
-        { accountId },
+        { accountId, priority: "background" },
       );
       return (resp.list ?? []).sort(
         (a, b) => new Date(a.run_at).getTime() - new Date(b.run_at).getTime(),
       );
     },
-    enabled: !!accountId && fanId != null,
+    enabled: ready && !!accountId && fanId != null,
     staleTime: 8_000,
-    refetchInterval: 12_000,
+    refetchInterval: (q) => ((q.state.data?.length ?? 0) > 0 || !sseConnected ? 12_000 : 60_000),
     refetchOnWindowFocus: true,
   });
 }

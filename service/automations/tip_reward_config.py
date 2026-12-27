@@ -231,10 +231,10 @@ _DEFAULTS: dict = {
     "teaser_convo_unbought_reset_h": 48,
     # ── OVERRIDE the automated brakes for the ESCALATION ladder (operator ask,
     # 2026-07-25) ─────────────────────────────────────────────────────────────
-    # When ON, the convo-teaser ladder ($0/$10/$40/$80 …) fires every `after`
+    # When ON, the convo-teaser ladder ($0/$10/$16/$26/$40 …) fires every `after`
     # messages REGARDLESS of the fan-state brakes ai_chatter normally honours:
     #   • seller_off  — companion window / post-buy cooldown / bot-accusation
-    #   • offers_paused_until — the "he said he's broke / hard-declined" pause
+    #   • offers_paused_until — the bank dispute / "stop" pause (12h)
     # ⚠️ This deliberately overrides the POVERTY BRAKE — the codebase elsewhere
     # calls escalating a man who typed "my wallet is tapped out" the single worst
     # thing this system can do, and the adaptive ladder exists precisely because a

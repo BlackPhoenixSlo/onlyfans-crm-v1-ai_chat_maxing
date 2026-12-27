@@ -78,8 +78,8 @@ CONTENT_LETDOWN = "content_letdown"
 JUDGE_VERDICTS = (CONTENT_DISPUTE, PAID_UNDELIVERED, CONTENT_LETDOWN)
 
 # How hard each verdict brakes the selling. A billing claim is a chargeback risk and
-# takes the full 72h stop; a letdown is a man who is disappointed, not cheated, and
-# 24h is the brake the codebase already models for "stop selling, keep talking".
+# takes the 12h pause; a letdown is a man who is disappointed, not cheated, and SOFT
+# pauses nothing: he gets the apology and offers carry on.
 # Mapping rather than branching at the call site: the sweep applies a consequence, it
 # does not decide one.
 _SEVERITY = {
@@ -94,7 +94,7 @@ class Objection(NamedTuple):
     """What this turn owes him: the apology to send, and how hard to stop selling.
 
     One value, because the two are decided together and applying one without the
-    other is always a bug — a 72h blackout with no apology is the silent treatment,
+    other is always a bug — a blackout with no apology is the silent treatment,
     and an apology that keeps selling is what started all this."""
     reason: str          # a make_right apology frame key
     decline: str         # upsell.DECLINE_HARD | DECLINE_SOFT — the brake
@@ -132,6 +132,7 @@ class ObjectionCand(Protocol):
     last_body: str        # the last thread line — what the regexes score
     last_in_text: str     # HIS OWN WORDS, no `[he sent: …]` vision tag
     msg_ids: list[int]    # OF message ids, aligned with the thread rows
+    last_in_mid: int | None   # the id of HIS last message
 
 
 def judge_on(cfg: dict) -> bool:
@@ -142,6 +143,14 @@ def judge_on(cfg: dict) -> bool:
     return (bool(cfg.get("post_purchase_objection_check", True))
             and int(cfg.get("post_purchase_window_hours") or 0) > 0
             and int(cfg.get("post_purchase_max_msgs") or 0) > 0)
+
+
+def unanswered_letdown(fan: Fan | None, message_id: int | None) -> bool:
+    """His last message is one we already judged a letdown: the verdict is not bought
+    twice, so on a later tick only this keeps a price off the answer to it."""
+    st = fan_state(fan, _STATE_KEY)
+    return bool(message_id) and int(st.get("mid") or 0) == int(message_id) \
+        and st.get("verdict") == CONTENT_LETDOWN
 
 
 async def decide(account_id: str, fan_id: int, fan: Fan | None, c: ObjectionCand, *,
@@ -160,7 +169,7 @@ async def decide(account_id: str, fan_id: int, fan: Fan | None, c: ObjectionCand
       2. `classify_decline` — free, gate-scoped, the pre-existing behaviour.
       3. `_judge` — one LLM call, post-purchase window only. Asked LAST so a
          sentence the regexes already recognise never costs anything. It is the only
-         source of `content_letdown`, which brakes for 24h rather than 72h: a man
+         source of `content_letdown`, which does not pause offers: a man
          who is disappointed is not a man who was cheated.
       4. `no_nudity_owed` — one Jev call, and only when his latest unlock was a
          fully tiered bot set with nothing explicit in it. No word floor: "lame"
@@ -210,6 +219,11 @@ async def decide(account_id: str, fan_id: int, fan: Fan | None, c: ObjectionCand
         try:
             if await make_right.no_nudity_owed(account_id, fan_id, now):
                 verdict = CONTENT_LETDOWN
+                # make_right drops the incident once its apology job opens, so a later
+                # tick knows this message is a letdown only from the stamp.
+                if not dry_run and c.last_in_mid is not None:
+                    await set_fan_state(account_id, fan_id, _STATE_KEY,
+                                        {"mid": int(c.last_in_mid), "verdict": verdict})
         except Exception:
             log.warning("no-nudity check failed account=%s fan=%s",
                         account_id, fan_id, exc_info=True)
@@ -278,11 +292,15 @@ async def _judge(account_id: str, fan_id: int, fan: Fan | None, text: str, *,
     # costs a fraction of a cent; missing a chargeback costs the account. A preview
     # is the same trade: it may read the verdict, it may not spend the one turn the
     # REAL run gets to act on it (see `decide`).
-    if not dry_run:
-        await set_fan_state(account_id, fan_id, _STATE_KEY, {"mid": int(message_id)})
+    verdict, bad_json = "", False
     try:
         verdict = str((json.loads(res.content or "{}") or {}).get("verdict") or "").strip()
     except Exception:
+        bad_json = True
+    if not dry_run:
+        await set_fan_state(account_id, fan_id, _STATE_KEY,
+                            {"mid": int(message_id), "verdict": verdict[:40]})
+    if bad_json:
         log.warning("post-purchase judge returned non-JSON account=%s fan=%s: %r",
                     account_id, fan_id, (res.content or "")[:120])
         return None

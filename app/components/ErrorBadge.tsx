@@ -16,6 +16,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { relay } from "@/lib/relay";
 import { fmtRelTime, cn } from "@/lib/utils";
 import { useDeferredMount } from "@/hooks/useDeferredMount";
+import { useMinWidth } from "@/hooks/useMinWidth";
 
 interface ErrorRow {
   id: number;
@@ -49,14 +50,16 @@ export function ErrorBadge() {
   });
 
   // Defer the first /admin/errors fetch by ~1s so it doesn't compete
-  // with the chat-list fetch for relay threads on cold load. The badge
-  // only matters as a "did something break in the last 24h" indicator;
-  // a one-second delay is invisible to anyone not staring at the icon.
+  // with the chat-list fetch for relay threads on cold load. Also skip
+  // polling entirely below lg (1024px) where this badge is CSS-hidden
+  // (`hidden lg:block`), so phones don't download 50 stack-traced error
+  // rows they can never render.
   const ready = useDeferredMount(1000);
+  const isDesktop = useMinWidth(1024);
   const q = useQuery<ErrorListResp>({
     queryKey: ["app-errors", "recent"],
     queryFn: () => relay.get<ErrorListResp>("/admin/errors?since_hours=24&limit=50"),
-    enabled: ready,
+    enabled: ready && isDesktop,
     refetchInterval: 5 * 60_000,
     refetchOnWindowFocus: false,
     staleTime: 30_000,

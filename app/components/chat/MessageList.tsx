@@ -119,6 +119,7 @@ export function MessageList(props: MessageListProps) {
   const translations = useTranslations(translatableTexts, translateOn);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
   const topSentinelRef = useRef<HTMLDivElement | null>(null);
   const wasAtBottomRef = useRef(true);
   const lastLenRef = useRef(0);
@@ -230,15 +231,16 @@ export function MessageList(props: MessageListProps) {
       if (t.tagName === "IMG" || t.tagName === "VIDEO") repin();
     };
     c.addEventListener("load", onMediaLoad, true);
-    // 60Hz poll for the first 5s. Stops as soon as pendingRef flips false.
-    const pollId = window.setInterval(() => {
-      if (!firstLoadPendingRef.current) {
-        window.clearInterval(pollId);
-        return;
-      }
-      programmaticScrollRef.current = true;
-      c.scrollTop = c.scrollHeight;
-    }, 16);
+    // Observe BOTH the inner content wrapper (media loads / font swap / DOM
+    // growth) AND the scroll container itself (shrinking when AiStatusStrip or
+    // PinnedBar mounts above the list), instead of polling at 60Hz for 5s.
+    let ro: ResizeObserver | null = null;
+    const contentEl = contentRef.current;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => repin());
+      if (contentEl) ro.observe(contentEl);
+      ro.observe(c);
+    }
     // `wheel` / `touchmove` / `keydown` are user-only signals that release
     // the auto-pin immediately. They don't cover scrollbar-thumb drag,
     // scrollbar-gutter clicks or momentum/inertial flings the browser
@@ -277,7 +279,7 @@ export function MessageList(props: MessageListProps) {
     };
     c.addEventListener("scroll", onScroll, { passive: true });
     return () => {
-      window.clearInterval(pollId);
+      ro?.disconnect();
       if (rafId != null) cancelAnimationFrame(rafId);
       c.removeEventListener("load", onMediaLoad, true);
       c.removeEventListener("wheel", release);
@@ -402,8 +404,9 @@ export function MessageList(props: MessageListProps) {
       // manual pin when media loads above the fold ("bounce to middle"
       // bug, fix #11). We own scroll position via the effects above.
       style={{ overflowAnchor: "none" }}
-      className="h-full overflow-y-auto overflow-x-hidden px-2 md:px-4 py-3 space-y-2"
+      className="h-full overflow-y-auto overflow-x-hidden px-2 md:px-4 py-3"
     >
+      <div ref={contentRef} className="space-y-2">
       {/* The refresh failed but we still have history — say so WITHOUT taking
        *  the thread away. `sticky` (not `absolute`) so it never covers the
        *  first message and never shifts the column: it rides the top of the
@@ -555,6 +558,7 @@ export function MessageList(props: MessageListProps) {
           bubble,
         ];
       })}
+      </div>
     </div>
     </div>
   );
@@ -1395,26 +1399,6 @@ function MediaLightbox({
     </div>,
     document.body,
   );
-}
-
-/** Aspect threshold above which media counts as "portrait" (tall). In compact
- *  mode tall media gets the narrow 40px-wide tile (see mediaTileBox) instead
- *  of being squished into the 50px landscape strip. A value >1 keeps near-
- *  square media in the landscape lane so only clearly-tall media is narrowed. */
-const PORTRAIT_MIN_RATIO = 1.2;
-
-/** Whether a media item counts as tall (portrait), from its natural pixel
- *  dimensions. width/height are NULLABLE by design — OF doesn't always size
- *  media and the client-measured dims PATCH is best-effort — so a null / zero
- *  / landscape / square item returns false. Exported as a testable seam and
- *  consumed by mediaTileBox to pick the narrow-portrait compact tile. */
-export function isPortraitMedia(
-  width?: number | null,
-  height?: number | null,
-): boolean {
-  if (width == null || height == null) return false;
-  if (width <= 0 || height <= 0) return false;
-  return height >= width * PORTRAIT_MIN_RATIO;
 }
 
 /** Side length (px) of an in-bubble media tile. compact → small, normal →

@@ -312,6 +312,7 @@ export function useSendMessage(opts: UseSendMessageOpts) {
             scheduledBody,
             { accountId, employeeId },
           );
+          qc.invalidateQueries({ queryKey: ["scheduled", accountId] });
         } catch (err) {
           // Same contract as the near-term branch above: no bubble exists to
           // carry the failure, so it must reach the composer.
