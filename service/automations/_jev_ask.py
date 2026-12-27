@@ -27,8 +27,14 @@ _FIXED_THRESHOLDS: dict[str, float] = {
     "says_yes_to_offer": 0.70,
 }
 
-# Only the three buy/image-ask questions from _router_jev (TEST_IMPLIED wording
-# for wants_content so vague/implied asks and hints after a tease fire too).
+# Not a buying question: `_pick_hit` never reads it. The bar was set on a replay of
+# real threads, so reword and re-measure together.
+NOT_HER = "thinks_not_her"
+NOT_HER_THRESHOLD = 0.65
+
+# The three buy/image-ask questions from _router_jev (TEST_IMPLIED wording
+# for wants_content so vague/implied asks and hints after a tease fire too),
+# plus NOT_HER, which rides the same paid call.
 _QUESTIONS: dict[str, dict[str, Any]] = {
     "wants_content": {
         "type": "noul",
@@ -81,6 +87,28 @@ _QUESTIONS: dict[str, dict[str, Any]] = {
                 "what it is, or reacts/likes a normal casual message (greetings, gym, "
                 "goodnight, small talk) where `her_last_line` did NOT offer or tease showing "
                 "him anything"
+            ),
+        },
+    },
+    NOT_HER: {
+        "type": "noul",
+        "instructions": (
+            "In `fan_new_messages`, does the fan ask, suspect or say that a bot, an AI or "
+            "someone other than her is writing these messages?"
+        ),
+        "criteria": {
+            "true": (
+                "He asks if she is real, a bot, an AI or ChatGPT; says her replies are "
+                "automated, copy-pasted or AI-written; asks if it is really her typing; says "
+                "an agency, a manager, a chatter or someone else runs this account; or calls "
+                "her fake, an impostor or a catfish"
+            ),
+            "false": (
+                "He talks to her as the real person she is, even if he asks personal "
+                "questions; says she is real, or that other accounts or people are bots or "
+                "fakes; tells her about a fake profile or catfish using her photos on another "
+                "app; talks about AI, scams or fake body parts; asks if a photo or her body is "
+                "real; or he only asked whether she is real earlier in `thread`"
             ),
         },
     },
@@ -145,6 +173,12 @@ class JevAskResult:
     scores: dict[str, float] | None = None
     ms: int = 0
     error: str | None = None
+
+    @property
+    def not_her(self) -> bool | None:
+        """Does he think a bot or someone else is typing? None = Jev did not answer."""
+        p = (self.scores or {}).get(NOT_HER)
+        return None if p is None else p >= NOT_HER_THRESHOLD
 
 
 def clear_cache() -> None:

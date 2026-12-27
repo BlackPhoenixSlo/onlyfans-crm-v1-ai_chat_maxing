@@ -8720,48 +8720,18 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 # price can follow it.
                 ladders.update(await _load_ladders(account_id, [fan_id]))
 
-            # §6.4 — bot accusation. Same one-turn brush-off as before (a light line, not
-            # a defensive protest; sell nothing THIS message) — but it NO LONGER escalates
-            # to COMPANION. The old rule flipped a 2nd accusation to a persistent 24h
-            # companion window that re-stamped on every repeat, so a fan who said "bot"
-            # ~daily was gagged forever (u514288063: 13 offers, 5 accusations, $0, still
-            # chatting warmly, dead to the closer). Now every accusation is just the
-            # single-turn brush-off; he stays fully sellable on his next inbound. Still
-            # counted (the roster header reads bot_accused_count). An ACTIVE companion/
-            # cooldown window from a DIFFERENT brake (just-talk §6.3, broke §6.1, spend-cap
-            # §6.2) is honoured below — a bot accusation just no longer creates one.
             _lad_now = ladders.get(fan_id)
             if gate_on and _lad_now is not None:
                 # This one IS a selling decision, so it stays behind the gate.
                 if _lad_now.companion_until and _lad_now.companion_until > now:
                     seller_off = True         # §6.3/§6.1 window still live
-            # ⚠️ OUTSIDE `if gate_on:`, for the same reason the picture dare was moved
-            # out of it. "He thinks she is a bot" is a REALISM signal, not a selling
-            # decision — and while the detection sat behind the gate it was dead on the
-            # three live accounts that run with qualification off. On those accounts
-            # "wait are you human?" read as ordinary chat: no brush-off, no one-line
-            # cap, `bot_accusations` stuck at 0, and — because `sticker_mode` is only
-            # forced to "skip" on a bot-accused turn — the model was still offered the
-            # sticker protocol, answered with a cat gif, had it dropped by the guard,
-            # and said NOTHING. That is the exact production failure this change set out
-            # to fix, left standing on a quarter of the fleet.
-            if _detect_bot_accusation(c.last_body):
-                bot_accusations += 1
-                prev = int(_lad_now.bot_accused_count or 0) if _lad_now is not None else 0
-                await _save_ladder(account_id, fan_id, bot_accused_count=prev + 1)
-                seller_off = True             # suppress the offer THIS turn only
-                bot_accused_turn = True       # + brush it off, single breezy bubble
-            # NOTE: the picture DARE used to arm here, as an `elif` on the accusation
-            # branch — which made it reachable only on a gate-on account, only for a man
-            # who had already accused her, and only once in his life. It now arms below,
-            # next to `hot_thread` (which is computed there and which it needs), outside
-            # the seller gate, for the same reason the detection above is.
 
             # §5 — a bare haggle / stated cap ("can you do $30") is a VOICED price
             # objection but NOT a decline: stamp objection_at so an EARNED discount may
             # answer a LATER turn (the beat, never this one). detect_stated_cap rejects
             # negation frames ("thats too much, not paying 50"), which route to §6/§5.
-            if gate_on and not seller_off and upsell.detect_stated_cap(c.last_body):
+            if (gate_on and not seller_off and not _detect_bot_accusation(c.last_body)
+                    and upsell.detect_stated_cap(c.last_body)):
                 await _save_ladder(account_id, fan_id, objection_at=now)
 
             # ── Human Rhythm, part 1: is she even AROUND? Asked BEFORE ANY LLM call
@@ -8874,6 +8844,49 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                              "ctx=%s wake=%s", account_id, fan_id, away.context,
                              away.wake_at)
                     continue            # NOT return — the other candidates still tick
+
+            # §6.4 — bot accusation. Same one-turn brush-off as before (a light line, not
+            # a defensive protest; sell nothing THIS message) — but it NO LONGER escalates
+            # to COMPANION. The old rule flipped a 2nd accusation to a persistent 24h
+            # companion window that re-stamped on every repeat, so a fan who said "bot"
+            # ~daily was gagged forever (one man: 13 offers, 5 accusations, $0, still
+            # chatting warmly, dead to the closer). Now every accusation is just the
+            # single-turn brush-off; he stays fully sellable on his next inbound. Still
+            # counted (the roster header reads bot_accused_count). An ACTIVE companion/
+            # cooldown window from a DIFFERENT brake (just-talk §6.3, broke §6.1, spend-cap
+            # §6.2) is honoured below — a bot accusation just no longer creates one.
+            # ⚠️ OUTSIDE `if gate_on:`, for the same reason the picture dare was moved
+            # out of it. "He thinks she is a bot" is a REALISM signal, not a selling
+            # decision — and while the detection sat behind the gate it was dead on the
+            # three live accounts that run with qualification off. On those accounts
+            # "wait are you human?" read as ordinary chat: no brush-off, no one-line
+            # cap, `bot_accusations` stuck at 0, and — because `sticker_mode` is only
+            # forced to "skip" on a bot-accused turn — the model was still offered the
+            # sticker protocol, answered with a cat gif, had it dropped by the guard,
+            # and said NOTHING. That is the exact production failure this change set out
+            # to fix, left standing on a quarter of the fleet.
+            #
+            # Jev decides; the word list answers only when Jev did not (no words of his,
+            # no key, over cap, down). Asked with exactly what `lane.advise` passes below,
+            # so that read comes from the cache, and after the away check, so a deferred
+            # turn neither pays nor counts him twice.
+            _not_her = ((await _jev_ask.check(account_id, fan_id, c.last_in_text,
+                                              c.messages, at=c.last_in_at)).not_her
+                        if c.last_in_text else None)
+            _by_words = _detect_bot_accusation(c.last_body)
+            if _not_her or (_not_her is None and _by_words):
+                log.info("ai_chatter bot accusation account=%s fan=%s jev=%s words=%s",
+                         account_id, fan_id, _not_her, _by_words)
+                bot_accusations += 1
+                prev = int(_lad_now.bot_accused_count or 0) if _lad_now is not None else 0
+                await _save_ladder(account_id, fan_id, bot_accused_count=prev + 1)
+                seller_off = True             # suppress the offer THIS turn only
+                bot_accused_turn = True       # + brush it off, single breezy bubble
+            # NOTE: the picture DARE used to arm here, as an `elif` on the accusation
+            # branch — which made it reachable only on a gate-on account, only for a man
+            # who had already accused her, and only once in his life. It now arms below,
+            # next to `hot_thread` (which is computed there and which it needs), outside
+            # the seller gate, for the same reason the detection above is.
 
             try:
                 f = await _extract_and_fill(account_id, fan_id, f, c, model,
