@@ -17,9 +17,33 @@ import { useEffect, useState } from "react";
 const STORAGE_KEY = "chatterly:compact-media";
 const EVENT = "chatterly-compact-media-change";
 
+let cachedCompact: boolean | undefined;
+let compactStorageListenerBound = false;
+
+function ensureCompactStorageListener(): void {
+  if (compactStorageListenerBound || typeof window === "undefined") return;
+  compactStorageListenerBound = true;
+  window.addEventListener("storage", (e) => {
+    if (e.key === null || e.key === STORAGE_KEY) {
+      cachedCompact = undefined;
+    }
+  });
+}
+
+export function resetCompactMediaCache(): void {
+  cachedCompact = undefined;
+}
+
 export function readCompactMedia(): boolean {
   if (typeof window === "undefined") return true;
-  return window.localStorage.getItem(STORAGE_KEY) !== "0";
+  ensureCompactStorageListener();
+  if (cachedCompact !== undefined) return cachedCompact;
+  try {
+    cachedCompact = window.localStorage.getItem(STORAGE_KEY) !== "0";
+  } catch {
+    cachedCompact = true;
+  }
+  return cachedCompact;
 }
 
 export function useCompactMedia(): [boolean, (next: boolean) => void] {
@@ -27,15 +51,22 @@ export function useCompactMedia(): [boolean, (next: boolean) => void] {
 
   useEffect(() => {
     const onChange = () => setVal(readCompactMedia());
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === null || e.key === STORAGE_KEY) {
+        cachedCompact = undefined;
+        setVal(readCompactMedia());
+      }
+    };
     window.addEventListener(EVENT, onChange);
-    window.addEventListener("storage", onChange);
+    window.addEventListener("storage", onStorage);
     return () => {
       window.removeEventListener(EVENT, onChange);
-      window.removeEventListener("storage", onChange);
+      window.removeEventListener("storage", onStorage);
     };
   }, []);
 
   function update(next: boolean) {
+    cachedCompact = next;
     setVal(next);
     try {
       if (next) window.localStorage.removeItem(STORAGE_KEY);

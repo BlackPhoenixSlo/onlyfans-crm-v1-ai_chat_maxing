@@ -666,6 +666,8 @@ def _validate_cfg(cfg: dict) -> dict:
         out["hook_upsell_early_ask"] = bool(cfg["hook_upsell_early_ask"])
     if "hook_upsell_early_any" in cfg:
         out["hook_upsell_early_any"] = bool(cfg["hook_upsell_early_any"])
+    if "hook_upsell_theme_chain" in cfg:
+        out["hook_upsell_theme_chain"] = bool(cfg["hook_upsell_theme_chain"])
     # …and the read's reasoning effort (R4-c). A value outside the vocabulary lands
     # as "auto" rather than raising, deliberately: this switch exists to be TUNED in
     # production against a live account, and a 422 on a stale UI build or a typo

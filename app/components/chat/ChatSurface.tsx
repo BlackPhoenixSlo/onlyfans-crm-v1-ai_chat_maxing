@@ -237,12 +237,12 @@ export function ChatSurface({
   );
   useEffect(() => {
     const id = meQ.data?.id;
-    if (id == null) return;
+    if (id == null || derivedOwnerId != null || id === cachedOwnerId) return;
     setCachedOwnerId(id);
     try {
       window.localStorage.setItem(ownerIdCacheKey(accountId), String(id));
     } catch { /* quota / privacy mode — the async meQ still drives this session */ }
-  }, [accountId, meQ.data?.id]);
+  }, [accountId, meQ.data?.id, derivedOwnerId, cachedOwnerId]);
   const ownerUserId = derivedOwnerId ?? meQ.data?.id ?? cachedOwnerId;
 
   const handle = useChatMessages({ accountId, fanId, enabled: true });

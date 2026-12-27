@@ -29,10 +29,37 @@ function isMode(v: unknown): v is BlurMode {
   return v === "off" || v === "hover" || v === "constant";
 }
 
+let cachedMode: BlurMode | undefined;
+let blurStorageListenerBound = false;
+
+function ensureBlurStorageListener(): void {
+  if (blurStorageListenerBound || typeof window === "undefined") return;
+  blurStorageListenerBound = true;
+  window.addEventListener("storage", (e) => {
+    if (e.key === null || e.key === STORAGE_KEY) {
+      cachedMode = undefined;
+    }
+  });
+}
+
+export function resetBlurModeCache(notify = false): void {
+  cachedMode = undefined;
+  if (notify && typeof window !== "undefined") {
+    try { window.dispatchEvent(new Event(EVENT)); } catch { /* ignore */ }
+  }
+}
+
 export function readBlurMode(): BlurMode {
   if (typeof window === "undefined") return "off";
-  const raw = window.localStorage.getItem(STORAGE_KEY);
-  return isMode(raw) ? raw : "off";
+  ensureBlurStorageListener();
+  if (cachedMode !== undefined) return cachedMode;
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    cachedMode = isMode(raw) ? raw : "off";
+  } catch {
+    cachedMode = "off";
+  }
+  return cachedMode;
 }
 
 function serverBlurMode(): BlurMode {
@@ -40,15 +67,22 @@ function serverBlurMode(): BlurMode {
 }
 
 function subscribe(onChange: () => void): () => void {
+  const onStorage = (e: StorageEvent) => {
+    if (e.key === null || e.key === STORAGE_KEY) {
+      cachedMode = undefined;
+      onChange();
+    }
+  };
   window.addEventListener(EVENT, onChange);
-  window.addEventListener("storage", onChange);
+  window.addEventListener("storage", onStorage);
   return () => {
     window.removeEventListener(EVENT, onChange);
-    window.removeEventListener("storage", onChange);
+    window.removeEventListener("storage", onStorage);
   };
 }
 
 export function setBlurMode(next: BlurMode): void {
+  cachedMode = next;
   try {
     if (next === "off") window.localStorage.removeItem(STORAGE_KEY);
     else {

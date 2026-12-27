@@ -17,6 +17,8 @@ THE NO-ID SEND CONTRACT (read before writing a sender):
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import logging
 import os
@@ -1377,12 +1379,46 @@ def _parse_style_config(raw) -> dict:
     return stored
 
 
+# Per-automation-run read-through memo for AccountAiConfig. Inside
+# `account_ai_config_scope()` (entered once per `_execute_run` in
+# automation_executor), every config loader shares the first row read for that
+# account instead of issuing 10-18 separate `SELECT * FROM account_ai_config`
+# queries per tick. Outside a scope (tests/routes), reads hit SQLite directly.
+_RUN_AI_CONFIG_CACHE: ContextVar[dict[str, AccountAiConfig | None] | None] = ContextVar(
+    "_RUN_AI_CONFIG_CACHE", default=None,
+)
+
+
+@contextmanager
+def account_ai_config_scope():
+    tok = _RUN_AI_CONFIG_CACHE.set({})
+    try:
+        yield
+    finally:
+        _RUN_AI_CONFIG_CACHE.reset(tok)
+
+
+async def get_account_ai_config(
+    account_id: str, *, fresh: bool = False
+) -> AccountAiConfig | None:
+    key = str(account_id)
+    cache = _RUN_AI_CONFIG_CACHE.get()
+    if not fresh and cache is not None and key in cache:
+        return cache[key]
+    async with get_session() as s:
+        cfg = await s.get(AccountAiConfig, key)
+        if cfg is not None:
+            s.expunge(cfg)
+    if cache is not None:
+        cache[key] = cfg
+    return cfg
+
+
 async def _load_json_col(account_id: str, col: str) -> dict:
     """ONE fetch + tolerant parse of a JSON-blob column on account_ai_config —
     absent row / NULL / parse error / non-dict → {}. Every per-account config
     loader goes through here instead of re-cloning the fetch/parse block."""
-    async with get_session() as s:
-        cfg = await s.get(AccountAiConfig, str(account_id))
+    cfg = await get_account_ai_config(account_id)
     return _parse_style_config(getattr(cfg, col, None) if cfg else None)
 
 
@@ -1457,8 +1493,7 @@ async def load_sell_customs_flag(account_id: str) -> bool:
     NOT covered by STYLE_FORCE_OFF: that switch kills the realism stack, and this
     is a commercial capability rather than a realism layer. Forcing it off would
     make a live product vanish on an unrelated panic flip."""
-    async with get_session() as s:
-        cfg = await s.get(AccountAiConfig, str(account_id))
+    cfg = await get_account_ai_config(account_id)
     return _sell_customs_from_row(cfg)
 
 
@@ -1491,8 +1526,7 @@ async def load_voice_blocks(account_id: str) -> "_voice.VoiceBlocks":
     One function returning one object makes taking half of it inexpressible.
 
     Absent row → the default lane with customs off, same as both loaders gave."""
-    async with get_session() as s:
-        cfg = await s.get(AccountAiConfig, str(account_id))
+    cfg = await get_account_ai_config(account_id)
     return _voice.blocks(getattr(cfg, "voice", None) if cfg else None,
                          _sell_customs_from_row(cfg))
 
@@ -1718,8 +1752,7 @@ async def load_spacing_flags(account_id: str) -> dict[str, bool]:
     narrowed, never widened past its parent."""
     if os.environ.get(_STYLE_FORCE_OFF_ENV):
         return {k: False for k in STYLE_AUTOMATIONS}
-    async with get_session() as s:
-        cfg = await s.get(AccountAiConfig, str(account_id))
+    cfg = await get_account_ai_config(account_id)
     stored = _parse_style_config(getattr(cfg, "style_config_json", None) if cfg else None)
     return {k: _resolve_style_flag(stored, k, spacing_flag_key(k)) for k in STYLE_AUTOMATIONS}
 
@@ -1751,8 +1784,7 @@ async def load_consistency_flags(account_id: str) -> dict[str, bool]:
     STYLE_FORCE_OFF still forces False."""
     if os.environ.get(_STYLE_FORCE_OFF_ENV):
         return {k: False for k in CONSISTENCY_AUTOMATIONS}
-    async with get_session() as s:
-        cfg = await s.get(AccountAiConfig, str(account_id))
+    cfg = await get_account_ai_config(account_id)
     stored = _parse_style_config(getattr(cfg, "style_config_json", None) if cfg else None)
     return {k: bool(stored.get(consistency_flag_key(k), False))
             for k in CONSISTENCY_AUTOMATIONS}
@@ -2075,8 +2107,7 @@ async def load_typing_wpm(account_id: str) -> float:
     knob, not a dispatch gate. 0 disables the typing delay."""
     if test_mode():
         return 0.0  # no real sleeps in the test harness
-    async with get_session() as s:
-        cfg = await s.get(AccountAiConfig, str(account_id))
+    cfg = await get_account_ai_config(account_id)
     if cfg is not None and cfg.webhook_config_json:
         try:
             d = json.loads(cfg.webhook_config_json) or {}
@@ -2104,8 +2135,7 @@ async def load_typing_indicator(account_id: str) -> bool:
     Absent/NULL key → ON. Parse-error → default. Test-mode → False."""
     if test_mode():
         return False
-    async with get_session() as s:
-        cfg = await s.get(AccountAiConfig, str(account_id))
+    cfg = await get_account_ai_config(account_id)
     if cfg is not None and cfg.webhook_config_json:
         try:
             d = json.loads(cfg.webhook_config_json) or {}
@@ -2212,8 +2242,7 @@ async def resolve_model(account_id: str, purpose: str, override: str | None = No
     if override and override in llm_client.MODELS:
         return override
     try:
-        async with get_session() as s:
-            cfg = await s.get(AccountAiConfig, account_id)
+        cfg = await get_account_ai_config(account_id)
     except Exception:
         # "Always yields a usable model" is this function's contract, and a
         # config READ fails the same way a config VALUE goes stale — the caller
@@ -3108,8 +3137,7 @@ async def load_tip_ask_config(account_id: str) -> tuple[bool, int | None, str]:
     home for the whole tip loop — the ask reads it independently of tip_reward's
     own `enabled` flag). OFF by default (see DEFAULT_TIP_ASK_ENABLED); a stored
     ask_enabled opts an account in/out. Absent/NULL/parse-error → (False, None, '')."""
-    async with get_session() as s:
-        cfg = await s.get(AccountAiConfig, str(account_id))
+    cfg = await get_account_ai_config(account_id)
     raw = getattr(cfg, "tip_reward_config_json", None) if cfg else None
     enabled, amount, template = DEFAULT_TIP_ASK_ENABLED, None, ""
     if raw:

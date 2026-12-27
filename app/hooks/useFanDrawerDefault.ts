@@ -12,9 +12,33 @@ import { useEffect, useState } from "react";
 const STORAGE_KEY = "chatterly:fan-drawer-default-open";
 const EVENT = "chatterly-fan-drawer-default-change";
 
+let cachedFanDrawerDefault: boolean | undefined;
+let fanDrawerStorageListenerBound = false;
+
+function ensureFanDrawerStorageListener(): void {
+  if (fanDrawerStorageListenerBound || typeof window === "undefined") return;
+  fanDrawerStorageListenerBound = true;
+  window.addEventListener("storage", (e) => {
+    if (e.key === null || e.key === STORAGE_KEY) {
+      cachedFanDrawerDefault = undefined;
+    }
+  });
+}
+
+export function resetFanDrawerDefaultCache(): void {
+  cachedFanDrawerDefault = undefined;
+}
+
 export function readFanDrawerDefault(): boolean {
   if (typeof window === "undefined") return true;
-  return window.localStorage.getItem(STORAGE_KEY) !== "0";
+  ensureFanDrawerStorageListener();
+  if (cachedFanDrawerDefault !== undefined) return cachedFanDrawerDefault;
+  try {
+    cachedFanDrawerDefault = window.localStorage.getItem(STORAGE_KEY) !== "0";
+  } catch {
+    cachedFanDrawerDefault = true;
+  }
+  return cachedFanDrawerDefault;
 }
 
 export function useFanDrawerDefault(): [boolean, (next: boolean) => void] {
@@ -22,15 +46,22 @@ export function useFanDrawerDefault(): [boolean, (next: boolean) => void] {
 
   useEffect(() => {
     const onChange = () => setVal(readFanDrawerDefault());
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === null || e.key === STORAGE_KEY) {
+        cachedFanDrawerDefault = undefined;
+        setVal(readFanDrawerDefault());
+      }
+    };
     window.addEventListener(EVENT, onChange);
-    window.addEventListener("storage", onChange);
+    window.addEventListener("storage", onStorage);
     return () => {
       window.removeEventListener(EVENT, onChange);
-      window.removeEventListener("storage", onChange);
+      window.removeEventListener("storage", onStorage);
     };
   }, []);
 
   function update(next: boolean) {
+    cachedFanDrawerDefault = next;
     setVal(next);
     try {
       if (next) window.localStorage.removeItem(STORAGE_KEY);

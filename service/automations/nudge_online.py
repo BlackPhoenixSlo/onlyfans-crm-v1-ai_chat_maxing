@@ -168,8 +168,8 @@ async def _load_nudge_config(account_id: str) -> dict:
     a provided `slots` replaces the default pools wholesale). Also pulls
     `utc_offset` + `time_images` off account_ai_config so the compose/quiet-hours
     helpers don't need a second read."""
-    async with get_session() as s:
-        cfg_row = await s.get(AccountAiConfig, str(account_id))
+    from ._common import get_account_ai_config
+    cfg_row = await get_account_ai_config(account_id)
     merged = json.loads(json.dumps(_DEFAULT_NUDGE_CONFIG))  # deep copy
     utc_offset = 0
     time_images: dict = {}

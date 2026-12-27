@@ -268,8 +268,45 @@ export function readMoneySnapshot(): SnapshotMap {
   return out;
 }
 
+let pendingSnapshot: SnapshotMap | null = null;
+let pendingSnapshotTimer: ReturnType<typeof setTimeout> | null = null;
+
 export function writeMoneySnapshot(map: SnapshotMap): void {
+  cancelMoneySnapshotWrite();
   persistJSON(SNAPSHOT_KEY, map);
+}
+
+export function peekPendingMoneySnapshot(): SnapshotMap | null {
+  return pendingSnapshot;
+}
+
+export function scheduleMoneySnapshotWrite(map: SnapshotMap, delayMs = 250): void {
+  pendingSnapshot = map;
+  if (pendingSnapshotTimer !== null) clearTimeout(pendingSnapshotTimer);
+  pendingSnapshotTimer = setTimeout(() => {
+    pendingSnapshotTimer = null;
+    const toWrite = pendingSnapshot;
+    pendingSnapshot = null;
+    if (toWrite) persistJSON(SNAPSHOT_KEY, toWrite);
+  }, delayMs);
+}
+
+export function flushMoneySnapshotWrite(): void {
+  if (pendingSnapshotTimer !== null) {
+    clearTimeout(pendingSnapshotTimer);
+    pendingSnapshotTimer = null;
+  }
+  const toWrite = pendingSnapshot;
+  pendingSnapshot = null;
+  if (toWrite) persistJSON(SNAPSHOT_KEY, toWrite);
+}
+
+export function cancelMoneySnapshotWrite(): void {
+  if (pendingSnapshotTimer !== null) {
+    clearTimeout(pendingSnapshotTimer);
+    pendingSnapshotTimer = null;
+  }
+  pendingSnapshot = null;
 }
 
 // ── Unseen-sales watermark ───────────────────────────────────────────────

@@ -52,10 +52,8 @@ def norm_lang(raw) -> str:
 async def load_account_language(account_id: str) -> str:
     """The account's configured language ('en' when unset). One tiny read; senders call
     it once per run and thread the result into resolve_language + the guards."""
-    async with get_session() as s:
-        raw = (await s.execute(
-            select(AccountAiConfig.language).where(AccountAiConfig.account_id == str(account_id))
-        )).scalar_one_or_none()
+    cfg = await _common.get_account_ai_config(account_id)
+    raw = getattr(cfg, "language", None) if cfg else None
     return norm_lang(raw) or "en"
 
 

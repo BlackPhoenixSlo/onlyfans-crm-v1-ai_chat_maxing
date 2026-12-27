@@ -224,6 +224,9 @@ export interface AiChatterConfig {
   /** …and also on his 2nd-4th message for any reason, not only an ask. His 1st stays
    *  asks-only. ON by default, inert while `hook_upsell_enabled` is off. */
   hook_upsell_early_any?: boolean;
+  /** A hook pack he buys keeps its theme for the next one, up to step 3; an unpaid one
+   *  ends that theme. OFF by default, inert while `hook_upsell_enabled` is off. */
+  hook_upsell_theme_chain?: boolean;
   /** Reasoning effort for that read: "auto" (one step above the model's weakest) or
    *  one of low/medium/high/max. A pick the account's model doesn't offer falls back
    *  to auto. Default "auto". */

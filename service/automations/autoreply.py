@@ -144,8 +144,8 @@ def _step_in_minutes(cfg: dict, fan_id: int, inbound_at: datetime) -> int:
 async def _load_config(account_id: str) -> dict | None:
     """Per-account gate + knobs; returns the merged config when ENABLED, else None
     (absent/NULL/disabled/bad JSON → OFF, the safe default)."""
-    async with get_session() as s:
-        row = await s.get(AccountAiConfig, str(account_id))
+    from ._common import get_account_ai_config
+    row = await get_account_ai_config(account_id)
     stored: dict = {}
     if row is not None and row.autoreply_config_json:
         try:
@@ -956,8 +956,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
 
 
 async def _load_persona(account_id: str) -> str:
-    async with get_session() as s:
-        cfg = await s.get(AccountAiConfig, str(account_id))
+    from ._common import get_account_ai_config
+    cfg = await get_account_ai_config(account_id)
     return compose_persona(cfg, fallback=(
         "You are a warm, flirty OnlyFans creator texting a fan you've been "
         "chatting with."))

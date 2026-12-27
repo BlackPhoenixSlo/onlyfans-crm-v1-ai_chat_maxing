@@ -29,6 +29,8 @@ import { useQueryClient } from "@tanstack/react-query";
 
 import { clearAuthSnapshot, readAuthSnapshot, writeAuthSnapshot } from "@/lib/authSnapshot";
 import { CHUNK_RELOAD_COUNT_KEY, CHUNK_RELOAD_GUARD_KEY } from "@/lib/chunkReload";
+import { cancelMoneySnapshotWrite } from "@/lib/moneyRailStorage";
+import { resetBlurModeCache } from "@/hooks/useBlurMode";
 
 // localStorage / sessionStorage keys to PRESERVE across identity switches.
 // Anything else under the `chatterly:` or `chatterly-` prefix is wiped on
@@ -118,6 +120,7 @@ async function postJSON<T>(path: string, body: unknown): Promise<T> {
  *  Shared between UserContext + ChatterContext so both principals get the
  *  same aggressive wipe on identity switch. */
 export function wipeIdentityStorage(): void {
+  cancelMoneySnapshotWrite();
   for (const storage of [
     typeof window !== "undefined" ? window.localStorage : null,
     typeof window !== "undefined" ? window.sessionStorage : null,
@@ -135,6 +138,7 @@ export function wipeIdentityStorage(): void {
       for (const k of victims) storage.removeItem(k);
     } catch { /* safari private / quota — best effort */ }
   }
+  resetBlurModeCache(true);
 }
 
 function wipeIdentityCaches(queryClient: ReturnType<typeof useQueryClient>) {

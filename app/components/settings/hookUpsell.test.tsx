@@ -66,6 +66,7 @@ const HOOK = /Upsell on what he.s doing or asking/i;
 const EARLY = /Also sell on an early ask/i;
 const EARLY_ANY = /Also sell early for any reason/i;
 const EFFORT = /Hook read effort/i;
+const CHAIN = /Build on a theme/i;
 
 afterEach(() => { cleanup(); vi.clearAllMocks(); });
 
@@ -176,6 +177,23 @@ describe("the hook upsell card", () => {
     const body = await save(user);
     expect(body.hook_upsell_early_any).toBe(true);
     expect(body.hook_upsell_early_ask).toBeFalsy();
+  });
+
+  it("the theme switch is off, follows the hook and writes only its own key", async () => {
+    relayGet.mockImplementation(async (path: string) =>
+      path.includes("ai-chatter-config") ? configResponse({}) : {});
+    relayPut.mockResolvedValue({ ok: true });
+    const user = userEvent.setup();
+    render(<UpsellerTab accountId="123456789" />, { wrapper });
+
+    const box = await screen.findByRole("checkbox", { name: CHAIN });
+    expect(box).not.toBeChecked();
+    expect(box).toBeDisabled();
+    await user.click(screen.getByRole("checkbox", { name: HOOK }));
+    await user.click(box);
+    const body = await save(user);
+    expect(body.hook_upsell_theme_chain).toBe(true);
+    expect(body.hook_upsell_early_any).toBeFalsy();
   });
 });
 

@@ -1774,8 +1774,10 @@ async def _execute_run(fn, account_id: str, kind: str, payload: dict,
     """The run itself, once the job is ours: run row, engine, bookkeeping."""
     run_id = await _open_run(account_id, kind)
     t0 = time.monotonic()
+    from automations._common import account_ai_config_scope
     try:
-        stats = await fn(account_id, payload, run_id=run_id) or {}
+        with account_ai_config_scope():
+            stats = await fn(account_id, payload, run_id=run_id) or {}
         stats["duration_ms"] = int((time.monotonic() - t0) * 1000)
         await _finalize_run(run_id, "ok", stats, None)
         if job_id is not None:

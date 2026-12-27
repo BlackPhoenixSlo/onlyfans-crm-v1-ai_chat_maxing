@@ -24,7 +24,7 @@ from __future__ import annotations
 import logging
 import random
 from collections.abc import Collection
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from sqlalchemy import select
 
@@ -472,6 +472,7 @@ class LadderCtx:
     max_paid_cents: int
     misses: int
     cap_cents: int
+    paid_step_cents: int = 0     # a themed chain: what he paid for the step before
 
 
 async def ladder_context(account_id: str, fan_id: int) -> LadderCtx:
@@ -506,6 +507,14 @@ def veto_to_shelf(px_cents: int, avail: int) -> int:
     return min(px_cents, max(upsell.OF_PRICE_FLOOR_CENTS, avail * CENTS_PER_ITEM))
 
 
+def _next_step_cents(paid_cents: int, cap_cents: int, *, has_video: bool) -> int:
+    """The rung a themed chain climbs to from what he just paid. Past the ladder's top
+    it goes to the $200 wire max (owner, 2026-12-27: "up to 200 if need be")."""
+    rungs = [r for r in (*PRICE_LADDER_CENTS, PACK_CAP_PROVEN_CENTS) if r <= cap_cents]
+    step = STEP_ON_BUY_WITH_VIDEO if has_video else STEP_ON_BUY
+    return rungs[min(len(rungs) - 1, ladder_floor_index(paid_cents) + step)]
+
+
 def ladder_price(ctx: LadderCtx, *, has_video: bool, avail: int,
                  min_items: int = MIN_ITEMS) -> int | None:
     """The rung this fan is owed against a shelf of `avail` items, or None:
@@ -526,7 +535,13 @@ def ladder_price(ctx: LadderCtx, *, has_video: bool, avail: int,
     rung = ladder_rung(max_paid_cents=ctx.max_paid_cents, misses=ctx.misses,
                        has_video=has_video)
     capped = min(PRICE_LADDER_CENTS[rung], ctx.cap_cents)
-    return snap_to_ladder(veto_to_shelf(capped, avail))
+    px = snap_to_ladder(veto_to_shelf(capped, avail))
+    if ctx.paid_step_cents and avail >= MIN_ITEMS:
+        # Not vetoed by the shelf: a theme rarely holds an item per $5, and the next
+        # step must cost more than the last one.
+        px = max(px, _next_step_cents(ctx.paid_step_cents, ctx.cap_cents,
+                                      has_video=has_video))
+    return px
 
 
 async def _negotiate_legacy(account_id: str, fan_id: int, item: CatalogItem,
@@ -595,7 +610,8 @@ async def negotiate_pack(account_id: str, fan_id: int, item: CatalogItem,
                          avail_ids: list[int], cfg: dict | None = None, *,
                          min_items: int = MIN_ITEMS,
                          desired_count: int | None = None,
-                         first: Collection[int] = ()) -> Pack:
+                         first: Collection[int] = (),
+                         paid_step_cents: int = 0) -> Pack:
     """Settle the PRICE and the CONTENT together — each one decides the other.
 
     Composition stops the moment the price is covered, so the count a price buys
@@ -628,7 +644,8 @@ async def negotiate_pack(account_id: str, fan_id: int, item: CatalogItem,
         settled = await _negotiate_on_ladder(account_id, fan_id, avail_ids,
                                              min_items=min_items,
                                              desired_count=desired_count,
-                                             first=first)
+                                             first=first,
+                                             paid_step_cents=paid_step_cents)
     else:
         settled = await _negotiate_legacy(account_id, fan_id, item, avail_ids,
                                           min_items=min_items,
@@ -672,6 +689,7 @@ async def _negotiate_on_ladder(account_id: str, fan_id: int,
                                min_items: int,
                                desired_count: int | None = None,
                                first: Collection[int] = (),
+                               paid_step_cents: int = 0,
                                ) -> tuple[int, list[int], int] | None:
     """`(price, media, value)` off the rungs, or None meaning DO NOT OFFER.
 
@@ -679,7 +697,8 @@ async def _negotiate_on_ladder(account_id: str, fan_id: int,
     is a rung, so the ask a fan sees is never the residue of arithmetic.
     """
     avail = len(avail_ids)
-    ctx = await ladder_context(account_id, fan_id)
+    ctx = replace(await ladder_context(account_id, fan_id),
+                  paid_step_cents=paid_step_cents)
     if desired_count is not None:
         media, value = await _slice_exact(account_id, avail_ids, desired_count)
         if len(media) < min_items:

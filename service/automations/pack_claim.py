@@ -254,6 +254,13 @@ def clean_action(text: str | None) -> str:
     return line if len(line) >= 3 else ""
 
 
+def stand_in_theme(claim_text: str) -> str:
+    """What an `ask_clause` with no noun says she is doing, without the count. "" when
+    the caption only says there is something in it."""
+    act = claim_text.partition(", ")[2]
+    return "" if act == FALLBACK_ACTION else act
+
+
 def substitute_clause(kinds: list[str], subject: str | None,
                       action: str = "", address: str = "") -> Claim:
     """The claim for media that is NOT what he asked for.

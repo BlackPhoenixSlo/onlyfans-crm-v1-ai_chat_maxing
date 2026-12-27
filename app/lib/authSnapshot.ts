@@ -59,12 +59,27 @@ export function readAuthSnapshot(): AuthedUserDTO | null {
  *  and short-lived, and painting a stale one on next boot would misreport
  *  who the founder is acting as until the probe lands. Clearing keeps the
  *  founder on the (correct) blocking path for that one reload. */
+const SNAPSHOT_REFRESH_MS = 60 * 60 * 1000;
+
 export function writeAuthSnapshot(user: AuthedUserDTO | null): void {
   if (!user || !user.user_id || user.impersonating) {
     clearAuthSnapshot();
     return;
   }
-  persistJSON(SNAPSHOT_KEY, { at: Date.now(), user } satisfies AuthSnapshot);
+  const existing = readJSON<AuthSnapshot>(SNAPSHOT_KEY);
+  const now = Date.now();
+  if (
+    existing &&
+    typeof existing.at === "number" &&
+    now - existing.at < SNAPSHOT_REFRESH_MS &&
+    existing.user?.user_id === user.user_id &&
+    existing.user?.username === user.username &&
+    Boolean(existing.user?.is_admin) === Boolean(user.is_admin) &&
+    !existing.user?.impersonating
+  ) {
+    return;
+  }
+  persistJSON(SNAPSHOT_KEY, { at: now, user } satisfies AuthSnapshot);
 }
 
 export function clearAuthSnapshot(): void {

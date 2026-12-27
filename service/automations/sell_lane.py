@@ -817,6 +817,13 @@ class SellLane:
             d, refused = await pack_sender.plan_ask_delivery(
                 self.account_id, fan_id, ctr, cfg=self.cfg,
                 item_tag=pack_sender.HOOK_CATEGORY)
+            if ctr.plain and (d is None or d.plan.missing):
+                d2, _ = await pack_sender.plan_ask_delivery(
+                    self.account_id, fan_id,
+                    dataclasses.replace(ctr, subject=ctr.plain, plain=None),
+                    cfg=self.cfg, item_tag=pack_sender.HOOK_CATEGORY)
+                if d2 is not None and (d is None or not d2.plan.missing):
+                    d = d2
         else:
             d, refused = await pack_sender.plan_on_ask(self.account_id, fan_id,
                                                        cfg=self.cfg)

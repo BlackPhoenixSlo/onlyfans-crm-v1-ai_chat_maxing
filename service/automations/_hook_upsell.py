@@ -42,7 +42,11 @@ from .pack_claim import voice_line_ok
 #:     {"anchor": "<iso of the unlock this cycle counts from>",
 #:      "sent": [{"w": 1, "n": 5, "msg": <offer_message_id>, "px": 2700}, ...],
 #:      "spent": [1],                 # windows closed by a resolver refusal
-#:      "checked_mid": <the last inbound message id the read ran on>}
+#:      "checked_mid": <the last inbound message id the read ran on>,
+#:      "chain": {"theme": "me in the shower", "step": 2}}
+#:
+#: `chain` is what he last bought from this lane, only with `hook_upsell_theme_chain`;
+#: a `sent` entry then carries its own `theme` and `step` too.
 #:
 #: `sent` holds at most one entry per window. A new unlock replaces the whole slot —
 #: see `cycle`.
@@ -63,6 +67,10 @@ SECOND = (14, 20)
 #: W3, W4, … — W2 again every 13 of his messages (27-33, 40-46, …) for as long as he
 #: keeps chatting inside MAX_AGE_DAYS (owner, 2026-12-27: no stop after W2).
 REPEAT_EVERY = 13
+
+#: Sets in one theme (`hook_upsell_theme_chain`). The purchase that starts the hook is
+#: step 1, so the lane itself sells steps 2 and 3.
+CHAIN_STEPS = 3
 
 #: An unlock older than this opens no cycle. A man whose last purchase was three
 #: weeks ago is not "just after a buy" by any reading of the operator's ask.
@@ -94,7 +102,8 @@ def _parse(raw) -> datetime | None:
         return None
 
 
-def cycle(state: dict | None, paid_at: datetime | None, *, slack_s: int = 0) -> dict:
+def cycle(state: dict | None, paid_at: datetime | None, *, slack_s: int = 0,
+          won: dict | None = None) -> dict:
     """The slot for the CURRENT purchase — the caller's state, or a fresh one.
 
     A new unlock starts a new cycle: one send per window means the budget is
@@ -109,6 +118,9 @@ def cycle(state: dict | None, paid_at: datetime | None, *, slack_s: int = 0) -> 
 
     `slack_s`: the ledger later corrects `purchased_at` by the detection lag, and
     that shift is the same purchase.
+
+    `won` is the themed `sent` entry he has unlocked: it carries its theme into the
+    next cycle and never decides whether there is one.
     """
     if paid_at is None:
         return {}
@@ -117,7 +129,11 @@ def cycle(state: dict | None, paid_at: datetime | None, *, slack_s: int = 0) -> 
         return dict(state or {})
     if have is not None and abs((paid_at - have).total_seconds()) <= slack_s:
         return dict(state or {})
-    return {"anchor": paid_at.isoformat()}
+    fresh = {"anchor": paid_at.isoformat()}
+    if won:
+        fresh["chain"] = {"theme": won["theme"], "step": int(won["step"]),
+                          "px": int(won.get("px") or 0)}
+    return fresh
 
 
 def _closed(state: dict | None) -> set[int]:
@@ -188,15 +204,97 @@ def stamp_spent(state: dict | None, w: int) -> dict:
     return out
 
 
+def drop_theme(state: dict | None, theme: str | None) -> dict:
+    """The vault had none of `theme`: not picked again this cycle."""
+    out = dict(state or {})
+    if theme:
+        out["over"] = list(dict.fromkeys([*(out.get("over") or []), str(theme)]))
+    return out
+
+
+def last_themed(state: dict | None) -> dict | None:
+    """The newest themed box of this cycle: the one whose unlock moves the chain on."""
+    return next((e for e in reversed((state or {}).get("sent") or [])
+                 if e.get("theme") and e.get("msg") is not None), None)
+
+
+def themes(state: dict | None) -> tuple[dict | None, list[str]]:
+    """(the chain still open, the themes that are over). A theme is over once a box of
+    it went unpaid, the vault could not serve it, or its last step sold."""
+    s = state or {}
+    over = [str(e["theme"]) for e in (s.get("sent") or []) if e.get("theme")]
+    over += s.get("over") or []
+    chain = s.get("chain")
+    if chain and int(chain["step"]) >= CHAIN_STEPS:
+        over.append(str(chain["theme"]))
+    if chain and chain["theme"] in over:
+        chain = None
+    return chain, list(dict.fromkeys(over))
+
+
+def theme_line(state: dict | None) -> str:
+    """What the read is told about the theme."""
+    chain, over = themes(state)
+    out = ("\n\nThe bridge never says the sets match or belong together. `subject` is "
+           "one plain place or outfit, e.g. 'me in the shower': no mood, no story, and "
+           "no word for how naked she is or what she does there. Only when he asks for "
+           "something himself is it what he asked for, in his words.")
+    stay = ("The next set stays in that place or outfit and goes one level further. This "
+            "comes before kinds 2 and 3: small talk about his evening is no reason to "
+            "change it. Only if he asks for something else, follow what he asks for.")
+    if chain:
+        out += (f"\n\nTHEME: {chain['theme']!r}, step {int(chain['step']) + 1} of "
+                f"{CHAIN_STEPS}. He bought the step before. {stay} Add "
+                '"same_theme": true or false to the JSON.')
+    elif not over:
+        out += f"\n\nThe set he bought last is step 1 of {CHAIN_STEPS}. {stay}"
+    if over:
+        out += ("\n\nOVER: " + ", ".join(repr(t) for t in over) + ". Nothing in the same "
+                "place or outfit, even if the chat is about it. Another place and "
+                "another outfit from the vault is reason enough: hook true, source "
+                '"more". Only his own ask for one brings it back.')
+    return out
+
+
+def same_chain(state: dict | None, same_theme: bool) -> bool:
+    """The read's `same_theme`, believed only while a theme is open."""
+    return bool(same_theme and themes(state)[0])
+
+
+def level(state: dict | None, same_theme: bool) -> str:
+    """What the next step adds to the plain theme. Nothing after a theme he passed on:
+    the new one starts gently. Broad words, or the matcher finds an item or two."""
+    chain, over = themes(state)
+    if chain and same_theme:
+        return "touching myself"
+    return "" if over else "uncovered"
+
+
+def paid_step(state: dict | None, same_theme: bool) -> int:
+    """What he paid for the step before this one, 0 when the next set starts a theme."""
+    chain, _over = themes(state)
+    return int(chain.get("px") or 0) if chain and same_theme else 0
+
+
+def themed(state: dict | None, subject: str | None, same_theme: bool) -> dict:
+    """The `theme`/`step` a box about to go out carries. A new theme starts at step 2."""
+    if not subject:
+        return {}
+    chain, _over = themes(state)
+    if chain and same_theme:
+        return {"theme": chain["theme"], "step": int(chain["step"]) + 1}
+    return {"theme": subject, "step": 2}
+
+
 def stamp_sent(state: dict | None, w: int, n: int, msg_id: int | None,
-               px: int | None) -> dict:
+               px: int | None, *, theme: dict | None = None) -> dict:
     """The CONFIRMED send. `msg_id` is the offer's own message id, which is what
     lets `own_open_offer` tell our unpaid box from anyone else's."""
     out = dict(state or {})
     out["sent"] = [*(out.get("sent") or []),
                    {"w": int(w), "n": int(n),
                     "msg": (int(msg_id) if msg_id is not None else None),
-                    "px": (int(px) if px is not None else None)}]
+                    "px": (int(px) if px is not None else None), **(theme or {})}]
     return out
 
 

@@ -200,8 +200,15 @@ class Contract:
     # and the model is far better at producing the vocabulary than a regex is.
     terms: list[str] = field(default_factory=list)
     # (floor, cap) explicitness tier HE set — see `tier_bounds`. Only the contract
-    # read fills it: a hook's `exclusions` mean "he owns that", not "no nudity".
+    # read fills it.
     tiers: tuple[str | None, str | None] = (None, None)
+
+    # The same subject without its step level, tried when `subject` finds no pack.
+    plain: str | None = None
+    # What he paid for the step before this one: the next one costs more.
+    paid_step_cents: int = 0
+    # The exclusions are themes he skipped, not words he said: a bundle may still fill.
+    skipped_only: bool = False
 
     @property
     def asked(self) -> bool:

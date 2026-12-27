@@ -9,6 +9,24 @@
  * localStorage so it survives in-app navigation that drops the query string.
  */
 
+const SHARE_TOKEN_KEY = "chatterly:share_token";
+let cachedToken: string | null | undefined;
+let storageListenerBound = false;
+
+function ensureStorageListener(): void {
+  if (storageListenerBound || typeof window === "undefined") return;
+  storageListenerBound = true;
+  window.addEventListener("storage", (e) => {
+    if (e.key === null || e.key === SHARE_TOKEN_KEY) {
+      cachedToken = undefined;
+    }
+  });
+}
+
+export function resetShareTokenCache(): void {
+  cachedToken = undefined;
+}
+
 /**
  * Read the share token from the URL or from a previously-stored localStorage
  * value. Mirrors the existing /ui/'s behavior so a user who pastes
@@ -16,18 +34,28 @@
  */
 export function resolveShareToken(): string | null {
   if (typeof window === "undefined") return null;
-  const fromUrl = new URLSearchParams(window.location.search).get("t");
-  if (fromUrl) {
-    try {
-      window.localStorage.setItem("chatterly:share_token", fromUrl);
-    } catch {
-      /* ignore quota / safari private */
+  ensureStorageListener();
+  const search = window.location.search;
+  if (search.includes("t=")) {
+    const fromUrl = new URLSearchParams(search).get("t");
+    if (fromUrl) {
+      if (cachedToken !== fromUrl) {
+        cachedToken = fromUrl;
+        try {
+          window.localStorage.setItem(SHARE_TOKEN_KEY, fromUrl);
+        } catch {
+          /* ignore quota / safari private */
+        }
+      }
+      return fromUrl;
     }
-    return fromUrl;
   }
+  if (cachedToken !== undefined) return cachedToken;
   try {
-    return window.localStorage.getItem("chatterly:share_token");
+    cachedToken = window.localStorage.getItem(SHARE_TOKEN_KEY);
+    return cachedToken;
   } catch {
+    cachedToken = null;
     return null;
   }
 }

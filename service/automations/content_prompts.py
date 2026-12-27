@@ -391,6 +391,7 @@ class Hook:
     what: str                   # ≤60 chars, the hook in the model's own words
     bridge: str                 # her ONE line, already `bridge_ok`
     contract: Contract
+    same_theme: bool = False    # read only when a THEME was given
 
 
 #: The three arms, in the order the prompt prefers them.
@@ -528,8 +529,7 @@ def _hook_system(voice: str) -> str:
         "first, then from the list. Three kinds, in this order of preference:\n"
         "1. ASK — he asks for content or names what he wants (\"I want nudes\", "
         "\"show me more\", \"toes and pussy is what im here for\"). If he has "
-        "already bought that exact thing, put it in exclusions and aim one step "
-        "further.\n"
+        "already bought that exact thing, aim one step further.\n"
         "2. SITUATION — what he is DOING, ABOUT TO DO, or WHERE HE IS (a shower, "
         "bed, the car, the gym, cooking, going to sleep, the beach, coffee) that "
         f"the creator could mirror with a clip or photos of {herself} doing the "
@@ -545,8 +545,7 @@ def _hook_system(voice: str) -> str:
         "caption, e.g. 'me in the shower', 'my kitty', 'me in the mirror'>\", "
         '"media_kind": "video"|"photo"|null, "terms": ["8-15 single lowercase '
         'words a description of that media would contain; use the vault\'s own '
-        'words"], "exclusions": ["what he already has, when he asked for '
-        'something new"], "bridge": "<ONE short line in the creator\'s voice '
+        'words"], "bridge": "<ONE short line in the creator\'s voice '
         "that answers or mirrors him — no price, no media word, no digits — e.g. "
         "'omg im literally about to hop in the shower too \U0001f648', 'fine "
         "dillon… kitty it is', 'u liked the mirror ones so… this is me "
@@ -565,7 +564,7 @@ _ASK_ONLY = ("\n\nIn this read only kind 1 (ASK) counts; answer hook:false for "
 
 async def read_hook(account_id: str, fan_id: int, *, voice: str = "her",
                     saved_effort: str | None = None, effort_pick: str = "auto",
-                    ask_only: bool = False) -> Hook | None:
+                    ask_only: bool = False, theme_line: str = "") -> Hook | None:
     """CALL 7 — is there a reason to sell him one more set right now?
 
     Returns a `Hook` whose contract the ask lane can plan on, or None. None is
@@ -613,6 +612,7 @@ async def read_hook(account_id: str, fan_id: int, *, voice: str = "her",
     if lexicon:
         user += ("\n\nTHE VAULT'S OWN WORDS (use these for terms, most common "
                  "first):\n" + ", ".join(lexicon))
+    user += theme_line
     if ask_only:
         user += _ASK_ONLY
 
@@ -662,15 +662,17 @@ async def read_hook(account_id: str, fan_id: int, *, voice: str = "her",
         for word in re.split(r"[^a-z0-9]+", str(chunk).strip().lower()):
             if 3 <= len(word) <= 24 and word not in _STOPWORDS and word not in terms:
                 terms.append(word)
-    excl = [str(x).strip() for x in (p.get("exclusions") or []) if str(x).strip()]
 
+    # No exclusions: what he owns is dropped by media id. In words ("shower
+    # photos he has") the matcher refused every unseen item of that theme.
     hook = Hook(
         source=source, what=str(p.get("what") or "")[:60], bridge=bridge,
         contract=Contract(
             is_ask=True, strict=False, subject=subject,
             media_kind=(kind if kind in MEDIA_KINDS else None),
-            terms=terms[:15], exclusions=excl[:6], quote=quote[:120],
+            terms=terms[:15], quote=quote[:120],
             company=False, own_ask=False),
+        same_theme=p.get("same_theme") is True,
     )
     log.info("hook read OK account=%s fan=%s source=%s what=%r subject=%r "
              "kind=%s terms=%d effort=%r", account_id, fan_id, hook.source,

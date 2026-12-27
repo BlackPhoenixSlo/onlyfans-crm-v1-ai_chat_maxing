@@ -126,7 +126,7 @@ from . import _ppv_caption  # the PPV caption prompt, over the media AND the man
 from . import sell_lane  # THE gate every priced send passes through (all engines)
 from . import _jev_ask
 from . import _sell_signal  # the model's own "he asked to buy" line (shadow)
-from . import _vault_pool, pack_bundle
+from . import _vault_pool, pack_bundle, pack_claim
 from . import vault_meaning
 # ppv_send owns the ONE price authority (`price_bounds`); ownership.py owns
 # the ONE ownership check (`owned_or_seen_media`, keyed on MEDIA — a fan who
@@ -1119,6 +1119,11 @@ _DEFAULTS: dict = {
     #     reason, still one send for that window. His 1st stays asks-only, above.
     #     Ships ON, inert until `hook_upsell_enabled` is.
     "hook_upsell_early_any": True,
+    #   hook_upsell_theme_chain — On: a hook pack he buys keeps its theme for the next
+    #     one, up to step 3; an unpaid one ends that theme and the next pack is about
+    #     something else. Step 3 always costs more than step 2 did, up to $200.
+    #     Ships OFF.
+    "hook_upsell_theme_chain": False,
     #   hook_upsell_effort — R4-c. The hook READ's reasoning effort, one of
     #     `_hook_upsell.EFFORT_PICKS`. "auto" is one step above the model's weakest
     #     setting; a pick the account's model does not offer falls back to auto.
@@ -1157,11 +1162,11 @@ _DEFAULTS: dict = {
 }
 
 
-async def _load_config(account_id: str) -> dict:
+async def _load_config(account_id: str, *, fresh: bool = False) -> dict:
     """ai_chatter_config_json shallow-merged over _DEFAULTS. Absent/NULL/parse
     error → defaults (disabled)."""
-    async with get_session() as s:
-        cfg = await s.get(AccountAiConfig, str(account_id))
+    from ._common import get_account_ai_config
+    cfg = await get_account_ai_config(account_id, fresh=fresh)
     raw = getattr(cfg, "ai_chatter_config_json", None) if cfg else None
     merged = dict(_DEFAULTS)
     if raw:
@@ -4618,7 +4623,7 @@ async def _run_post_buy_sale(account_id: str, payload: dict, cfg: dict) -> dict:
         """The thread or the switches may have moved while she "typed". `fired_at`
         lands BEFORE the send: jobs are at-least-once (boot requeue, retry), and a
         lost bridge is cheaper than a second one."""
-        live = await _load_config(account_id)
+        live = await _load_config(account_id, fresh=True)
         return (_all_sales_on(live)
                 and not (await _sale_stand_down(account_id, live, fan_id, tx_id))[0]
                 and await _claimed_now(update(PostBuyClaim).where(
@@ -4834,6 +4839,20 @@ async def _teaser_sold(account_id: str, fan_id: int, message_id: int) -> bool:
                 Message.fan_id == int(fan_id),
                 Message.message_id == int(message_id)))).scalar_one_or_none()
     return bool(paid)
+
+
+async def _is_the_buy(account_id: str, fan_id: int, message_id: int,
+                      bought: datetime) -> bool:
+    """Is this message the purchase he made at `bought`, not one before it? An unlock
+    stored without a date does not count: nothing says it was this one."""
+    async with get_session() as s:
+        row = (await s.execute(
+            select(Message.is_paid, Message.purchased_at).where(
+                Message.account_id == str(account_id),
+                Message.fan_id == int(fan_id),
+                Message.message_id == int(message_id)))).first()
+    return bool(row and row.is_paid and row.purchased_at and
+                (bought - row.purchased_at).total_seconds() <= _hook_upsell.ANY_SLACK_S)
 
 
 def _breakproof(ask_at: datetime | None, now: datetime) -> bool:
@@ -5335,11 +5354,8 @@ async def load_cfg_row(account_id: str) -> AccountAiConfig | None:
     inputs or the badge drifts from the behaviour it describes — which is the whole
     point of that function's docstring. It was reaching through the underscore to
     do it. Reaching for the right value was correct; the underscore was the lie."""
-    async with get_session() as s:
-        row = await s.get(AccountAiConfig, str(account_id))
-        if row is not None:
-            s.expunge(row)
-    return row
+    from ._common import get_account_ai_config
+    return await get_account_ai_config(account_id)
 
 
 async def sleep_window(account_id: str, tz_offset_minutes: int | None,
@@ -7982,6 +7998,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     hook_on = gate_on and bool(cfg.get("hook_upsell_enabled"))
     early_on = hook_on and bool(cfg.get("hook_upsell_early_ask"))
     any_on = hook_on and bool(cfg.get("hook_upsell_early_any"))
+    chain_on = hook_on and bool(cfg.get("hook_upsell_theme_chain"))
     # Not validated here: `_hook_upsell.effort_for` picks from the MODEL's own
     # list and falls back to auto on anything it does not offer, so a junk string
     # that got past the validator costs an INFO line, never a raise on the wire.
@@ -9332,9 +9349,13 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 _paid = _newest(_m.paid, _m.tip)
                 _bought, _known = await _bought_at(account_id, fan_id, _paid, now)
                 if _bought is not None and _known:
-                    _hs = _hook_upsell.cycle(
-                        fan_state(f, _hook_upsell.KEY), _bought,
-                        slack_s=_hook_upsell.ANY_SLACK_S)
+                    _hs = fan_state(f, _hook_upsell.KEY)
+                    _won = _hook_upsell.last_themed(_hs) if chain_on else None
+                    if _won and not await _is_the_buy(account_id, fan_id, _won["msg"],
+                                                      _bought):
+                        _won = None
+                    _hs = _hook_upsell.cycle(_hs, _bought, won=_won,
+                                             slack_s=_hook_upsell.ANY_SLACK_S)
                     _hook_n = await _fan_msgs_since(account_id, fan_id, _bought)
                     _hook_w = _hook_upsell.due(
                         _hs, _bought, n_since=_hook_n, now=now,
@@ -9392,7 +9413,9 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                             h = await content_prompts.read_hook(
                                 account_id, fan_id, voice=v.voice,
                                 saved_effort=cfg_row.reasoning_effort,
-                                effort_pick=effort_pick, ask_only=_asks_only)
+                                effort_pick=effort_pick, ask_only=_asks_only,
+                                theme_line=(_hook_upsell.theme_line(_hs)
+                                            if chain_on else ""))
                             # Belt and braces: the prompt is TOLD only kind 1 counts
                             # on an asks-only read, and a result that ignores it is
                             # dropped here too.
@@ -9402,9 +9425,26 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                                 log.info("ai_chatter hook upsell W0 drops source=%s "
                                          "account=%s fan=%s", h.source, account_id, fan_id)
                                 h = None
-                            if h is not None:
-                                _hook.append(h)
-                            return h.contract if h is not None else None
+                            if h is None:
+                                return None
+                            _hook.append(h)
+                            if not chain_on or (
+                                    h.source == "ask"
+                                    and not _hook_upsell.same_chain(_hs, h.same_theme)):
+                                return h.contract
+                            _plain = h.contract.subject
+                            _lvl = _hook_upsell.level(_hs, h.same_theme)
+                            return dataclasses.replace(
+                                h.contract,
+                                subject=(f"{_plain}, {_lvl}" if _plain and _lvl
+                                         else _plain),
+                                plain=_plain if _lvl else None,
+                                paid_step_cents=_hook_upsell.paid_step(
+                                    _hs, h.same_theme),
+                                skipped_only=True,
+                                # A stand-in must not bring an ended theme back.
+                                exclusions=[f"{t}, or anything else in that place"
+                                            for t in _hook_upsell.themes(_hs)[1]])
 
                         _hook_plan = await hook_lane.plan(
                             fan_id,
@@ -9455,11 +9495,14 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                                      "w=%d source=%s: %s via=hook", account_id, fan_id,
                                      _hook_w, _hook[0].source,
                                      getattr(_hook_plan.result, "reason", None))
+                            _hs = _hook_upsell.stamp_spent(
+                                _hook_upsell.stamp_checked(_hs, c.last_in_mid), _hook_w)
+                            if chain_on:
+                                _hs = _hook_upsell.drop_theme(_hs, _hook_upsell.themed(
+                                    _hs, _hook[0].contract.subject,
+                                    _hook[0].same_theme).get("theme"))
                             await set_fan_state(
-                                account_id, fan_id, _hook_upsell.KEY,
-                                _hook_upsell.stamp_spent(
-                                    _hook_upsell.stamp_checked(_hs, c.last_in_mid),
-                                    _hook_w))
+                                account_id, fan_id, _hook_upsell.KEY, _hs)
             # ── THE LIFE-EXPENSE TIP ASK takes an ORDINARY turn, and only one. Every
             # other beat outranks it (a rating, a brush-off, a buy, the ladder), a
             # paid-and-unsent custom mutes it (`_OWED_BLOCK` says "no tip ask"), and
@@ -10895,15 +10938,28 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 # the thread already promised nothing about. (`checked_mid` is not
                 # written either: that would burn the only message this window has.)
                 if kind == _TURN_HOOK_UPSELL and _sold.sold and not dry_run:
+                    _theme = (_hook_upsell.themed(_hs, _hook[0].contract.subject,
+                                                  _hook[0].same_theme)
+                              if chain_on and _hook else {})
+                    # A stand-in pack is not that theme: it starts one of its own, named
+                    # by what its caption says is inside. `missing`, not `substitute`:
+                    # that one is only set when the caption owns up to it.
+                    if _theme and _pack_plan.delivery.plan.missing:
+                        _hs = _hook_upsell.drop_theme(_hs, _theme["theme"])
+                        _theme = _hook_upsell.themed(
+                            _hs, pack_claim.stand_in_theme(
+                                _pack_plan.delivery.plan.claim.text), False)
                     await set_fan_state(
                         account_id, fan_id, _hook_upsell.KEY,
                         _hook_upsell.stamp_sent(_hs, _hook_w, _hook_n,
-                                                _sold.message_id, _sold.price_cents))
+                                                _sold.message_id, _sold.price_cents,
+                                                theme=_theme))
                     hook_upsells += 1
                     log.info("ai_chatter hook upsell SENT account=%s fan=%s w=%d n=%d "
-                             "px=%s msg=%s source=%s via=hook", account_id, fan_id,
-                             _hook_w, _hook_n, _sold.price_cents, _sold.message_id,
-                             _hook[0].source if _hook else None)
+                             "px=%s msg=%s source=%s step=%s via=hook", account_id,
+                             fan_id, _hook_w, _hook_n, _sold.price_cents,
+                             _sold.message_id, _hook[0].source if _hook else None,
+                             _theme.get("step"))
             # §3.4 — record the REALIZED inbound→send latency + bubble count at the SEND
             # site (not the drawn delay at decide() time), rolling last 20. Fed back into
             # the next tick's RhythmCtx so the soft fast-reply nudge can see the history.

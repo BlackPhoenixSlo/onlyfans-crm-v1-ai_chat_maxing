@@ -791,6 +791,24 @@ export default function UpsellerTab({ accountId }: { accountId: string | null })
                 </span>
               </span>
             </label>
+            <label className="flex items-start gap-2 cursor-pointer text-sm">
+              <input type="checkbox" className="mt-0.5"
+                checked={!!cfg.hook_upsell_theme_chain}
+                disabled={!cfg.hook_upsell_enabled}
+                onChange={(e) => set({ hook_upsell_theme_chain: e.target.checked })} />
+              <span>
+                <span className="font-medium">
+                  Build on a theme (3 steps)
+                </span>
+                <span className="block text-fg-dim text-xs">
+                  On: when he buys one of these packs, the next one goes a step further
+                  on the same theme and costs more, up to $200. If he skips one, the next
+                  is about something else.
+                  If he asks for something, that comes first. Works best with several
+                  described sets per theme in the vault.
+                </span>
+              </span>
+            </label>
             <label className="space-y-1 block">
               <div className="text-fg-dim text-xs">Hook read effort</div>
               <select className={`${INPUT} w-full md:w-40`}

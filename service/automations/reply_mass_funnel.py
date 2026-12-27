@@ -205,8 +205,8 @@ def _wait_minutes(intervals: list[int], check_count: int) -> int:
 # ── Model resolution (per-account / per-purpose override, 19 §4) ──────
 
 async def _load_persona(account_id: str) -> str:
-    async with get_session() as s:
-        cfg = await s.get(AccountAiConfig, account_id)
+    from ._common import get_account_ai_config
+    cfg = await get_account_ai_config(account_id)
     return (cfg.persona if cfg and cfg.persona else "").strip() or (
         "You are a warm, flirty OnlyFans creator chatting with one of your fans."
     )

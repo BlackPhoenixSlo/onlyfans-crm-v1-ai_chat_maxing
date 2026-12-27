@@ -93,8 +93,10 @@ import {
   surfaceOf,
   unseenCountOf,
   SURFACE_VALUES,
+  flushMoneySnapshotWrite,
+  peekPendingMoneySnapshot,
+  scheduleMoneySnapshotWrite,
   writeDock,
-  writeMoneySnapshot,
   writeSeenTs,
   type DockState,
   type NotificationItem,
@@ -570,10 +572,12 @@ function MoneyRailPanel({
   const dataSig = listQueries.map((q) => q.dataUpdatedAt).join(",");
 
   // Mirror every real fetch into the snapshot for the NEXT page load.
-  // Read-merge-write so accounts outside the current pick keep their rows.
+  // Debounced in moneyRailStorage so multi-account startup fan-out coalesces
+  // into one write, flushes on unmount, and cancels cleanly on identity wipe.
   useEffect(() => {
     if (!mounted) return;
-    const map = readMoneySnapshot();
+    const base = peekPendingMoneySnapshot() ?? readMoneySnapshot();
+    const map: SnapshotMap = { ...base };
     let dirty = false;
     listQueries.forEach((q, i) => {
       const def = queryDefs[i];
@@ -583,9 +587,11 @@ function MoneyRailPanel({
       map[key] = { at: q.dataUpdatedAt, items: q.data.slice(0, SNAPSHOT_MAX_ITEMS).map(slimNotif) };
       dirty = true;
     });
-    if (dirty) writeMoneySnapshot(map);
+    if (dirty) scheduleMoneySnapshotWrite(map);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mounted, dataSig]);
+
+  useEffect(() => () => flushMoneySnapshotWrite(), []);
 
   // Accounts still on placeholder rows — their fetch hasn't landed yet, so
   // their rows render dimmed until it does. Not memoised: trivially cheap,

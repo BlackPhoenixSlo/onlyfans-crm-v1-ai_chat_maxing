@@ -30,8 +30,8 @@ async def load_clock_tz(account_id: str) -> int | None:
     """Creator-local offset in MINUTES for the prompt clock. IANA `timezone`
     wins (DST-correct); legacy `utc_offset` hours is the fallback; None when
     neither is set — and None means NO clock line, never the server's clock."""
-    async with get_session() as s:
-        cfg = await s.get(AccountAiConfig, account_id)
+    from . import _common
+    cfg = await _common.get_account_ai_config(account_id)
     if cfg is None:
         return None
     return rhythm.tz_offset_for(getattr(cfg, "timezone", None),

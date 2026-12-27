@@ -222,7 +222,8 @@ class _BundleCtx:
             return
         # When the fan stated explicit exclusions (e.g. "no socks"), never pad
         # outside resolver-verified `deduped` candidates on a subject ask.
-        if not self.generic and self.contract.exclusions:
+        if (not self.generic and self.contract.exclusions
+                and not self.contract.skipped_only):
             return
         excl = self.fill_exclude | set(chosen)
         extra_shoot = (

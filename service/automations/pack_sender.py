@@ -395,7 +395,8 @@ async def _price_and_compose(account_id: str, fan_id: int, avail_ids: list[int],
                              empty: PackPlan, *,
                              min_items: int = MIN_ITEMS,
                              desired_count: int | None = None,
-                             first: Collection[int] = ()) -> _Priced:
+                             first: Collection[int] = (),
+                             paid_step_cents: int = 0) -> _Priced:
     """Quote the fan, then fill the quote with content. Identical for every source.
 
     🚨 This is the half `plan_ask` used to COPY from `plan_pack`. Ten of the two
@@ -412,7 +413,7 @@ async def _price_and_compose(account_id: str, fan_id: int, avail_ids: list[int],
     """
     pack = await negotiate_pack(account_id, fan_id, item, avail_ids, cfg,
                                 min_items=min_items, desired_count=desired_count,
-                                first=first)
+                                first=first, paid_step_cents=paid_step_cents)
     if pack.refusal == REFUSE_NO_PRICE:
         return _Priced([], 0, 0, item.id,
                        replace(empty, item_id=item.id, refusal=REFUSE_NO_PRICE))
@@ -720,7 +721,9 @@ async def _plan_ask_from(account_id: str, fan_id: int,
     priced = await _price_and_compose(account_id, fan_id, avail_ids, item, cfg,
                                       empty, min_items=eff_min,
                                       desired_count=desired_count,
-                                      first=pool.sold)
+                                      first=pool.sold,
+                                      paid_step_cents=(contract.paid_step_cents
+                                                       if fits else 0))
     if priced.refusal is not None:
         return priced.refusal
 

@@ -574,8 +574,8 @@ async def _load_persona(account_id: str) -> str:
     """Her full identity preamble — prose, location, canon. All of it is
     account-constant, so it is composed once per run here rather than threaded
     through the builders per fan. ai_chatter imports this same loader."""
-    async with get_session() as s:
-        cfg = await s.get(AccountAiConfig, account_id)
+    from ._common import get_account_ai_config
+    cfg = await get_account_ai_config(account_id)
     return compose_persona(cfg, fallback=(
         "You are a warm, flirty OnlyFans creator chatting with one of your fans."))
 
