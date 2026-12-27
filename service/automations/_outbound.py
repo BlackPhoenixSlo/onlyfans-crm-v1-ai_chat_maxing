@@ -6,6 +6,7 @@ text" and "we start splitting it into bubbles" —
 
     guard_offplatform  →  verify_self_consistency  →  guard again, if it
                                                       rewrote  →  strip_emojis
+                                                      →  drop_false_teases
 
 Four engines (ai_chatter, welcome_chatter_for_info, autoreply, and a since-retired drill) each
 hand-copied that sequence, and it drifted, because "did someone remember to paste
@@ -29,6 +30,7 @@ emojis and the engine answering most of the messages was still sending them. Tod
   guard_offplatform            ✓           ✓           ✓
   verify_self_consistency      ✓           ✓           ✗
   strip_emojis               gated       gated       gated
+  drop_false_teases            ✓           ✓           ✓
 
 Each engine's membership is declared at its call site and pinned by
 test_outbound.case_every_engine_declares_its_guard_set.
@@ -56,6 +58,7 @@ from . import _voice
 from ._common import guard_offplatform, strip_emojis
 from ._markers import strip_narration
 from ._persona import verify_self_consistency
+from .pack_claim import drop_false_teases
 
 log = logging.getLogger("of-relay.automation.outbound")
 
@@ -110,8 +113,10 @@ async def finalize_draft(
          the strip too. Skipped when the verifier returned the draft unchanged,
          which is the common case (no contradiction ⇒ no rewrite), so this costs
          nothing on the path that matters.
-      4. `strip_emojis` last, before the split, so the emoji-aware bubble logic
+      4. `strip_emojis` before the split, so the emoji-aware bubble logic
          downstream simply never sees them.
+      5. `drop_false_teases`: a bubble promising a next set, or calling a paid one
+         his, is dropped. "" when that was all she said; callers skip an empty draft.
 
     The rng seed is `f"{fan_id}:{text}"`, seeded off the draft as the strip left
     it. For a draft with no `*...*` span — nearly all of them — that is
@@ -137,7 +142,7 @@ async def finalize_draft(
         text = fixed
     if strip_emoji:
         text = strip_emojis(text)
-    return text, leak
+    return drop_false_teases(text), leak
 
 
 def _guard(text: str, *, account_id: str, fan_id: int, purpose: str,

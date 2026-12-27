@@ -53,7 +53,74 @@ _VOICE_BAN = re.compile(r"[0-9$€£]|\bpics?\b|\bphotos?\b|\bvideos?\b|\bset\b"
 
 
 def _banned(line: str) -> bool:
-    return bool(_VOICE_BAN.search(line)) or declines(line)
+    return bool(_VOICE_BAN.search(line)) or declines(line) or false_tease(line)
+
+
+# Owner, 2026-12-27: "part 2 is coming" and "just unlocked this for u" never go out.
+# The first sells a set that may not exist, the second says a priced one is his already.
+# "u just unlocked it" is him, and true; so is "i unlocked my phone for u". A bubble
+# this matches is dropped, so an arm needs the set in it, or nothing at all between
+# the word and him.
+_THING = r"(?:door|phone|car|gate|house|laptop|room|bike)s?\b"
+_NOUN = r"(?:one|sets?|vids?|videos?|pics?|photos?|clips?|stuff|content)\b"
+_SET = (r"(?:(?:this|it|that|these|those|them|something)\b(?!\s+(?:[\w']+\s+)?" + _THING + r")"
+        r"|(?:(?!" + _THING + r")[\w']+\s+){0,3}?(?:(?:surprise|something)\b|" + _NOUN + r"))")
+_FOR_U = r"(?:for|4)\s+(?:u|you|ya)\b"
+_SOON = r"(?:soon|tonight|tomorrow|tmrw|later|next)\b"
+_ADV = r"(?:(?:just|already|finally|even|have|had|really|actually|only|literally|legit|def)\s+)*"
+# Whoever unlocked it when it was not her. Captured, because a match with it is no tease.
+_HIM = (r"(?:\b(?P<him%d>u|you|ya|who|some(?:one|body)|" + _THING + r"(?:'?s)?(?:\s+is)?)"
+        r"(?:'?ve)?\s+)?")
+_FALSE_TEASE = re.compile(
+    r"\b(?:(?:part|pt\.?)\s*#?\s*(?:[2-9]|two|three|ii+)|2nd part)\b(?!\s+of\s+(?!(?:it|this|these)\b"
+    r"|(?:my|the|that)\s+(?:[\w']+\s+){0,2}?" + _NOUN + r"))"
+    r"|\b(?:more|another (?:one|set)|(?:next|second) (?:one|part|set)"
+    r"|the rest(?: of (?:it|them))?)(?:'?s)?\s+(?:(?:is|are|def|already)\s+)*"
+    r"(?:coming|on (?:the|its) way)\b(?!\s+(?:over|home|back)\b)"
+    r"|\bsend(?:ing)?\s+(?:(?:u|you)\s+)?the rest\s+" + _SOON +
+    r"|\b(?:something|surprise|sets?|vids?|pics?)\s+(?:[\w']+\s+){0,2}?coming\s+(?:up\s+)?"
+    + _SOON +
+    r"|\b(?:it'?s|consider it)\s+(?:(?:all|already|def|finally)\s+)*unlocked\b(?!(?:\s+(?:yet|now))?\s*\?)"
+    r"|" + _HIM % 1 + _ADV + r"\bunlock(?:ed|ing)\s+(?:" + _SET + r"\s+(?:[\w']+\s+){0,3}?"
+    r"|(?:(?:just|now|already|here)\s+)?)" + _FOR_U +
+    r"|" + _HIM % 2 + r"(?:\bi(?:'?ve)?\s+" + _ADV + r"unlocked"
+    r"|\b" + _ADV + r"just\s+unlocked(?!\s+" + _SET + r"\s*\?))\s+" + _SET +
+    r"|\b(?:i'?ll|i will|i can|gonna|imma|let me|lemme|me to)\s+(?:just\s+)?unlock\s+"
+    r"(?:" + _SET + r"\s+(?:[\w']+\s+){0,3}?)?" + _FOR_U, re.I)
+
+_UNLOCKED = re.compile(r"\bunlock(?:ed|ing)\b", re.I)
+_ASKS_HIM = re.compile(r"\bunlock(?:ed|ing)\b(?:\s+" + _SET + r")?"
+                       r"(?:\s+yet\b|(?:\s+(?:already|now|tonight|today|soon|later))?\s*\?)", re.I)
+_FOR_U_THEN = re.compile(r"\b" + _FOR_U + r"\s+" + _ADV + r"unlock(?:ed|ing)(?:\s+" + _SET + r"|$)",
+                         re.I)
+
+
+def false_tease(line: str | None) -> bool:
+    return any(not (m["him1"] or m["him2"])
+               for m in _FALSE_TEASE.finditer(str(line or "")))
+
+
+def drop_false_teases(text: str | None) -> str:
+    """Her reply without the bubbles that promise a next set or call a paid one his."""
+    said = str(text or "").strip()
+    lines = [x for x in said.split("\n") if x.strip()]
+    kept = [x for x in lines if not false_tease(x)]
+    kept = [x for i, x in enumerate(kept)
+            if not _split_unlock(x, kept[i - 1] if i else "", "".join(kept[i + 1:i + 2]))]
+    return said if len(kept) == len(lines) else "\n".join(kept)
+
+
+def _split_unlock(line: str, before: str, after: str) -> bool:
+    """"something just for u" / "unlocked it" is the same phrase cut in two bubbles.
+    A question is about whether HE unlocked it."""
+    if not _UNLOCKED.search(line) or _ASKS_HIM.search(line):
+        return False
+    return (false_tease(_words(f"{line} {after}"))
+            or bool(_FOR_U_THEN.search(_words(f"{before} {line}"))))
+
+
+def _words(text: str) -> str:
+    return " ".join(re.findall(r"[\w']+", text))
 
 
 _REPLY_MAX_CHARS = 600        # OF truncates the chat-list preview past this
@@ -144,6 +211,11 @@ def render_clause(category: str, rung: str, kinds: list[str]) -> Claim:
 
 
 _NOUN_MAX_CHARS = 60
+# "7 vids of leggings" reads like a shop: what is worn is worn by her.
+_WORN = re.compile(
+    r"(?:(?!me\b|my\b|in\b)[a-z]+ ){0,2}(?:leggings|lingerie|bikinis?|panties|thongs?|stockings"
+    r"|heels|jeans|skirts?|dress(?:es)?|bras?|lace|swimsuits?|pantyhose|fishnets|tights"
+    r"|yoga pants|shorts|socks|uniforms?)(?: (?:on|in|at) .+)?", re.I)
 
 
 def _his_noun(subject: str | None) -> str:
@@ -197,7 +269,9 @@ def ask_clause(kinds: list[str], subject: str | None,
     body, n = _media_phrase(kinds)
     noun = _his_noun(subject)
     if noun:
-        return Claim(f"{body} of {noun}", n)
+        her = ("me " if re.match(r"(?:wearing|in)\s", noun, re.I)
+               else "me in " if _WORN.fullmatch(noun) else "")
+        return Claim(f"{body} of {her}{noun}", n)
     act = clean_action(action)
     return Claim(f"{body}, {act}" if act else body, n)
 

@@ -2430,11 +2430,6 @@ async def push_nick_and_notes(client, account_id: str, fan_id: int, *,
     if note_ok:
         mirror["notes"] = notes
     if mirror:
-        try:
-            import relay_cache  # noqa: PLC0415
-            relay_cache.invalidate("get_user", str(account_id), match=lambda ex: ex == (str(int(fan_id)),))
-        except Exception:
-            pass
         now = datetime.utcnow()
         mirror["updated_at"] = now
         async with get_session() as s:
@@ -2443,6 +2438,9 @@ async def push_nick_and_notes(client, account_id: str, fan_id: int, *,
                 .values(account_id=str(account_id), fan_id=int(fan_id), **mirror)
                 .on_conflict_do_update(index_elements=["account_id", "fan_id"], set_=mirror)
             )
+        import relay_cache  # noqa: PLC0415
+        # Again after the commit: a profile read since the client's bust may carry the old mirror.
+        relay_cache.invalidate_fan(account_id, fan_id, profile=True)
     return nick_ok, note_ok
 
 

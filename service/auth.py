@@ -265,6 +265,12 @@ async def assert_employee_filter_owned(employee_id: int | None) -> None:
         raise HTTPException(status_code=403, detail="not your employee")
 
 
+# False while a request is let through the share gate on a signed session
+# cookie alone. If that session is gone the caller is anonymous and never
+# proved the share token, so the anonymous escape hatch must not open for it.
+share_gate_passed: ContextVar[bool] = ContextVar("share_gate_passed", default=True)
+
+
 def allow_anonymous_account_access() -> bool:
     """The escape hatch for the fail-closed gate below. Default OFF.
 
@@ -273,8 +279,8 @@ def allow_anonymous_account_access() -> bool:
     a lockout is a one-line revert plus a restart, never a redeploy.
     Read per call, not captured at import, so a test can flip it.
     """
-    return os.environ.get("ALLOW_ANONYMOUS_ADMIN", "0").strip().lower() \
-        in ("1", "true", "yes", "on")
+    return share_gate_passed.get() and os.environ.get(
+        "ALLOW_ANONYMOUS_ADMIN", "0").strip().lower() in ("1", "true", "yes", "on")
 
 
 def assert_principal() -> frozenset[str] | None:

@@ -31,6 +31,10 @@ import accounts as account_registry
 import lane_config
 import live_rev
 import proxies as proxy_registry
+# Writes to fan profiles/inbox rows, lists, pins, chat media, history and
+# schedules bust relay_cache here (fansly_backend's shim subclass mirrors it);
+# routes and automations rely on that.
+import relay_cache
 from of_signer import sign
 
 # Dedicated logger so proxy/upstream errors are filterable from the rest
@@ -642,8 +646,10 @@ class OFClient:
     def set_list_pinned_to_chat(self, list_id: int | str, pinned: bool) -> dict:
         """PATCH /api2/v2/lists/{id} — pin/unpin a fan list as a chat folder.
         Captured DevTools: `{"isPinnedToChat": true|false}`."""
-        return self.request_json("PATCH", f"{API_BASE}/lists/{list_id}",
-                                  json_body={"isPinnedToChat": pinned})
+        out = self.request_json("PATCH", f"{API_BASE}/lists/{list_id}",
+                                 json_body={"isPinnedToChat": pinned})
+        relay_cache.bust_for(self, relay_cache.invalidate_folders)
+        return out
 
     def get_messages(self, chat_id: str | int, *, limit: int = 10,
                      order: str = "desc", before_id: str | int | None = None,
@@ -1590,8 +1596,10 @@ class OFClient:
             body.get("userTags") or [], body.get("rfTag") or [],
             body.get("giphyId"),
         )
-        return self._post_dropping_auto_cotag(
+        out = self._post_dropping_auto_cotag(
             f"{API_BASE}/chats/{chat_id}/messages", body, retry_plan)
+        relay_cache.bust_for(self, relay_cache.invalidate_sent, chat_id, media=bool(media_files))
+        return out
 
     # ── Chat message-level writes — VERIFIED LIVE ──────────────
     # All four paths are under /messages/{id}/..., NOT /chats/{cid}/messages/{mid}/...
@@ -1610,7 +1618,9 @@ class OFClient:
         so callers that may want to follow up with an "unsend from all"
         should always pass it."""
         body: dict | None = {"withUserId": int(with_user_id)} if with_user_id is not None else None
-        return self.delete_json(f"{API_BASE}/messages/{message_id}", json_body=body)
+        out = self.delete_json(f"{API_BASE}/messages/{message_id}", json_body=body)
+        relay_cache.bust_for(self, relay_cache.invalidate_unsend, with_user_id)
+        return out
 
     def like_message(self, message_id: int) -> Any:
         """POST /api2/v2/messages/{message_id}/like → {success, isLiked: true}.
@@ -1643,12 +1653,16 @@ class OFClient:
         but doesn't reliably make the message appear in the chat's pinned list.
         Captured curl 2026-05-20 confirms the long path is what the live UI
         sends."""
-        return self.post_json(f"{API_BASE}/messages/{message_id}/pin/user/{user_id}")
+        out = self.post_json(f"{API_BASE}/messages/{message_id}/pin/user/{user_id}")
+        relay_cache.bust_for(self, relay_cache.invalidate_fan, user_id, pins=True)
+        return out
 
     def unpin_message(self, message_id: int, user_id: int | str) -> Any:
         """DELETE /api2/v2/messages/{message_id}/pin/user/{user_id} → {success: true}.
         Mirrors pin_message — same path, DELETE method."""
-        return self.delete_json(f"{API_BASE}/messages/{message_id}/pin/user/{user_id}")
+        out = self.delete_json(f"{API_BASE}/messages/{message_id}/pin/user/{user_id}")
+        relay_cache.bust_for(self, relay_cache.invalidate_fan, user_id, pins=True)
+        return out
 
     def get_pinned_messages(self, chat_id: str | int, *, limit: int = 50) -> list[dict]:
         """GET /api2/v2/chats/{chat_id}/messages?filter=pinned — a chat's pinned
@@ -1700,11 +1714,15 @@ class OFClient:
     def hide_chat(self, chat_id: str | int) -> Any:
         """POST /api2/v2/chats/{chat_id}/hide — removes from the inbox view.
         The chat still exists; the fan can still message you."""
-        return self.post_json(f"{API_BASE}/chats/{chat_id}/hide")
+        out = self.post_json(f"{API_BASE}/chats/{chat_id}/hide")
+        relay_cache.bust_for(self, relay_cache.invalidate_inbox, chat_id)
+        return out
 
     def unhide_chat(self, chat_id: str | int) -> Any:
         """DELETE /api2/v2/chats/{chat_id}/hide."""
-        return self.delete_json(f"{API_BASE}/chats/{chat_id}/hide")
+        out = self.delete_json(f"{API_BASE}/chats/{chat_id}/hide")
+        relay_cache.bust_for(self, relay_cache.invalidate_inbox, chat_id)
+        return out
 
     def chat_media(
         self,
@@ -1767,17 +1785,25 @@ class OFClient:
 
     def block_user(self, user_id: str | int) -> Any:
         """POST /api2/v2/users/{user_id}/block. VERIFIED LIVE."""
-        return self.post_json(f"{API_BASE}/users/{user_id}/block")
+        out = self.post_json(f"{API_BASE}/users/{user_id}/block")
+        relay_cache.bust_for(self, relay_cache.invalidate_inbox, user_id)
+        return out
 
     def unblock_user(self, user_id: str | int) -> Any:
-        return self.delete_json(f"{API_BASE}/users/{user_id}/block")
+        out = self.delete_json(f"{API_BASE}/users/{user_id}/block")
+        relay_cache.bust_for(self, relay_cache.invalidate_inbox, user_id)
+        return out
 
     def restrict_user(self, user_id: str | int) -> Any:
         """POST /api2/v2/users/{user_id}/restrict. VERIFIED LIVE."""
-        return self.post_json(f"{API_BASE}/users/{user_id}/restrict")
+        out = self.post_json(f"{API_BASE}/users/{user_id}/restrict")
+        relay_cache.bust_for(self, relay_cache.invalidate_inbox, user_id)
+        return out
 
     def unrestrict_user(self, user_id: str | int) -> Any:
-        return self.delete_json(f"{API_BASE}/users/{user_id}/restrict")
+        out = self.delete_json(f"{API_BASE}/users/{user_id}/restrict")
+        relay_cache.bust_for(self, relay_cache.invalidate_inbox, user_id)
+        return out
 
     # ── Follow / subscribe (creator → fan re-engagement) ──────
     # Endpoints read straight out of OnlyFans' own web bundle (app.js), NOT
@@ -1800,21 +1826,27 @@ class OFClient:
     def follow_user(self, user_id: str | int) -> Any:
         """POST /api2/v2/users/{id}/subscribe — follow/subscribe to a user.
         FREE only when their subscribePrice == 0; otherwise it PAYS. Gate first."""
-        return self.post_json(f"{API_BASE}/users/{user_id}/subscribe", json_body={})
+        out = self.post_json(f"{API_BASE}/users/{user_id}/subscribe", json_body={})
+        relay_cache.bust_for(self, relay_cache.invalidate_fan, user_id, profile=True)
+        return out
 
     def unfollow_user(self, user_id: str | int, *, reason_id: int = 1) -> Any:
         """DELETE /api2/v2/users/{id}/subscribe — unfollow/unsubscribe.
         `reason` is REQUIRED: an empty body 400s ("Invalid reason"); reason=1
         is accepted. VERIFIED LIVE 2026-07-23 (Ava→jaka)."""
-        return self.delete_json(f"{API_BASE}/users/{user_id}/subscribe",
-                                json_body={"reason": reason_id})
+        out = self.delete_json(f"{API_BASE}/users/{user_id}/subscribe",
+                               json_body={"reason": reason_id})
+        relay_cache.bust_for(self, relay_cache.invalidate_fan, user_id, profile=True)
+        return out
 
     def resubscribe_user(self, user_id: str | int) -> Any:
         """POST /api2/v2/users/{id}/resubscribe — re-follow a LAPSED/EXPIRED
         relationship. NOT for a just-unfollowed one: there it 400s
         ("Resubscribe failed.") and the re-follow must go through
         /subscribe instead. VERIFIED LIVE 2026-07-23 (Ava→jaka)."""
-        return self.post_json(f"{API_BASE}/users/{user_id}/resubscribe", json_body={})
+        out = self.post_json(f"{API_BASE}/users/{user_id}/resubscribe", json_body={})
+        relay_cache.bust_for(self, relay_cache.invalidate_fan, user_id, profile=True)
+        return out
 
     def recent_expired_subscribers(self) -> Any:
         """GET /api2/v2/subscriptions/subscribers/recent-expired?skip_users=all —
@@ -2064,10 +2096,12 @@ class OFClient:
         """PATCH /api2/v2/users/me with `{replyOnSubscribe: bool}` — the
         master switch for whether OF fires the welcome template on new
         subs. Independent from whether the template content exists."""
-        return self.request_json(
+        result = self.request_json(
             "PATCH", f"{API_BASE}/users/me",
             json_body={"replyOnSubscribe": bool(enabled)},
         )
+        relay_cache.bust_for(self, relay_cache.invalidate_self_profile)
+        return result
 
     # ── Subscription bundles ──────────────────────────────────
 
@@ -2080,12 +2114,16 @@ class OFClient:
         """POST /api2/v2/subscriptions/bundles. `months` ∈ {3,6,12}, `discount` %."""
         body: dict[str, Any] = {"months": months, "price": price}
         if discount is not None: body["discount"] = discount
-        return self.post_json(f"{API_BASE}/subscriptions/bundles",
-                              json_body=body)
+        result = self.post_json(f"{API_BASE}/subscriptions/bundles",
+                                json_body=body)
+        relay_cache.bust_for(self, relay_cache.invalidate_self_profile)
+        return result
 
     def delete_bundle(self, bundle_id: int) -> Any:
         """DELETE /api2/v2/subscriptions/bundles/{id}."""
-        return self.delete_json(f"{API_BASE}/subscriptions/bundles/{bundle_id}")
+        result = self.delete_json(f"{API_BASE}/subscriptions/bundles/{bundle_id}")
+        relay_cache.bust_for(self, relay_cache.invalidate_self_profile)
+        return result
 
     # ── Promotion campaigns (write side) ──────────────────────
     # /promotions returns every promo type (all / expired / trial / offer)
@@ -2191,7 +2229,9 @@ class OFClient:
         """
         if not fields:
             raise ValueError("at least one field required")
-        return self.request_json("PATCH", f"{API_BASE}/users/me", json_body=fields)
+        result = self.request_json("PATCH", f"{API_BASE}/users/me", json_body=fields)
+        relay_cache.bust_for(self, relay_cache.invalidate_self_profile)
+        return result
 
     # FAN NOTES + CUSTOM NAME: not native OF endpoints.
     # OnlyFansAPI exposes `PUT /fans/{id}/{notes,custom-name}` but these are
@@ -2226,8 +2266,10 @@ class OFClient:
             "userIds": [int(chat_id)],
         }
         retry_plan = self._apply_cotags(body, media_files, tagged_users, auto_tag)
-        return self._post_dropping_auto_cotag(
+        out = self._post_dropping_auto_cotag(
             f"{API_BASE}/messages/queue", body, retry_plan)
+        relay_cache.bust_for(self, relay_cache.invalidate_schedules)
+        return out
 
     def schedule_mass_message(self, *, text: str, scheduled_date: str,
                               user_ids: list[int] | None = None,
@@ -2282,12 +2324,18 @@ class OFClient:
         retry_plan = self._apply_cotags(body, media_files, tagged_users, auto_tag)
         if giphy_id:
             body["giphyId"] = str(giphy_id)
-        return self._post_dropping_auto_cotag(
+        out = self._post_dropping_auto_cotag(
             f"{API_BASE}/messages/queue", body, retry_plan)
+        relay_cache.bust_for(self, relay_cache.invalidate_schedules)
+        return out
 
     def cancel_scheduled(self, queue_id: int) -> Any:
         """DELETE /api2/v2/messages/queue/{queue_id} — cancel a scheduled send."""
-        return self.delete_json(f"{API_BASE}/messages/queue/{queue_id}")
+        out = self.delete_json(f"{API_BASE}/messages/queue/{queue_id}")
+        # Also unsends a past mass broadcast from every recipient's chat.
+        relay_cache.bust_for(self, relay_cache.invalidate_schedules)
+        relay_cache.bust_for(self, relay_cache.invalidate_unsend)
+        return out
 
     def send_mass_message(self, text: str, *,
                           user_lists: list[str | int] | None = None,
@@ -2355,8 +2403,12 @@ class OFClient:
             # of `mediaFiles`. OF web includes GIFs on broadcasts; mirror the
             # field so the relay forwards rather than dropping silently.
             body["giphyId"] = str(giphy_id)
-        return self._post_dropping_auto_cotag(
+        out = self._post_dropping_auto_cotag(
             f"{API_BASE}/messages/queue", body, retry_plan)
+        relay_cache.bust_for(self, relay_cache.invalidate_schedules)
+        if not scheduled_date:
+            relay_cache.bust_for(self, relay_cache.invalidate_sent, media=bool(media_files))
+        return out
 
     # ── Posts: write ───────────────────────────────────────────
 
@@ -2390,8 +2442,10 @@ class OFClient:
         if expire_period is not None: body["expirePeriod"] = expire_period
         if giphy_id:            body["giphyId"] = str(giphy_id)
         retry_plan = self._apply_cotags(body, media_files, tagged_users, auto_tag)
-        return self._post_dropping_auto_cotag(
+        out = self._post_dropping_auto_cotag(
             f"{API_BASE}/posts", body, retry_plan)
+        relay_cache.bust_for(self, relay_cache.invalidate_schedules)
+        return out
 
     def edit_post(self, post_id: int, *,
                   text: str | None = None,
@@ -2402,11 +2456,15 @@ class OFClient:
         if text is not None:        body["text"] = text
         if price is not None:       body["price"] = price
         if media_files is not None: body["mediaFiles"] = media_files
-        return self.put_json(f"{API_BASE}/posts/{post_id}", json_body=body)
+        out = self.put_json(f"{API_BASE}/posts/{post_id}", json_body=body)
+        relay_cache.bust_for(self, relay_cache.invalidate_schedules)
+        return out
 
     def delete_post(self, post_id: int) -> Any:
         """DELETE /api2/v2/posts/{post_id}."""
-        return self.delete_json(f"{API_BASE}/posts/{post_id}")
+        out = self.delete_json(f"{API_BASE}/posts/{post_id}")
+        relay_cache.bust_for(self, relay_cache.invalidate_schedules)
+        return out
 
     def like_post(self, post_id: int) -> Any:
         """POST /api2/v2/posts/{post_id}/favorites/{user_id}.
@@ -2434,34 +2492,48 @@ class OFClient:
 
     def create_list(self, name: str) -> Any:
         """POST /api2/v2/lists — create custom fan list."""
-        return self.post_json(f"{API_BASE}/lists", json_body={"name": name})
+        out = self.post_json(f"{API_BASE}/lists", json_body={"name": name})
+        relay_cache.bust_for(self, relay_cache.invalidate_lists)
+        return out
 
     def rename_list(self, list_id: str | int, name: str) -> Any:
         """PATCH /api2/v2/lists/{list_id} — OF uses PATCH (not PUT) for list rename.
         VERIFIED LIVE. Returns the full updated list object."""
-        return self.request_json("PATCH", f"{API_BASE}/lists/{list_id}", json_body={"name": name})
+        out = self.request_json("PATCH", f"{API_BASE}/lists/{list_id}", json_body={"name": name})
+        relay_cache.bust_for(self, relay_cache.invalidate_lists)
+        return out
 
     def delete_list(self, list_id: int) -> Any:
         """DELETE /api2/v2/lists/{list_id}."""
-        return self.delete_json(f"{API_BASE}/lists/{list_id}")
+        out = self.delete_json(f"{API_BASE}/lists/{list_id}")
+        relay_cache.bust_for(self, relay_cache.invalidate_lists)
+        return out
 
     def add_user_to_list(self, list_id: int, user_id: int) -> Any:
         """POST /api2/v2/lists/{list_id}/users/{user_id}."""
-        return self.post_json(f"{API_BASE}/lists/{list_id}/users/{user_id}")
+        out = self.post_json(f"{API_BASE}/lists/{list_id}/users/{user_id}")
+        relay_cache.bust_for(self, relay_cache.invalidate_lists, user_id)
+        return out
 
     def remove_user_from_list(self, list_id: int, user_id: int) -> Any:
         """DELETE /api2/v2/lists/{list_id}/users/{user_id}."""
-        return self.delete_json(f"{API_BASE}/lists/{list_id}/users/{user_id}")
+        out = self.delete_json(f"{API_BASE}/lists/{list_id}/users/{user_id}")
+        relay_cache.bust_for(self, relay_cache.invalidate_lists, user_id)
+        return out
 
     # ── Labels (fan tags): write ───────────────────────────────
 
     def add_label_to_user(self, label_id: int, user_id: int) -> Any:
         """POST /api2/v2/labels/{label_id}/users/{user_id}."""
-        return self.post_json(f"{API_BASE}/labels/{label_id}/users/{user_id}")
+        out = self.post_json(f"{API_BASE}/labels/{label_id}/users/{user_id}")
+        relay_cache.bust_for(self, relay_cache.invalidate_fan, user_id, profile=True)
+        return out
 
     def remove_label_from_user(self, label_id: int, user_id: int) -> Any:
         """DELETE /api2/v2/labels/{label_id}/users/{user_id}."""
-        return self.delete_json(f"{API_BASE}/labels/{label_id}/users/{user_id}")
+        out = self.delete_json(f"{API_BASE}/labels/{label_id}/users/{user_id}")
+        relay_cache.bust_for(self, relay_cache.invalidate_fan, user_id, profile=True)
+        return out
 
     # ── Subscriber tools ───────────────────────────────────────
 
@@ -2475,20 +2547,24 @@ class OFClient:
     def set_fan_note(self, user_id: str | int, note: str) -> Any:
         """PUT /api2/v2/subscriptions/{user_id} {"notice": ...} — the private
         creator-side note on a fan. Pass empty string to clear. VERIFIED LIVE."""
-        return self.put_json(f"{API_BASE}/subscriptions/{user_id}",
-                             json_body={"notice": note})
+        out = self.put_json(f"{API_BASE}/subscriptions/{user_id}", json_body={"notice": note})
+        relay_cache.bust_for(self, relay_cache.invalidate_fan, user_id, profile=True)
+        return out
 
     def set_fan_custom_name(self, user_id: str | int, name: str) -> Any:
         """PUT /api2/v2/subscriptions/{user_id} {"displayName": ...} — custom
         nickname shown next to the fan's username. Empty string to clear.
         VERIFIED LIVE."""
-        return self.put_json(f"{API_BASE}/subscriptions/{user_id}",
-                             json_body={"displayName": name})
+        out = self.put_json(f"{API_BASE}/subscriptions/{user_id}", json_body={"displayName": name})
+        relay_cache.bust_for(self, relay_cache.invalidate_fan, user_id, profile=True)
+        return out
 
     def update_subscription(self, user_id: str | int, **fields) -> Any:
         """PUT /api2/v2/subscriptions/{user_id} — generic version of the above.
         Pass `notice=`, `displayName=`, or any other accepted field together."""
-        return self.put_json(f"{API_BASE}/subscriptions/{user_id}", json_body=fields)
+        out = self.put_json(f"{API_BASE}/subscriptions/{user_id}", json_body=fields)
+        relay_cache.bust_for(self, relay_cache.invalidate_fan, user_id, profile=True)
+        return out
 
     # ── Media upload ───────────────────────────────────────────
     # Captured live via Playwright on chat 3266586 (incogniton_fingerprint_test.png

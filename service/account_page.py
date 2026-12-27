@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 
 log = logging.getLogger("of-relay.account-page")
@@ -53,6 +54,15 @@ _TTL_UNKNOWN_S = 300
 # account_id -> (expires_at_monotonic, subscribe_price_cents | None)
 _cache: dict[str, tuple[float, int | None]] = {}
 _locks: dict[str, asyncio.Lock] = {}
+# Bumped by invalidate(). A /users/me read that started before a profile PATCH
+# carries the pre-PATCH price; storing it after the PATCH's invalidate would
+# pin the stale tier for hours. Writers pass the generation they read under.
+_gen: dict[str, int] = {}
+_state_lock = threading.Lock()
+
+
+def generation(account_id: str) -> int:
+    return _gen.get(str(account_id), 0)
 
 
 def _store(account_id: str, cents: int | None) -> int | None:
@@ -75,20 +85,30 @@ def _price_cents(profile: object) -> int | None:
         return None
 
 
-def prime(account_id: str, profile: object) -> None:
+def _store_if_current(account_id: str, cents: int | None, gen: int | None) -> None:
+    with _state_lock:
+        if gen is None or generation(account_id) == gen:
+            _store(account_id, cents)
+
+
+def prime(account_id: str, profile: object, *, gen: int | None = None) -> None:
     """Fill the cache from a /users/me dict the caller already has (the health
     probe, a profile route) — saves this module its own OF round-trip. A dict
     without a usable `subscribePrice` is ignored rather than cached as
-    unknown: it would only shorten the TTL of a good answer."""
+    unknown: it would only shorten the TTL of a good answer. `gen` =
+    `generation()` taken before the read; skipped if invalidated since."""
     cents = _price_cents(profile)
     if cents is not None:
-        _store(account_id, cents)
+        _store_if_current(account_id, cents, gen)
 
 
 def invalidate(account_id: str) -> None:
     """Drop the cached tier — call after anything that can change it (a
     PATCH /users/me, a fresh session capture)."""
-    _cache.pop(str(account_id), None)
+    key = str(account_id)
+    with _state_lock:
+        _gen[key] = _gen.get(key, 0) + 1
+        _cache.pop(key, None)
 
 
 def cached_price_cents(account_id: str) -> int | None:
@@ -116,6 +136,7 @@ async def subscribe_price_cents(account_id: str) -> int | None:
         hit = _cache.get(key)
         if hit is not None and hit[0] > time.monotonic():
             return hit[1]
+        gen = generation(key)
         try:
             import automation_executor as ax  # lazy: keep this module import-light
 
@@ -124,12 +145,14 @@ async def subscribe_price_cents(account_id: str) -> int | None:
         except Exception:
             log.debug("account_page: /users/me probe failed account=%s", key,
                       exc_info=True)
-            return _store(key, None)
+            _store_if_current(key, None, gen)
+            return None
         cents = _price_cents(profile)
         if cents is None:
             log.warning("account_page: /users/me for account=%s carried no "
                         "subscribePrice — page tier unknown", key)
-        return _store(key, cents)
+        _store_if_current(key, cents, gen)
+        return cents
 
 
 async def is_paid_page(account_id: str) -> bool:

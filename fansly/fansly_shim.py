@@ -2676,8 +2676,8 @@ class FanslyShimClient(VaultMixin, FanslyClient):
             return {"success": False, "skipped": "not-likeable"}
         return {"success": True}
 
-    def unsend_message(self, message_id: str | int, *_a: Any,
-                       **_ignored: Any) -> dict:
+    def unsend_message(self, message_id: str | int,
+                       with_user_id: str | int | None = None) -> dict:
         """POST /message/delete with the id in the BODY.
 
         Contrast delete_post, where the id is in the PATH — see the class

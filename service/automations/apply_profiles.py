@@ -366,18 +366,6 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             log.warning("apply_profiles_apply_failed account=%s fan=%s",
                         account_id, prof.fan_id, exc_info=True)
 
-    # Swap the cache after a bulk OF update: drop the in-process chat-list cache for
-    # this account so the inbox rail re-reads the freshly-mirrored nicknames instead
-    # of serving a stale page. Best-effort + lazy import — a missing/!=process
-    # relay_cache (e.g. in tests) must never fail the run.
-    if pushed_nick or pushed_note:
-        try:
-            import relay_cache  # noqa: PLC0415 — lazy, optional in-process dep
-            relay_cache.invalidate("list_chats", account_id)
-            relay_cache.invalidate("get_user", account_id)
-        except Exception:
-            log.debug("apply_profiles relay_cache invalidate skipped", exc_info=True)
-
     return {
         "profiles_seen": len(profiles),
         "applied": applied,

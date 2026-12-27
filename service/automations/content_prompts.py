@@ -72,7 +72,7 @@ from .content_contract import (
 # The ONE place a pack's media is counted and named — the SOLD block below tells
 # him what he bought in the same words the caption above it will use. A second
 # "6 pics + 1 vid" renderer is how the two start disagreeing.
-from .pack_claim import _media_phrase
+from .pack_claim import _media_phrase, false_tease
 
 log = logging.getLogger("of-relay.automation.content_prompts")
 
@@ -389,7 +389,7 @@ class Hook:
     """
     source: str                 # "ask" | "situation" | "more"
     what: str                   # ≤60 chars, the hook in the model's own words
-    bridge: str                 # her ONE line, already `bridge_ok`
+    bridge: str                 # her ONE line, already `bridge_ok`, or ""
     contract: Contract
     same_theme: bool = False    # read only when a THEME was given
 
@@ -637,7 +637,9 @@ async def read_hook(account_id: str, fan_id: int, *, voice: str = "her",
         return _no("no_hook")
 
     bridge = " ".join(str(p.get("bridge") or "").split())
-    if not _hook_upsell.bridge_ok(bridge):
+    if false_tease(bridge):
+        bridge = ""             # the read is good, only her line lies: sell without it
+    elif not _hook_upsell.bridge_ok(bridge):
         # Dropping it and shipping a bare claim is the other option, and it is
         # worse: the bridge IS the hook. A line the composer would have silently
         # eaten means the read did not do the job it was paid for.

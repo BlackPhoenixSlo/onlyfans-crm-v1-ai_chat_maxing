@@ -390,7 +390,8 @@ def pack_note(plan: SellPlan) -> str:
             "Do not describe it in any other way: no other act, outfit, character, "
             "sound, format, length or story about making it. Answer his message, and "
             "tease the set in general terms at most. It is the only thing on sale this "
-            "turn: no price, no tip, no custom, no other offer."
+            "turn: no price, no tip, no custom, no other offer. Never say you unlocked it "
+            "for him, or that more or another part is coming."
             + ("" if _HAS_SOUND.search(pack.claim.text) else
                " It is photos only, so there is nothing to hear or play."))
 

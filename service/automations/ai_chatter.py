@@ -123,6 +123,7 @@ from . import _openers  # the gen_info opener pool (the deepen phase)
 from . import _quotes  # which bubble he quote-replied (resolver + prompt block)
 from . import _prompt_shape  # block grouping / facts ablation / task line
 from . import _ppv_caption  # the PPV caption prompt, over the media AND the man
+from . import sale_line  # her own words after a pack / after a buy
 from . import sell_lane  # THE gate every priced send passes through (all engines)
 from . import _jev_ask
 from . import _sell_signal  # the model's own "he asked to buy" line (shadow)
@@ -134,6 +135,7 @@ from . import vault_meaning
 # `_owned_or_seen_media` alias below). Importing them rather than growing a
 # second ceiling / a second ownership notion here is deliberate.
 from .ppv_send import price_bounds
+from .pack_pricing import PACK_ATTR_KIND
 from ._common import (
     CONTENT_ASK_RE, ESCALATION_RE, NONNATIVE_OUTPUTS, NONNATIVE_REGISTER,
     BIO_CONSISTENCY_GUARDRAIL,
@@ -159,6 +161,7 @@ from ._common import (
     detect_pic_offer,
     content_payer_fans,
     quarantine_if_undeliverable, recent_payer_fans, resolve_fan_name, resolve_model,
+    scan_offplatform,
     should_skip_muted_creator, skip_unreachable_fan, thread_heat, typing_delay_seconds,
     TURN_NEUTRAL_KINDS, _REACTION_TAG,
 )
@@ -3440,16 +3443,6 @@ def _paid_flip(account_id: str, message_id: int):
     ).values(is_paid=True, purchased_at=now)
 
 
-async def _flip_message_paid(account_id: str, message_id: int) -> None:
-    """Mark one outbound PPV paid (idempotent). Mirrors the flip inside
-    `_fastpath_check_opened`; used when the ledger-txn path resolves an offer the
-    global linker left unlinked, so bought-media dedup and every other is_paid
-    reader converge on the truth instead of re-offering a piece he already owns."""
-    async with get_session() as s:
-        await s.execute(_paid_flip(account_id, message_id))
-        await s.commit()
-
-
 async def _fan_active_recently(account_id: str, fan_id: int, minutes: int) -> bool:
     since = datetime.utcnow() - timedelta(minutes=minutes)
     async with get_session() as s:
@@ -3629,6 +3622,58 @@ async def _send_free_bubble(client, account_id: str, fan_id: int, line: str,
         created_at=ax._parse_iso(res.get("createdAt")) or now, emit_live=True)
     await _mark_reply_sent(account_id, fan_id, now)
     return int(msg_id)
+
+
+async def _text_after_pack(client, account_id: str, fan_id: int, text: str, *,
+                           pack_id: int | None, since: datetime, look,
+                           typing_wpm: int, typing_indicator: bool) -> float:
+    """Her words after a locked set, one bubble a line. Seconds held.
+
+    The set is already sent, so nothing here may raise, and she drops the rest the
+    moment he or a chatter writes. Tagged like the set: under her own kind each one
+    would count as another reply against his cap."""
+    held = 0.0
+    if look is not None:
+        look.sent(pack_id)
+    try:
+        for part in text.split("\n"):
+            if not pack_claim.voice_line_ok(part) or scan_offplatform(part):
+                continue
+            part = apply_word_restriction(part)
+            wait_s = max(typing_delay_seconds(part, typing_wpm), random.uniform(2.0, 5.0))
+            held += wait_s
+            if (await _instant_hours.hold(
+                    account_id, fan_id, wait_s, quiet_s=0.0, look=look,
+                    typing_indicator=typing_indicator, wait=hold_with_typing)
+                    or await _somebody_wrote(account_id, fan_id, since)):
+                break
+            result = await asyncio.to_thread(client.send_message, fan_id, part)
+            msg_id = result.get("id") if isinstance(result, dict) else None
+            if not msg_id:
+                break
+            await write_outbound_attribution(
+                account_id=account_id, fan_id=int(fan_id), message_id=int(msg_id),
+                sent_by_employee_id=None, automation_kind=PACK_ATTR_KIND,
+                body=str(result.get("text") or part), price_cents=0,
+                created_at=ax._parse_iso(result.get("createdAt")) or datetime.utcnow(),
+                emit_live=True)
+            if look is not None:
+                look.sent(int(msg_id))
+    except Exception:  # noqa: BLE001
+        log.warning("ai_chatter text after pack failed account=%s fan=%s",
+                    account_id, fan_id, exc_info=True)
+    return held
+
+
+async def _somebody_wrote(account_id: str, fan_id: int, since: datetime) -> bool:
+    """A newer line of his, or one no automation of ours sent."""
+    async with get_session() as s:
+        return (await s.execute(select(Message.message_id).where(
+            Message.account_id == str(account_id), Message.fan_id == int(fan_id),
+            Message.created_at > since, Message.is_unsent.is_(False),
+            Message.mass_run_id.is_(None),
+            or_(Message.direction == "in", Message.automation_kind.is_(None)),
+        ).limit(1))).first() is not None
 
 
 async def _thread_moved_on(account_id: str, fan_id: int,
@@ -3927,13 +3972,6 @@ async def _maybe_discount_resend(client, account_id: str, cfg: dict,
         try:
             await asyncio.to_thread(client.unsend_message,
                                     int(offer.offer_message_id), fan_id)
-            try:
-                import relay_cache  # noqa: PLC0415
-                fid = int(fan_id)
-                relay_cache.invalidate("chat_pinned", str(account_id), match=lambda ex: ex == (fid,))
-                relay_cache.invalidate("chat_media", str(account_id), match=lambda ex: ex[:1] == (fid,))
-            except Exception:
-                pass
         except Exception as e:
             if not _is_404(e):
                 log.warning("ai_chatter discount resend ABORTED — unsend failed "
@@ -4158,13 +4196,6 @@ async def _expire_open_offer(client, account_id: str, offer: ContentOffer,
             await asyncio.to_thread(client.unsend_message,
                                     int(offer.offer_message_id), int(offer.fan_id))
             unsent = True
-            try:
-                import relay_cache  # noqa: PLC0415
-                fid = int(offer.fan_id)
-                relay_cache.invalidate("chat_pinned", str(account_id), match=lambda ex: ex == (fid,))
-                relay_cache.invalidate("chat_media", str(account_id), match=lambda ex: ex[:1] == (fid,))
-            except Exception:
-                pass
         except Exception as e:
             unsent = must_pull and _is_404(e)      # already gone is as good as pulled
             log.debug("ai_chatter expired-offer unsend failed account=%s "
@@ -4256,13 +4287,9 @@ async def _resolve_open_offers_locked(account_id: str, client, cfg: dict,
                 # THIS offer's offered_at the price match is unambiguous — flip
                 # is_paid so bought-media dedup is correct, then resolve. Cheaper
                 # than the fastpath (DB read, no OF call) so it runs before it.
-                if credit.claimed or _all_sales_on(cfg):
-                    # Lands with the resolve instead: flipped now, a locked tick
-                    # retries as "ppv_ledger", which knows no claim, and the one
-                    # purchase earns two follow-ups.
-                    settle = (_paid_flip(account_id, int(offer.offer_message_id)),)
-                elif not dry_run:
-                    await _flip_message_paid(account_id, int(offer.offer_message_id))
+                # Lands with the resolve: flipped now, a locked tick retries as
+                # "ppv_ledger", which forgets that only the price matched.
+                settle = (_paid_flip(account_id, int(offer.offer_message_id)),)
                 paid_by = "ppv_txn"
             elif (not dry_run and await _fan_active_recently(
                     account_id, fan_id, _FASTPATH_ACTIVE_WINDOW_MIN)):
@@ -4608,9 +4635,14 @@ async def _run_post_buy_sale(account_id: str, payload: dict, cfg: dict) -> dict:
     fan_id, tx_id = int(payload["fan_id"]), int(payload["post_buy_tx"])
     if await ax.fan_on_cooldown(account_id, fan_id):
         return skipped("cooldown")
+    why, _ = await _sale_stand_down(account_id, cfg, fan_id, tx_id)
+    if why:
+        return skipped(why)
+    # Written before the lease, so a slow or cancelled call never holds the fan.
+    line = await sale_line.after_buy(account_id, fan_id, await _sale_message(tx_id))
     if not await ax.acquire_fan_lease(account_id, fan_id, _PURPOSE):
         return skipped("locked")
-    why: str | None = "error"
+    why = "error"
     try:
         why, f = await _sale_stand_down(account_id, cfg, fan_id, tx_id)
     finally:
@@ -4633,7 +4665,13 @@ async def _run_post_buy_sale(account_id: str, payload: dict, cfg: dict) -> dict:
                     PostBuyClaim.fired_at.is_(None)).values(fired_at=datetime.utcnow())))
 
     return await _send_post_buy(account_id, cfg, fan_id, f, datetime.utcnow(),
-                                rung=False, last_look=last_look)
+                                rung=False, last_look=last_look, line=line)
+
+
+async def _sale_message(tx_id: int) -> int | None:
+    async with get_session() as s:
+        return (await s.execute(select(Transaction.message_id).where(
+            Transaction.id == int(tx_id)))).scalar()
 
 
 async def has_open_tip_offer(account_id: str, fan_id: int) -> bool:
@@ -5015,6 +5053,26 @@ async def _run_post_buy(account_id: str, payload: dict, cfg: dict) -> dict:
     if offer is None:
         return {"status": "skipped", "reason": "no_offer", "post_buy": True}
     fan_id = int(offer.fan_id)
+    why, _ = await _post_buy_stands_down(account_id, offer)
+    if why is None:
+        # "ppv_txn" matched the money by price alone: he may have opened another one.
+        line = await sale_line.after_buy(
+            account_id, fan_id,
+            None if offer.resolved_by == "ppv_txn" else offer.offer_message_id)
+        why, f = await _post_buy_stands_down(account_id, offer)
+    if why:
+        return {"status": "skipped", "reason": why, "post_buy": True}
+    if not await ax.acquire_fan_lease(account_id, fan_id, _PURPOSE):
+        return {"status": "skipped", "reason": "locked", "post_buy": True}
+    return await _send_post_buy(account_id, cfg, fan_id, f, datetime.utcnow(),
+                                rung=bool(cfg.get("post_buy_rung_enabled")),
+                                since=offer.offered_at, line=line)
+
+
+async def _post_buy_stands_down(account_id: str, offer: ContentOffer
+                                ) -> "tuple[str | None, Fan | None]":
+    """(why not, his row). Asked again once the line is written: he may have moved."""
+    fan_id = int(offer.fan_id)
     now = datetime.utcnow()
     # He replied since he paid → the normal reply loop owns him; a scripted bridge over
     # a live thread is a bot tell, and so is a price behind her answer to "im broke".
@@ -5023,23 +5081,19 @@ async def _run_post_buy(account_id: str, payload: dict, cfg: dict) -> dict:
     c = by.get(fan_id)
     if (c is not None and c.last_in_at is not None
             and offer.resolved_at is not None and c.last_in_at > offer.resolved_at):
-        return {"status": "skipped", "reason": "he_spoke", "post_buy": True}
+        return "he_spoke", None
     if await _newer_delivered_offer(account_id, fan_id, offer.resolved_at):
-        return {"status": "skipped", "reason": "superseded", "post_buy": True}
+        return "superseded", None
 
     async with get_session() as s:
         f = await s.get(Fan, (str(account_id), fan_id))
         if f is not None:
             s.expunge(f)
     if f is not None and f.automation_paused_until and f.automation_paused_until > now:
-        return {"status": "skipped", "reason": "paused", "post_buy": True}
+        return "paused", f
     if await ax.fan_on_cooldown(account_id, fan_id):
-        return {"status": "skipped", "reason": "cooldown", "post_buy": True}
-    if not await ax.acquire_fan_lease(account_id, fan_id, _PURPOSE):
-        return {"status": "skipped", "reason": "locked", "post_buy": True}
-    return await _send_post_buy(account_id, cfg, fan_id, f, now,
-                                rung=bool(cfg.get("post_buy_rung_enabled")),
-                                since=offer.offered_at)
+        return "cooldown", f
+    return None, f
 
 
 async def _post_buy_blocked(account_id: str, cfg: dict, fan_id: int,
@@ -5068,10 +5122,11 @@ async def _post_buy_blocked(account_id: str, cfg: dict, fan_id: int,
 
 async def _send_post_buy(account_id: str, cfg: dict, fan_id: int, f: Fan | None,
                          now: datetime, *, rung: bool, since: datetime | None = None,
-                         last_look=None) -> dict:
+                         last_look=None, line: str = "") -> dict:
     """The send half of a post-buy job. The caller holds the fan lease; this
-    releases it. With a `last_look`, an unsent bridge starts no cooldown, and no
-    cooldown shortens a pause somebody set while she "typed"."""
+    releases it. `line` is about what he opened; without one the authored pool speaks.
+    With a `last_look`, an unsent bridge starts no cooldown, and no cooldown shortens a
+    pause somebody set while she "typed"."""
     typing_wpm = await load_typing_wpm(account_id)
     typing_indicator = await load_typing_indicator(account_id)
     client = await asyncio.to_thread(ax._make_client, account_id)
@@ -5085,7 +5140,7 @@ async def _send_post_buy(account_id: str, cfg: dict, fan_id: int, f: Fan | None,
 
     try:
         name = _greetable(f, await load_voice_blocks(account_id))
-        bridge = _pack_line("post_buy_bridge", cfg, fan_id, name=name)
+        bridge = line or _pack_line("post_buy_bridge", cfg, fan_id, name=name)
         if bridge and await _send_free_bubble(client, account_id, fan_id, bridge,
                                               typing_wpm=typing_wpm,
                                               typing_indicator=typing_indicator, now=now,
@@ -10907,23 +10962,21 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             # the floor with the answer still promising it. The vault's own
             # re-audit still runs at the wire, where a folder edited in between
             # becomes a lie.
+            _under = ""
+            if _pack_plan:
+                # Written now: the media is decided and her reply is in the thread, so
+                # the line can follow both. "" leaves the hook's own bridge, or nothing.
+                _under = await sale_line.for_pack(_pack_plan.delivery.plan)
+                if not _under and kind == _TURN_HOOK_UPSELL and _hook:
+                    _under = _hook[0].bridge
             if _pack_plan and (pack_stopped := await _instant_hours.last_look(look)):
                 stale_drops[pack_stopped] += 1
                 _pack_plan = None
                 if _pack_only:
                     continue
             if _pack_plan:
-                # The hook's bridge is her ONE line above the claim, and the ONLY
-                # place the mirror ("omg im literally about to hop in the shower
-                # too 🙈") is ever said — there is no reply-side prompt block, by
-                # design, so nothing can promise content the wire then refuses.
-                # `compose_caption` puts the claim first and drops the line if it
-                # names media or a price; `_hook_upsell.bridge_ok` already checked
-                # both at the read, so a line that got here survives.
-                _sold = await lane.deliver(client, _pack_plan, dry_run=dry_run,
-                                           voice_line=(_hook[0].bridge
-                                                       if kind == _TURN_HOOK_UPSELL and _hook
-                                                       else None))
+                # The box says only what is in it; her words follow as their own texts.
+                _sold = await lane.deliver(client, _pack_plan, dry_run=dry_run)
                 if _pack_only:
                     if _sold.sold:
                         await _mark_reply_sent(account_id, fan_id, now)
@@ -10960,6 +11013,14 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                              fan_id, _hook_w, _hook_n, _sold.price_cents,
                              _sold.message_id, _hook[0].source if _hook else None,
                              _theme.get("step"))
+                # Last on purpose: the sale is on record before she "types" again.
+                if _sold.sold and _under and not dry_run:
+                    run_inline_s += await _text_after_pack(
+                        client, account_id, fan_id,
+                        sell_lane.drop_what_the_pack_is_not(_under, _pack_plan),
+                        pack_id=_sold.message_id, since=c.last_in_at or now,
+                        look=look, typing_wpm=typing_wpm,
+                        typing_indicator=typing_indicator)
             # §3.4 — record the REALIZED inbound→send latency + bubble count at the SEND
             # site (not the drawn delay at decide() time), rolling last 20. Fed back into
             # the next tick's RhythmCtx so the soft fast-reply nudge can see the history.

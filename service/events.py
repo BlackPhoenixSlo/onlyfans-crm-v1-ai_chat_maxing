@@ -40,14 +40,16 @@ API:
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import json
 import logging
+import os
 import time
 from typing import AsyncIterator, Awaitable, Callable
 
 from fastapi import Request
 
-from db.repo import insert_event
+from db.repo import insert_event, insert_events_batch
 
 log = logging.getLogger("of-relay.events")
 
@@ -84,8 +86,10 @@ _subs_lock = asyncio.Lock()
 # Producers (handle_event) push and never block; on overflow we drop the
 # oldest item so freshness wins over completeness. SSE fan-out stays inline
 # below so realtime UI is unaffected — only DB writes get queued.
-_PERSIST_QUEUE_MAX = 2000
+_PERSIST_QUEUE_MAX = max(2000, int(os.environ.get("PERSIST_QUEUE_MAX", "8192")))
+_PERSIST_BATCH_MAX = 64
 _persist_queue: asyncio.Queue | None = None
+_persist_enqueued_at: deque[float] = deque()
 _persist_worker_task: asyncio.Task | None = None
 _persist_drops = 0
 
@@ -189,14 +193,19 @@ async def handle_event(event: dict) -> None:
     global _persist_drops
     if _persist_queue is not None:
         item = (account_id, event_type, persistable, event)
+        now = time.monotonic()
         try:
             _persist_queue.put_nowait(item)
+            _persist_enqueued_at.append(now)
         except asyncio.QueueFull:
             _persist_drops += 1
             with _suppress_queue_empty(_persist_queue):
                 _persist_queue.get_nowait()
+                if _persist_enqueued_at:
+                    _persist_enqueued_at.popleft()
             try:
                 _persist_queue.put_nowait(item)
+                _persist_enqueued_at.append(now)
             except Exception:
                 pass
             if _persist_drops % 100 == 1:
@@ -324,60 +333,74 @@ async def publish_db_message(
                       account_id, fan_id, message_id)
 
 
+def _provider_event_id(event_type: str, payload: dict) -> str | None:
+    if isinstance(payload, dict):
+        for k in ("id", "messageId", "eventId"):
+            v = payload.get(k)
+            if v is not None:
+                return f"{event_type}:{v}"
+    return None
+
+
 async def _persist_event_safe(
     *, account_id: str | None, event_type: str, payload: dict,
 ) -> None:
     """Wraps insert_event so a bad payload can't take down the broadcaster."""
     try:
-        # OF events sometimes carry an `id` field at top level — use it as
-        # the dedup key when present so re-deliveries (reconnect replays)
-        # don't double-write.
-        provider_id = None
-        if isinstance(payload, dict):
-            for k in ("id", "messageId", "eventId"):
-                v = payload.get(k)
-                if v is not None:
-                    provider_id = f"{event_type}:{v}"
-                    break
         await insert_event(
             account_id=account_id,
             source="of_ws",
             event_type=event_type,
             payload=payload,
-            provider_event_id=provider_id,
+            provider_event_id=_provider_event_id(event_type, payload),
         )
     except Exception:
         log.exception("persist_event_safe failed (type=%s)", event_type)
 
 
 async def _persist_worker_loop() -> None:
-    """Singleton consumer that drains `_persist_queue` serially.
+    """Singleton consumer that drains `_persist_queue` in small batches.
 
-    Runs `insert_event` then `transcode` for each item, sequentially. This
-    matches SQLite's single-writer reality — fanning out via create_task
-    just makes them fight over `busy_timeout`. The serial loop also gives
-    us a free hot path for adding write batching later (group N items into
-    one commit) without changing the producer side.
-    """
+    Batches up to `_PERSIST_BATCH_MAX` queued `event_inbox` writes into one
+    SQLite transaction, then runs `transcode` per event while yielding between
+    items so the event loop stays responsive under burst."""
     assert _persist_queue is not None
     from event_transcoder import transcode as _transcode  # local import to avoid cycles
     while True:
         try:
-            account_id, event_type, persistable, event = await _persist_queue.get()
+            first = await _persist_queue.get()
+            if _persist_enqueued_at:
+                _persist_enqueued_at.popleft()
         except asyncio.CancelledError:
             return
+        batch = [first]
+        while len(batch) < _PERSIST_BATCH_MAX:
+            try:
+                batch.append(_persist_queue.get_nowait())
+                if _persist_enqueued_at:
+                    _persist_enqueued_at.popleft()
+            except asyncio.QueueEmpty:
+                break
+        rows = [
+            {
+                "account_id": aid,
+                "source": "of_ws",
+                "event_type": etype or "unknown",
+                "payload": persistable,
+                "provider_event_id": _provider_event_id(etype or "unknown", persistable),
+            }
+            for aid, etype, persistable, _ev in batch
+        ]
         try:
-            await _persist_event_safe(
-                account_id=account_id,
-                event_type=event_type or "unknown",
-                payload=persistable,
-            )
+            await insert_events_batch(rows)
         except Exception:
-            log.exception("persist worker: _persist_event_safe failed")
-        try:
-            await _transcode(event)
-        except Exception:
-            log.exception("persist worker: transcode failed")
+            log.exception("persist worker: insert_events_batch failed (n=%d)", len(rows))
+        for _aid, _etype, _persistable, event in batch:
+            try:
+                await _transcode(event)
+            except Exception:
+                log.exception("persist worker: transcode failed")
+            await asyncio.sleep(0)
 
 
 def start_persist_worker() -> None:
@@ -392,6 +415,7 @@ def start_persist_worker() -> None:
     if _persist_worker_task is not None and not _persist_worker_task.done():
         return
     _persist_queue = asyncio.Queue(maxsize=_PERSIST_QUEUE_MAX)
+    _persist_enqueued_at.clear()
     _persist_worker_task = asyncio.create_task(
         _persist_worker_loop(), name="event-persist-worker",
     )
@@ -403,7 +427,7 @@ async def stop_persist_worker() -> None:
     shutdown only. A graceful drain would await `_persist_queue.join()`
     first, but in our shutdown flow we accept the loss because the OF
     pumps are already cancelled and there's no live producer."""
-    global _persist_worker_task
+    global _persist_worker_task, _persist_queue
     if _persist_worker_task is None:
         return
     _persist_worker_task.cancel()
@@ -412,17 +436,30 @@ async def stop_persist_worker() -> None:
     except (asyncio.CancelledError, Exception):
         pass
     _persist_worker_task = None
+    _persist_queue = None
+    _persist_enqueued_at.clear()
 
 
-def persist_stats() -> dict[str, int]:
-    """For /health-style introspection. Cheap to call."""
+def persist_stats() -> dict[str, int | float]:
+    """For /health-style introspection. Cheap to call; counts only.
+
+    Called from both the event loop (/admin/events/stats) and worker threads
+    (/health via asyncio.to_thread), so reads must tolerate concurrent drains
+    and stop_persist_worker() clearing the queue."""
+    try:
+        oldest = _persist_enqueued_at[0]
+    except IndexError:
+        oldest_age_s = 0.0
+    else:
+        oldest_age_s = round(max(0.0, time.monotonic() - oldest), 3)
+    q = _persist_queue
+    t = _persist_worker_task
     return {
-        "queue_size": _persist_queue.qsize() if _persist_queue is not None else 0,
+        "queue_size": q.qsize() if q is not None else 0,
         "queue_max": _PERSIST_QUEUE_MAX,
         "displaced": _persist_drops,
-        "worker_alive": int(
-            _persist_worker_task is not None and not _persist_worker_task.done()
-        ),
+        "worker_alive": int(t is not None and not t.done()),
+        "oldest_age_s": oldest_age_s,
     }
 
 

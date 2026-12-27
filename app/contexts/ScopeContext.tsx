@@ -3,7 +3,10 @@
 /**
  * ScopeContext — current inbox scope: "all models" or a single model.
  *
- * Persists in localStorage so refreshing keeps you in the same view.
+ * Persists in localStorage, per principal, so refreshing keeps you in the
+ * same view and a different user (sign-in, impersonation) never inherits a
+ * model they may not hold — the relay 403s that stream and EventSource never
+ * retries.
  * Drives:
  *   • Which `X-Account-Id` header gets sent on relay calls
  *   • Which SSE scope the EventSource subscribes to (eventBus.setScope)
@@ -15,10 +18,13 @@
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { eventBus, type Scope as EventScope } from "@/lib/events";
+import { setErrorReportAccount } from "@/lib/errorReporter";
 import { useChatter } from "@/contexts/ChatterContext";
 import { useUser } from "@/contexts/UserContext";
 
 const LS_KEY = "chatterly:scope";
+const ALL: Scope = { kind: "all" };
+const lsKey = (principal: string) => `${LS_KEY}:${principal}`;
 
 export type Scope =
   | { kind: "all" }
@@ -48,37 +54,45 @@ function parse(raw: string | null): Scope {
 }
 
 export function ScopeProvider({ children }: { children: React.ReactNode }) {
-  const [scope, setScopeState] = useState<Scope>({ kind: "all" });
-  const [hydrated, setHydrated] = useState(false);
   const { user } = useUser();
   const { chatter } = useChatter();
   // Same precedence as the relay: user, else chatter.
   const principal = user ? `user:${user.user_id}`
     : chatter ? `chatter:${chatter.chatter_id}` : null;
+  // `owner` = the principal this scope was read for; until the read for a new
+  // principal lands, the previous one's scope is never used.
+  const [state, setState] = useState<{ owner: string | null; scope: Scope } | null>(null);
 
   // Hydrate from localStorage. Same pattern as EmployeeContext —
   // browser-only so we do it in an effect, not lazy state.
   useEffect(() => {
+    let next = ALL;
     try {
-      const raw = window.localStorage.getItem(LS_KEY);
-      setScopeState(parse(raw));
-    } catch { /* ignore */ } finally {
-      setHydrated(true);
-    }
-  }, []);
+      if (principal) next = parse(window.localStorage.getItem(lsKey(principal)));
+    } catch { /* ignore */ }
+    setState({ owner: principal, scope: next });
+  }, [principal]);
+
+  const current = state && state.owner === principal ? state.scope : null;
+  const scope = current ?? ALL;
 
   // Push every scope change down to the SSE bus so events get filtered
   // server-side. This is fire-and-forget; the bus tears down + reopens.
-  // Gated on `hydrated` so we only push the localStorage-resolved scope,
-  // never the initial "all" placeholder before the read lands.
+  // Gated on the read for THIS principal so we never push a placeholder.
   useEffect(() => {
-    if (!hydrated) return;
-    eventBus.setScope(serialize(scope) as EventScope, principal);
-  }, [scope, hydrated, principal]);
+    if (!current) return;
+    eventBus.setScope(serialize(current) as EventScope, principal);
+  }, [current, principal]);
+
+  useEffect(() => {
+    setErrorReportAccount(current?.kind === "model" ? current.accountId : null);
+  }, [current]);
 
   const setScope = useCallback((s: Scope) => {
-    setScopeState(s);
-    try { window.localStorage.setItem(LS_KEY, serialize(s)); } catch {}
+    setState((prev) => {
+      try { if (prev?.owner) window.localStorage.setItem(lsKey(prev.owner), serialize(s)); } catch {}
+      return { owner: prev?.owner ?? null, scope: s };
+    });
   }, []);
 
   const value = useMemo<ScopeContextValue>(() => ({

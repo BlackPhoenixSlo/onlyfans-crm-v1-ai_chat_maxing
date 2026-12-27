@@ -832,11 +832,6 @@ async def _reconcile(account_id: str, fan_id: int, client, state: dict,
     if to_add:
         for p in to_add:
             await asyncio.to_thread(client.pin_message, _id(p), fan_id)
-        try:
-            import relay_cache  # noqa: PLC0415
-            relay_cache.invalidate("chat_pinned", str(account_id), match=lambda ex: ex == (int(fan_id),))
-        except Exception:
-            pass
         after = await asyncio.to_thread(client.get_pinned_messages, fan_id)
         landed = {_id(m) for m in after}
         if not landed.issuperset({_id(p) for p in to_add}):
@@ -854,13 +849,6 @@ async def _reconcile(account_id: str, fan_id: int, client, state: dict,
         await asyncio.to_thread(client.unpin_message, _id(p), fan_id)
         log.info("pins_evicted account=%s fan=%s msg=%s src=%s cv=%s",
                  account_id, fan_id, _id(p), p.get("src"), p.get("cv"))
-
-    if to_remove:
-        try:
-            import relay_cache  # noqa: PLC0415
-            relay_cache.invalidate("chat_pinned", str(account_id), match=lambda ex: ex == (int(fan_id),))
-        except Exception:
-            pass
 
     if not to_add and not to_remove:
         log.info("pins_adopted account=%s fan=%s msg=%s topic=%s — already on the "

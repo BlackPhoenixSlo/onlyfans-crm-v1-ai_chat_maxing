@@ -125,7 +125,7 @@ def load_automation_plugins() -> None:
     is logged and skipped — a single bad P4 file can't take down the executor.
 
     Modules whose basename starts with `_` are private helpers (never call
-    `@register`); skipping them avoids 33 redundant top-level imports on boot.
+    `@register`); skipping them avoids dozens of redundant top-level imports on boot.
     """
     global _PLUGINS_LOADED, _PLUGINS_LOADING
     if _PLUGINS_LOADED:
@@ -138,7 +138,7 @@ def load_automation_plugins() -> None:
             try:
                 import automations  # service/automations/__init__.py
             except Exception:
-                _PLUGINS_LOADED = True
+                # Not latched: the next caller retries the package import.
                 log.warning("automations_package_import_failed", exc_info=True)
                 return
             for mod in pkgutil.iter_modules(automations.__path__, automations.__name__ + "."):

@@ -1053,6 +1053,9 @@ async def _write_one(account_id: str, raw: dict) -> tuple[int, int]:
         and parsed["fan_id"]
         and (broadcast_reason != "insert" or is_recent_insert)
     ):
+        # Before the broadcast: the browser refetches payouts the moment it hears it.
+        import relay_cache  # noqa: PLC0415
+        relay_cache.invalidate_money_feeds(str(account_id), parsed["fan_id"])
         try:
             from events import broadcast as _sse_broadcast
             await _sse_broadcast({

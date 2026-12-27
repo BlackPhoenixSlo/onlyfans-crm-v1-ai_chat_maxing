@@ -554,7 +554,7 @@ async def _transcode_chat_message(account_id: str | None, m: dict) -> None:
     # refetches its notif-list on every inbound message anyway, and a gate
     # here that mis-reads one degenerate tip frame silently costs a sale its
     # bust. Unconditional is the cheap side of that trade.
-    relay_cache.invalidate_money_feeds(aid_s)
+    relay_cache.invalidate_money_feeds(aid_s, fan_id)
     # Roster strip badge: an inbound DM bumps this model's unread, our reply
     # clears its owe-reply — bust the cached count so the next 60s poll recomputes
     # from OF. This is what keeps the unread badge live off the WS pump.
@@ -767,7 +767,7 @@ async def _transcode_ppv_unlock(
     # Post-commit cache invalidation. See `_transcode_chat_message` for the
     # ordering rationale.
     aid_s = str(account_id)
-    relay_cache.invalidate_money_feeds(aid_s)
+    relay_cache.invalidate_money_feeds(aid_s, fan_id)
 
     # Tell the browser a sale landed — same event the ledger ingest emits, so
     # the fan drawer's revenue caches refresh on the spot instead of waiting

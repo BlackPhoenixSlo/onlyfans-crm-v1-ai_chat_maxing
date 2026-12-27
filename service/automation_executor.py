@@ -1667,6 +1667,7 @@ async def _probe_dead_sessions() -> None:
         aids = await account_health.due_probe_ids(_SESSION_PROBE_INTERVAL_S)
         for aid in aids:
             await account_health.stamp_probe(aid)
+            gen = account_page.generation(aid)
             try:
                 client_pool.evict(aid)
                 client = _make_client(aid)
@@ -1676,7 +1677,7 @@ async def _probe_dead_sessions() -> None:
                 continue
             # Free-run: this probe already holds the profile the paid-post gate
             # needs, and a recovered account is exactly when it went stale.
-            account_page.prime(aid, me)
+            account_page.prime(aid, me, gen=gen)
             if await account_health.clear_session_dead(aid):
                 log.info("account_session_recovered account=%s — automations resume", aid)
     except Exception:
@@ -1997,7 +1998,9 @@ async def automation_supervisor() -> None:
     except Exception:
         log.warning("reconcile_orphans_failed", exc_info=True)
     # Warm plugin imports off the event loop so the first inbox request at t=0
-    # is never stalled behind ~60 module imports.
+    # rarely waits on ~60 module imports. Not never: a loop-side
+    # `is_registered` call during the warm-up still blocks on the registry
+    # RLock until the import thread releases it.
     try:
         await asyncio.to_thread(load_automation_plugins)
     except Exception:

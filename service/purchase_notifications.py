@@ -67,6 +67,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from datetime import datetime, timezone
 from typing import Any, NamedTuple
 
@@ -261,6 +262,13 @@ _NOTIF_MEMO_MAX = 4096
 # poll, so an ordinary gap or a slow tick still notifies.
 _ANNOUNCE_MAX_AGE_S = 2 * 60 * 60
 
+# Slow-retry policy for stale (>2h) chat-purchase notifications whose message
+# row has not landed in SQLite yet: retry every 5 min up to 48h (so a late-
+# scraped message with isOpened=false still gets flipped), then mark done.
+_STALE_RETRY_S = 300.0
+_STALE_GIVEUP_S = 48 * 60 * 60
+_STALE_NEXT_RETRY: dict[_NotifKey, float] = {}
+
 
 def _remember(memo: dict[_NotifKey, None], key: _NotifKey) -> None:
     """Record `key` in one of the two memos, evicting oldest-first past
@@ -270,6 +278,12 @@ def _remember(memo: dict[_NotifKey, None], key: _NotifKey) -> None:
     memo[key] = None
 
 
+def _schedule_stale_retry(key: _NotifKey, next_at: float) -> None:
+    while len(_STALE_NEXT_RETRY) >= _NOTIF_MEMO_MAX and key not in _STALE_NEXT_RETRY:
+        _STALE_NEXT_RETRY.pop(next(iter(_STALE_NEXT_RETRY)))
+    _STALE_NEXT_RETRY[key] = next_at
+
+
 def _is_done(key: _NotifKey) -> bool:
     """Has this notification already been fully resolved this process-lifetime?
     An id-less one is never remembered (nothing to key on), so it can never be
@@ -277,21 +291,27 @@ def _is_done(key: _NotifKey) -> bool:
     return key.notif_id is not None and key in _DONE_NOTIFS
 
 
+def _age_seconds(created_at: Any) -> float | None:
+    """Age of a notification in seconds, or None when absent/unparseable."""
+    raw = str(created_at or "").strip()
+    if not raw:
+        return None
+    try:
+        ts = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - ts).total_seconds()
+
+
 def _is_fresh(created_at: Any) -> bool:
     """Is this notification recent enough to be worth a live ping? An
     unparseable timestamp counts as fresh: going silent on an OF format change
     is a worse failure than an occasional stale toast, and the browser dedupes
     on the notification id anyway."""
-    raw = str(created_at or "").strip()
-    if not raw:
-        return True
-    try:
-        ts = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError:
-        return True
-    if ts.tzinfo is None:
-        ts = ts.replace(tzinfo=timezone.utc)
-    return (datetime.now(timezone.utc) - ts).total_seconds() <= _ANNOUNCE_MAX_AGE_S
+    age = _age_seconds(created_at)
+    return age is None or age <= _ANNOUNCE_MAX_AGE_S
 
 
 def _should_announce(key: _NotifKey, created_at: Any) -> bool:
@@ -341,7 +361,7 @@ async def _broadcast_purchase(account_id: str, p: dict[str, Any]) -> bool:
     # is the ONLY money lane that fires in production: the WS carries no
     # purchase frame, so event_transcoder's unlock handlers never run and this
     # 30s poll is how a sale becomes visible at all.
-    relay_cache.invalidate_money_feeds(str(account_id))
+    relay_cache.invalidate_money_feeds(str(account_id), p.get("fan_id"))
     try:
         from events import broadcast as _sse_broadcast
         reached = await _sse_broadcast({
@@ -381,9 +401,9 @@ async def _handle_items(account_id: str, client: Any, items: list,
     an error in the is_paid flip or paid-check propagates to the caller — the
     30s poll swallows it there and unfinished notifications retry on the next
     sighting. Fully-handled events are remembered so re-sightings stop
-    costing queries; an event whose message row hasn't landed yet (scrape
-    lag) or whose post can't be resolved yet (wall scan lag) is NOT marked
-    done and retries on the next poll."""
+    costing queries; a fresh (<2h) missing chat row retries on every poll for
+    scrape lag, a stale (2h–48h) missing row retries on a slow 5-min cadence
+    so late-scraped rows still flip, and a >48h missing row is marked done."""
     out = {"seen": 0, "flipped": 0, "posts": 0, "stamped": 0}
     for n in (items or []):
         parsed = parse_purchase(n)
@@ -401,6 +421,13 @@ async def _handle_items(account_id: str, client: Any, items: list,
                 _remember(_ANNOUNCED_NOTIFS, key)
             if _is_done(key):
                 continue
+            age_s = _age_seconds(parsed["created_at"])
+            now_mono = time.monotonic()
+            if (key.notif_id is not None
+                    and age_s is not None and age_s > _ANNOUNCE_MAX_AGE_S):
+                next_at = _STALE_NEXT_RETRY.get(key)
+                if next_at is not None and now_mono < next_at:
+                    continue
             flipped = await _flip_paid(
                 account_id, parsed["fan_id"], parsed["message_id"])
             if flipped:
@@ -413,14 +440,17 @@ async def _handle_items(account_id: str, client: Any, items: list,
                 account_id, parsed["fan_id"], parsed["message_id"],
                 price_cents=parsed["amount_cents"], context="notif_chat")
             out["stamped"] += stamped
-            # Done once flipped/stamped/already-paid; a message row that
-            # hasn't landed yet (scrape lag) stays retryable.
-            if key.notif_id is not None and (
-                flipped or stamped
-                or await _message_paid(account_id, parsed["fan_id"],
-                                       parsed["message_id"])
-            ):
-                _remember(_DONE_NOTIFS, key)
+            if key.notif_id is not None:
+                resolved = (
+                    flipped or stamped
+                    or await _message_paid(account_id, parsed["fan_id"],
+                                           parsed["message_id"])
+                )
+                if resolved or (age_s is not None and age_s > _STALE_GIVEUP_S):
+                    _STALE_NEXT_RETRY.pop(key, None)
+                    _remember(_DONE_NOTIFS, key)
+                elif age_s is not None and age_s > _ANNOUNCE_MAX_AGE_S:
+                    _schedule_stale_retry(key, now_mono + _STALE_RETRY_S)
             continue
         post = parse_post_purchase(n)
         if post:

@@ -62,3 +62,26 @@ it("opens a stream per principal and none while signed out", () => {
   who.chatter = null;
   expect(settle()).toBe(0);
 });
+
+it("a different principal never inherits the previous one's model scope", () => {
+  who.user = null;
+  who.chatter = null;
+  FakeEventSource.all = [];
+  window.localStorage.setItem("chatterly:scope:user:u1", "model:A1");
+  window.localStorage.setItem("chatterly:scope", "model:A1");  // pre-fix unkeyed slot
+  const view = render(<ScopeProvider><i /></ScopeProvider>);
+  const open = () => {
+    view.rerender(<ScopeProvider><i /></ScopeProvider>);
+    act(() => { vi.advanceTimersByTime(100); });
+    return FakeEventSource.all.filter((e) => !e.closed).map((e) => decodeURIComponent(e.url));
+  };
+
+  who.user = { user_id: "u1" };
+  expect(open()).toEqual([expect.stringContaining("scope=model:A1")]);
+
+  who.user = { user_id: "u2" };
+  expect(open()).toEqual([expect.stringContaining("scope=all")]);
+  const urls = FakeEventSource.all.map((e) => decodeURIComponent(e.url));
+  expect(urls.filter((u) => u.includes("model:A1"))).toHaveLength(1);
+  window.localStorage.clear();
+});

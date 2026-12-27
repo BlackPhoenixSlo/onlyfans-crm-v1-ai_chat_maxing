@@ -649,7 +649,7 @@ async def _address(account_id: str, fan_id: int, media: list[int]) -> str:
         last = (await s.execute(
             select(Message.body).where(
                 Message.account_id == str(account_id), Message.fan_id == int(fan_id),
-                Message.automation_kind == PACK_ATTR_KIND)
+                Message.automation_kind == PACK_ATTR_KIND, Message.price_cents > 0)
             .order_by(Message.created_at.desc()).limit(1))).scalar()
     used = set(re.findall(r"[^\W\d_]+", strip_html(str(last or "")).lower()))
     draw = zlib.crc32(f"{fan_id}:{sorted(media)}".encode())

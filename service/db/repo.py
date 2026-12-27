@@ -114,12 +114,72 @@ async def insert_event(
                 # Skip insert when a duplicate hits the partial unique idx.
                 stmt = stmt.on_conflict_do_nothing(
                     index_elements=["source", "provider_event_id"],
+                    index_where=EventInbox.provider_event_id.isnot(None),
                 )
             result = await s.execute(stmt)
             return result.lastrowid
     except Exception:
         log.exception("insert_event failed (source=%s type=%s)", source, event_type)
         return None
+
+
+async def insert_events_batch(rows: list[dict[str, Any]]) -> int:
+    """Persist a batch of raw events in one SQLite transaction.
+
+    Falls back to per-row `insert_event` if the batch fails so one bad row
+    cannot drop the rest of the batch."""
+    if not rows:
+        return 0
+    try:
+        async with get_session() as s:
+            account_ids = sorted({
+                str(r["account_id"]) for r in rows if r.get("account_id")
+            })
+            if account_ids:
+                await s.execute(
+                    sqlite_insert(Account)
+                    .values([{"id": aid, "is_active_default": False} for aid in account_ids])
+                    .on_conflict_do_nothing(index_elements=["id"])
+                )
+            plain_vals: list[dict[str, Any]] = []
+            dedup_vals: list[dict[str, Any]] = []
+            for r in rows:
+                val = {
+                    "account_id": r.get("account_id"),
+                    "source": r["source"],
+                    "provider_event_id": r.get("provider_event_id"),
+                    "event_type": r["event_type"],
+                    "payload_json": dump_capped(r["payload"]),
+                }
+                if val["provider_event_id"]:
+                    dedup_vals.append(val)
+                else:
+                    plain_vals.append(val)
+            if plain_vals:
+                await s.execute(sqlite_insert(EventInbox).values(plain_vals))
+            if dedup_vals:
+                await s.execute(
+                    sqlite_insert(EventInbox)
+                    .values(dedup_vals)
+                    .on_conflict_do_nothing(
+                        index_elements=["source", "provider_event_id"],
+                        index_where=EventInbox.provider_event_id.isnot(None),
+                    )
+                )
+        return len(rows)
+    except Exception:
+        log.exception("insert_events_batch failed (n=%d); falling back to per-row", len(rows))
+        written = 0
+        for r in rows:
+            if await insert_event(
+                account_id=r.get("account_id"),
+                source=r["source"],
+                event_type=r["event_type"],
+                payload=r["payload"],
+                provider_event_id=r.get("provider_event_id"),
+            ) is not None:
+                written += 1
+        return written
 
 
 async def mark_event_processed(

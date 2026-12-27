@@ -107,8 +107,8 @@ async def init_db() -> None:
          `command.upgrade(...)` call anywhere in this service. Any schema
          change that is not additive-and-nullable simply never lands.
 
-    On Postgres the same flow works; the recursion bug is Python-version
-    sensitive and we keep the same code path for symmetry.
+    Postgres runs its own copy of this flow below (no SQLite PRAGMAs/WAL);
+    the two are not one shared code path.
     """
     if _is_sqlite:
         from sqlalchemy import event

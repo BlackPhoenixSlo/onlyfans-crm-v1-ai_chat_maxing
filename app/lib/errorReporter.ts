@@ -32,6 +32,13 @@ interface ReportPayload {
 }
 
 const DEDUPE_WINDOW_MS = 30_000;
+
+// The relay files reports under an account and only shows a non-master the
+// rows of their own accounts, so send the model in scope (set by ScopeContext).
+let _accountId: string | null = null;
+export function setErrorReportAccount(accountId: string | null): void {
+  _accountId = accountId;
+}
 const _recent = new Map<string, number>();
 
 function dedupeKey(p: ReportPayload): string {
@@ -79,7 +86,7 @@ export function reportError(
   // Fire-and-forget. Don't await — we don't want to slow the page down
   // on unrelated work, and we never want to surface the report's own
   // failure to the user.
-  relay.post("/admin/errors", payload).catch((postErr: unknown) => {
+  relay.post("/admin/errors", payload, _accountId ? { accountId: _accountId } : undefined).catch((postErr: unknown) => {
     // Single console.warn so the dev tab notices, but DON'T route this
     // through reportError again (would loop on relay outages).
     console.warn("[errorReporter] failed to POST", postErr);

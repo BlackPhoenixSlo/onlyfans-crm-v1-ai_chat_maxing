@@ -61,6 +61,7 @@ from events import (  # noqa: E402
     Audience as _EventAudience,
     EventFrame as _EventFrame,
     handle_event as _sse_handle_event,
+    persist_stats as _events_persist_stats,
     sse_stream,
     start_persist_worker as _start_persist_worker,
     stop_persist_worker as _stop_persist_worker,
@@ -125,8 +126,11 @@ from auth import (  # noqa: E402
     assert_account_owned,
     assert_principal,
     allow_anonymous_account_access as _allow_anonymous_account_access,
+    share_gate_passed as _share_gate_passed,
     clamp_account_filter,
+    _actor_account_ids,
     COOKIE_NAME as _AUTH_COOKIE_NAME,
+    _parse_cookie as _parse_auth_cookie,
 )
 from chatters import (  # noqa: E402
     lookup_session as _lookup_chatter_session,
@@ -137,6 +141,7 @@ from chatters import (  # noqa: E402
     current_actor as _current_actor,
     allowed_folder_ids_for_chatter as _allowed_folder_ids_for_chatter,
     COOKIE_NAME as _CHATTER_COOKIE_NAME,
+    _parse_cookie as _parse_chatter_cookie,
 )
 
 
@@ -507,12 +512,6 @@ async def _share_token_gate(request: Request, call_next):
         return await call_next(request)
     if request.cookies.get(_SHARE_COOKIE) == share_token:
         return await call_next(request)
-    # Anyone carrying a friend-auth OR chatter session cookie has already
-    # cleared username+password — the legacy share-token gate is
-    # redundant for them. (The session middlewares validate the HMAC +
-    # DB row downstream.)
-    if request.cookies.get(_AUTH_COOKIE_NAME) or request.cookies.get(_CHATTER_COOKIE_NAME):
-        return await call_next(request)
     if request.query_params.get("t") == share_token:
         resp = await call_next(request)
         # Persist the token so subsequent fetch() calls (which won't carry ?t=)
@@ -522,6 +521,19 @@ async def _share_token_gate(request: Request, call_next):
             max_age=7 * 24 * 3600, httponly=True, samesite="lax",
         )
         return resp
+    # A friend-auth OR chatter session cookie proves username+password was
+    # cleared — but only once its HMAC verifies: a merely present cookie let
+    # `chatterly_session=garbage` through, and with ALLOW_ANONYMOUS_ADMIN that
+    # was full anonymous access. The session row is checked downstream; a
+    # signed cookie for an expired or deleted session resolves to no principal
+    # there, so `share_gate_passed` keeps the anonymous hatch shut for it.
+    if (_parse_auth_cookie(request.cookies.get(_AUTH_COOKIE_NAME) or "")
+            or _parse_chatter_cookie(request.cookies.get(_CHATTER_COOKIE_NAME) or "")):
+        token = _share_gate_passed.set(False)
+        try:
+            return await call_next(request)
+        finally:
+            _share_gate_passed.reset(token)
     # `no-store` on the REFUSAL, for every path the gate guards — not just the
     # two static prefixes a retired middleware happened to stamp. An
     # unauthorized answer is per-request by nature and must never be held by a
@@ -606,18 +618,7 @@ async def _api_access_log(request: Request, call_next):
         raise
     finally:
         ms = int((_time_mod.monotonic() - started) * 1000)
-        # Strip the share token from the logged URL — even though the file
-        # is local-only, no need to mirror it on every line.
-        url = str(request.url)
-        if "?t=" in url:
-            url = url.split("?t=", 1)[0] + (
-                "?" + url.split("?", 1)[1].split("&", 1)[1]
-                if "&" in url.split("?", 1)[1] else ""
-            )
-        elif "&t=" in url:
-            head, tail = url.split("&t=", 1)
-            rest = tail.split("&", 1)[1] if "&" in tail else ""
-            url = head + (("&" + rest) if rest else "")
+        url = _without_share_token(str(request.url))
         ts = datetime.utcnow().isoformat(timespec="milliseconds") + "Z"
         line = f"{ts} {request.method:6s} {status} {ms:5d}ms {url}\n"
         try:
@@ -628,6 +629,46 @@ async def _api_access_log(request: Request, call_next):
                 fh.write(line)
         except Exception:
             pass
+
+
+def _without_share_token(url: str) -> str:
+    """`url` minus its `t` (share token) query param: /admin/errors shows stored
+    URLs to tenants. Unparseable → query dropped whole. Never raises."""
+    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+    try:
+        parts = urlsplit(url)
+        if not parts.query:
+            return url
+        kept = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != "t"]
+        return urlunsplit(parts._replace(query=urlencode(kept)))
+    except ValueError:
+        return url.split("?", 1)[0]
+
+
+async def _cookie_principal(cookies) -> tuple[Any, frozenset[str] | None]:
+    """(user or None, account ids or None) for the session in `cookies`: a user
+    session first, else a chatter session. ids None = no principal."""
+    user = (await _lookup_user_session(cookies)).user
+    if user is not None:
+        return user, user.account_ids
+    chatter, _, _ = await _lookup_chatter_session(cookies)
+    return None, (chatter.account_ids if chatter is not None else None)
+
+
+def _may_file_under(account_id: str | None, ids: frozenset[str] | None, user: Any) -> bool:
+    """An error row may carry `account_id` only if the caller holds it (or is master)."""
+    return bool(account_id) and ids is not None and (account_id in ids or _is_master(user))
+
+
+async def _server_error_account(request: Request) -> str | None:
+    """The X-Account-Id an unhandled-error row is filed under, only if the
+    caller holds that account. Resolved from the cookies: this middleware wraps
+    the session middlewares, so their ContextVars are not visible here."""
+    claimed = request.headers.get("x-account-id")
+    if not claimed:
+        return None
+    user, ids = await _cookie_principal(request.cookies)
+    return claimed if _may_file_under(claimed, ids, user) else None
 
 
 @app.middleware("http")
@@ -646,7 +687,10 @@ async def _persist_unhandled_errors(request: Request, call_next):
             from db.engine import get_session
             from db.models import AppError as _AE
             stack = "".join(_tb.format_exception(type(exc), exc, exc.__traceback__))[:16384]
-            account_id = request.headers.get("x-account-id")
+            try:
+                account_id = await _server_error_account(request)
+            except Exception:
+                account_id = None
             emp_hdr = request.headers.get("x-employee-id")
             try:
                 employee_id = int(emp_hdr) if emp_hdr else None
@@ -658,7 +702,7 @@ async def _persist_unhandled_errors(request: Request, call_next):
                     kind=type(exc).__name__[:64],
                     message=str(exc)[:4096],
                     stack=stack,
-                    url=str(request.url)[:1024],
+                    url=_without_share_token(str(request.url))[:1024],
                     account_id=account_id[:64] if account_id else None,
                     employee_id=employee_id,
                     user_agent=(request.headers.get("user-agent") or "")[:512] or None,
@@ -699,7 +743,9 @@ async def _persist_unhandled_errors(request: Request, call_next):
 # Subscribers are asyncio.Queue instances; if a queue is full, we drop the
 # oldest message rather than block the producer.
 
-_event_subscribers: set[asyncio.Queue] = set()
+# Queue -> enqueue-time filter. Filtering before the put keeps other tenants'
+# traffic out of a subscriber's bounded queue, where it would evict its own.
+_event_subscribers: dict[asyncio.Queue, Callable[[Any], bool]] = {}
 _event_stats: dict[str, Any] = {
     "received": 0,
     "by_type": {},
@@ -752,7 +798,9 @@ async def _broadcast_event(event: dict) -> None:
     _event_stats["subscribers"] = len(_event_subscribers)
 
     dead: list[asyncio.Queue] = []
-    for q in _event_subscribers:
+    for q, wants in list(_event_subscribers.items()):
+        if not wants(event):
+            continue
         try:
             q.put_nowait(event)
         except asyncio.QueueFull:
@@ -764,7 +812,7 @@ async def _broadcast_event(event: dict) -> None:
             except Exception:
                 dead.append(q)
     for q in dead:
-        _event_subscribers.discard(q)
+        _event_subscribers.pop(q, None)
 
     # Phase A: also fan into the SSE module + persist to event_inbox. Wrapped
     # in try/except because we never want a SQL hiccup to break the legacy
@@ -1121,7 +1169,8 @@ async def _start_event_pumps() -> None:
         log.info("CHATTERLY_TEST_MODE=1 — skipping pump/supervisor/network spawns")
         return
 
-    # Vault-import crash recovery, FIRST and off the loop, then hourly. A batch
+    # Vault-import crash recovery, first among the spawns below and off the
+    # loop, then hourly. A batch
     # that died mid-flight can have left a scheduled carrier post on a real
     # creator's feed; left alone it publishes on its postedAt date. Boot alone
     # is not a schedule — this container runs for weeks and a carrier is 30 days
@@ -1901,6 +1950,28 @@ def _proxy(call):
         )
 
 
+async def _of_read(aid: str, call: Callable[[OFClient], Any]) -> Any:
+    """Run `call` against `aid`'s own client in the threadpool. Takes the
+    account the cache key was built from — re-resolving inside the fetcher can
+    land on another account (headerless request + active switch) and cache its
+    body under `aid`."""
+    return await asyncio.to_thread(_proxy, lambda: call(_load_client(aid)))
+
+
+async def _cached_of_read(
+    namespace: str, aid: str, extras: tuple, ttl: float,
+    call: Callable[[OFClient], Any], refresh: bool,
+) -> Any:
+    """relay_cache read of one OF GET. No relay_coalesce inside: get_or_fetch's
+    per-key lock already single-flights, and a nested coalesce outlives a
+    cancelled reader so a post-write refresh would join its pre-write fetch."""
+    async def _fetch():
+        return await _of_read(aid, call)
+    return await relay_cache.get_or_fetch(
+        namespace, aid, extras, ttl_seconds=ttl, fetcher=_fetch, bypass=refresh,
+    )
+
+
 # ── Endpoints ──────────────────────────────────────────────────
 
 @app.get("/livez")
@@ -2018,7 +2089,8 @@ async def _health_all_accounts() -> dict[str, Any]:
             })
 
     return {"ok": all(r.get("ok") for r in rows) if rows else False,
-            "accounts": rows}
+            "accounts": rows,
+            "persist": _events_persist_stats()}
 
 
 def _health_one(request: Request):
@@ -2050,6 +2122,7 @@ def _health_one(request: Request):
             "url": client.proxy_url,
             "egress_ip": client.egress_ip(),
         },
+        "persist": _events_persist_stats(),
     }
 
 
@@ -2075,15 +2148,13 @@ async def health(request: Request, all_accounts: bool = Query(False, description
 @app.get("/api/of/v2/users/me")
 async def users_me(refresh: bool = Query(False, alias="refresh")) -> dict[str, Any]:
     aid = _resolve_account_id(_request_ctx.get())
-    coalesce_key = ("users_me", aid)
 
     async def _fetch():
-        me = await relay_coalesce.coalesce(
-            coalesce_key, lambda: asyncio.to_thread(_proxy, lambda: _get_client().me())
-        )
+        gen = account_page.generation(aid)
+        me = await _of_read(aid, lambda c: c.me())
         # Free-vs-paid page rides on `subscribePrice` here; hand it to account_page
         # so the feed-post gate gets its answer without a second OF round-trip.
-        account_page.prime(aid, me)
+        account_page.prime(aid, me, gen=gen)
         return me
 
     return await relay_cache.get_or_fetch(
@@ -2210,6 +2281,15 @@ _img_cache_writes: int = 0
 _img_cache_skipped_partial: int = 0
 _img_cache_skipped_too_big: int = 0
 _img_cache_write_errors: int = 0
+_img_inflight_lock = threading.Lock()
+_img_inflight: dict[tuple[str, str], threading.Event] = {}
+
+
+def _img_inflight_release(key: tuple[str, str], ev: threading.Event) -> None:
+    with _img_inflight_lock:
+        if _img_inflight.get(key) is ev:
+            _img_inflight.pop(key, None)
+    ev.set()
 
 
 def _img_cache_key(u: str) -> str:
@@ -2575,21 +2655,41 @@ class _AppErrorBody(BaseModel):
     context: dict[str, Any] | None = None
 
 
+def _is_master(user: Any) -> bool:
+    """Relay-wide views (event stats, every error row, ws subscriber count)."""
+    return user is not None and bool(user.is_admin)
+
+
+def _app_error_account(request: Request, claimed: str | None) -> str | None:
+    """Account a browser report is filed under. GET scopes rows by account, so a
+    report must carry one of the reporter's own accounts or its owner never sees
+    it; a claim outside the caller's accounts is dropped, never stored."""
+    user = _get_request_user()
+    ids = _actor_account_ids()
+    if ids is None:
+        return None
+    for aid in (request.headers.get("x-account-id"), claimed):
+        if _may_file_under(aid, ids, user):
+            return aid
+    return next(iter(ids)) if len(ids) == 1 else None
+
+
 @app.post("/admin/errors")
-async def admin_errors_create(body: _AppErrorBody = Body(...)) -> dict[str, Any]:
+async def admin_errors_create(request: Request, body: _AppErrorBody = Body(...)) -> dict[str, Any]:
     """Persist a single error report. Never raises — if we can't write
     we still 200 so the reporter loop doesn't error-on-error."""
     from db.engine import get_session
     from db.models import AppError
     try:
+        account_id = _app_error_account(request, body.account_id)
         async with get_session() as s:
             row = AppError(
                 source=(body.source or "browser")[:32],
                 kind=(body.kind or "error")[:64],
                 message=(body.message or "")[:4096],
                 stack=body.stack[:16384] if body.stack else None,
-                url=body.url[:1024] if body.url else None,
-                account_id=body.account_id[:64] if body.account_id else None,
+                url=_without_share_token(body.url)[:1024] if body.url else None,
+                account_id=account_id[:64] if account_id else None,
                 employee_id=body.employee_id,
                 user_agent=body.user_agent[:512] if body.user_agent else None,
                 context_json=json.dumps(body.context)[:16384] if body.context else None,
@@ -2600,6 +2700,16 @@ async def admin_errors_create(body: _AppErrorBody = Body(...)) -> dict[str, Any]
     except Exception:
         log.exception("failed to persist app_error")
         return {"ok": False}
+
+
+def _app_error_scope() -> list[str] | None:
+    """Account ids whose app_errors rows the caller may read or clear; None = all.
+    Rows carry another tenant's URLs and stacks, so only the master (or the
+    anonymous dev escape hatch) sees unattributed or foreign rows."""
+    if _is_master(_get_request_user()):
+        return None
+    ids = assert_principal()
+    return None if ids is None else list(ids)
 
 
 @app.delete("/admin/errors")
@@ -2613,8 +2723,13 @@ async def admin_errors_clear(
     from db.engine import get_session
     from db.models import AppError
     from sqlalchemy import delete as sa_delete
+    scope = _app_error_scope()
+    if scope is not None and not scope:
+        return {"ok": True, "deleted": 0}
     async with get_session() as s:
         stmt = sa_delete(AppError)
+        if scope is not None:
+            stmt = stmt.where(AppError.account_id.in_(scope))
         if since_hours is not None:
             cutoff = datetime.utcnow() - timedelta(hours=since_hours)
             stmt = stmt.where(AppError.occurred_at >= cutoff)
@@ -2637,8 +2752,13 @@ async def admin_errors_list(
     from db.models import AppError
     from sqlalchemy import select, and_
     cutoff = datetime.utcnow() - timedelta(hours=since_hours)
+    scope = _app_error_scope()
+    if scope is not None and not scope:
+        return {"count": 0, "since_hours": since_hours, "list": []}
     async with get_session() as s:
         stmt = select(AppError).where(AppError.occurred_at >= cutoff)
+        if scope is not None:
+            stmt = stmt.where(AppError.account_id.in_(scope))
         if source:
             stmt = stmt.where(AppError.source == source)
         stmt = stmt.order_by(AppError.occurred_at.desc()).limit(limit)
@@ -3354,65 +3474,68 @@ def _proxy_image_as(request: Request, u: str, aid: str):
     # them, the upstream signature is irrelevant for serving them again.
     # Skipped on Range because we don't store partials.
     if not range_hdr:
-        global _img_cache_hits, _img_cache_misses
+        global _img_cache_hits, _img_cache_misses, _img_cache_collapsed
         hit = _img_cache_lookup(u)
         if hit is not None:
             _img_cache_hits += 1
             return _serve_cached(hit, u, label="HIT")
         _img_cache_misses += 1
 
-    client = _load_client(aid)
-
-    # Forward the browser's Range header so video <video> tags can seek.
-    # Without this, the upstream always returns 200 with the whole file and
-    # the browser can't jump past whatever's buffered — long videos can't
-    # be scrubbed, and `currentTime` writes stall.
-    upstream_headers: dict[str, str] = {}
-    if range_hdr:
-        upstream_headers["Range"] = range_hdr
-
-    # A Range request is a browser <video> seeking and has its own ceiling;
-    # everything reaching here without one is a cache miss on its way to OF.
-    # Picking the lane rather than branching on it keeps ONE admission site —
-    # the rejection reads the same for both because the lane names itself.
-    held = admission.VIDEO_STREAM if range_hdr else admission.IMG_FETCH
-    if not held.enter(u[:80]):
-        raise HTTPException(
-            status_code=503,
-            detail=f"too many {held.name} requests in flight; retry shortly",
-        )
-
+    # Single-flight non-Range misses per (account_id, _img_cache_key): waiters
+    # park outside IMG_FETCH so a herd for one asset uses 1 lane slot and 1
+    # upstream fetch, then serves the cached file (never sharing StreamingResponse).
+    sf_key: tuple[str, str] | None = None
+    sf_ev: threading.Event | None = None
     if not range_hdr:
-        # Re-read the store INSIDE the slot, the same way vault_stills does.
-        # Forty tiles opening on one media all miss together, all queue here,
-        # and without this re-read each would then pay its own OF round-trip
-        # for bytes the first waiter has already written. The cap bounds how
-        # many run at once; this is what stops them being redundant.
-        hit = _img_cache_lookup(u)
-        if hit is not None:
-            held.exit()
-            global _img_cache_collapsed
-            # Not also counted as a hit: this request DID miss, and was already
-            # tallied as one above. `collapsed` is the separate story of how
-            # many of those misses the lane absorbed instead of forwarding.
-            _img_cache_collapsed += 1
-            return _serve_cached(hit, u, label="COLLAPSED")
+        key = (aid, _img_cache_key(u))
+        with _img_inflight_lock:
+            existing_ev = _img_inflight.get(key)
+            if existing_ev is None:
+                sf_ev = threading.Event()
+                _img_inflight[key] = sf_ev
+                sf_key = key
+        if existing_ev is not None:
+            existing_ev.wait(timeout=admission.IMG_FETCH.wait_s)
+            hit = _img_cache_lookup(u)
+            if hit is not None:
+                _img_cache_collapsed += 1
+                return _serve_cached(hit, u, label="COLLAPSED")
 
-    # From here to the `return StreamingResponse` the slot is held by THIS
-    # frame; past it, `_safe_iter`'s finally owns the release. Everything
-    # between is wrapped because a lane that leaks a slot never gets it back —
-    # it drains to zero and then rejects every request forever. Three
-    # hand-placed release sites used to cover only the two failures anyone had
-    # thought of, leaving the header-building below unguarded.
-    #
-    # The unwind closes the upstream response too. That is not hypothetical
-    # tidiness: OF answers 403 on an expired signature, which is the single most
-    # common failure this proxy sees, and an unclosed streamed response holds its
-    # socket. Leaking a descriptor per expired thumbnail, inside the very
-    # function whose descriptor use took the process down, is the bug this whole
-    # change exists to prevent.
+    # Every exit before `_stream_upstream` returns MUST close `r` (expired-sig
+    # 403s otherwise leak sockets), exit `held` (a leaked lane slot drains the
+    # cap to zero forever), and release `sf_key` (waiters would stall).
+    held = admission.VIDEO_STREAM if range_hdr else admission.IMG_FETCH
+    held_acquired = False
     r = None
     try:
+        client = _load_client(aid)
+
+        # Forward the browser's Range header so video <video> tags can seek.
+        # Without this, the upstream always returns 200 with the whole file and
+        # the browser can't jump past whatever's buffered — long videos can't
+        # be scrubbed, and `currentTime` writes stall.
+        upstream_headers: dict[str, str] = {}
+        if range_hdr:
+            upstream_headers["Range"] = range_hdr
+
+        if not held.enter(u[:80]):
+            raise HTTPException(
+                status_code=503,
+                detail=f"too many {held.name} requests in flight; retry shortly",
+            )
+        held_acquired = True
+
+        if not range_hdr:
+            hit = _img_cache_lookup(u)
+            if hit is not None:
+                held.exit()
+                held_acquired = False
+                if sf_key is not None and sf_ev is not None:
+                    _img_inflight_release(sf_key, sf_ev)
+                    sf_key = sf_ev = None
+                _img_cache_collapsed += 1
+                return _serve_cached(hit, u, label="COLLAPSED")
+
         try:
             r = client.http.get(
                 u, timeout=client.timeout_s, stream=True,
@@ -3423,14 +3546,19 @@ def _proxy_image_as(request: Request, u: str, aid: str):
         # 206 (Partial Content) is the normal Range response — treat it as ok.
         if r.status_code not in (200, 206):
             raise HTTPException(status_code=r.status_code, detail="upstream non-2xx")
+        inflight = (sf_key, sf_ev) if sf_key is not None and sf_ev is not None else None
         return _stream_upstream(
             r, u, held, range_hdr,
-            account_id_hdr=aid if request.headers.get("x-account-id") else "")
+            account_id_hdr=aid if request.headers.get("x-account-id") else "",
+            inflight=inflight)
     except BaseException:
         if r is not None:
             try: r.close()
             except Exception: pass
-        held.exit()
+        if held_acquired:
+            held.exit()
+        if sf_key is not None and sf_ev is not None:
+            _img_inflight_release(sf_key, sf_ev)
         raise
 
 
@@ -3457,23 +3585,34 @@ def _serve_cached(hit: tuple[Path, str], u: str, *, label: str) -> FileResponse:
     )
 
 
+class _ReleasingStreamingResponse(StreamingResponse):
+    """StreamingResponse whose ASGI `__call__` always runs `on_done` on exit.
+
+    Starlette runs sync generators in a threadpool and does not close them
+    deterministically on client disconnect (leaving `finally` until GC), so
+    releasing upstream sockets, single-flight entries, and admission slots from
+    `__call__`'s `finally` prevents leaks when a browser aborts mid-fetch.
+    """
+
+    def __init__(self, *args: Any, on_done: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._on_done = on_done
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            import anyio
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(self._on_done)
+
+
 def _stream_upstream(r: Any, u: str, held: admission.Lane,
                      range_hdr: str | None, *,
-                     account_id_hdr: str) -> StreamingResponse:
-    """Wrap a live upstream response as the streamed reply, handing `held` to
-    the generator — which is what releases it, whether the stream ends, the
-    client vanishes, or the max-age timer fires.
-
-    Takes the account id rather than the `Request` it came from: this streams
-    bytes and needs exactly one header off the caller, and a helper holding a
-    whole request object invites the next person to reach for more of it.
-
-    ⚠️ The release lives in the generator's `finally`, so it depends on
-    something iterating the generator. Starlette always does — including closing
-    it on client disconnect, which arrives as GeneratorExit and is caught — but
-    that is the one assumption keeping this lane from leaking, and it is why the
-    caller unwinds by hand for every path that returns BEFORE this point.
-    """
+                     account_id_hdr: str,
+                     inflight: tuple[tuple[str, str], threading.Event] | None = None) -> StreamingResponse:
+    """Wrap a live upstream response as a streamed reply, releasing `r`,
+    `inflight`, and `held` once on completion OR client disconnect."""
     ct = r.headers.get("Content-Type", "application/octet-stream")
     # OF's CDN sends short Cache-Control because the signed Policy expires,
     # but the IMAGE BYTES themselves don't expire. We override upstream's
@@ -3544,6 +3683,38 @@ def _stream_upstream(r: Any, u: str, held: admission.Lane,
         global _img_cache_skipped_partial
         _img_cache_skipped_partial += 1
 
+    flight_lock = threading.Lock()
+    flight_released = False
+
+    def _release_flight() -> None:
+        nonlocal flight_released
+        if inflight is None:
+            return
+        with flight_lock:
+            if flight_released:
+                return
+            flight_released = True
+        _img_inflight_release(*inflight)
+
+    release_lock = threading.Lock()
+    released = False
+
+    def _release_all() -> None:
+        nonlocal released
+        with release_lock:
+            if released:
+                return
+            released = True
+        _release_flight()
+        try:
+            r.close()
+        except Exception:
+            pass
+        held.exit()
+
+    if cache_buffer is None:
+        _release_flight()
+
     def _safe_iter():
         global _img_active, _img_high_water, _img_total_started, _img_total_aborted
         global _img_cache_skipped_too_big
@@ -3565,9 +3736,10 @@ def _stream_upstream(r: Any, u: str, held: admission.Lane,
                     if local_buf is not None:
                         if len(local_buf) + len(chunk) > _IMG_CACHE_MAX_BYTES:
                             # Asset grew past the cap mid-stream — drop
-                            # the buffer (don't cache), keep streaming.
+                            # the buffer (don't cache), release waiters now, keep streaming.
                             _img_cache_skipped_too_big += 1
                             local_buf = None
+                            _release_flight()
                         else:
                             local_buf.extend(chunk)
                     yield chunk
@@ -3584,10 +3756,6 @@ def _stream_upstream(r: Any, u: str, held: admission.Lane,
             if aborted:
                 _img_total_aborted += 1
             _img_active = max(0, _img_active - 1)
-            try:
-                r.close()
-            except Exception:
-                pass
             # Only persist when the full upstream body landed cleanly.
             # Aborted/truncated bodies must never enter the cache.
             if completed and not aborted and local_buf is not None and len(local_buf) > 0:
@@ -3595,18 +3763,14 @@ def _stream_upstream(r: Any, u: str, held: admission.Lane,
                     _img_cache_write(u, ct, bytes(local_buf))
                 except Exception:
                     log.warning("img cache write failed (u=%s)", u[:120], exc_info=True)
-            # Released LAST, after the bytes are on disk. The waiter this hands
-            # the slot to re-reads the store as its first act, so releasing
-            # before the write is a race that costs exactly what the re-read
-            # exists to save: it wakes, finds nothing, and pays its own
-            # round-trip for bytes that were milliseconds away.
-            held.exit()
+            _release_all()
 
-    return StreamingResponse(
+    return _ReleasingStreamingResponse(
         _safe_iter(),
         media_type=ct,
         status_code=r.status_code,
         headers=out_headers,
+        on_done=_release_all,
     )
 
 
@@ -4460,7 +4624,6 @@ async def list_chats(
     # ?refresh=1 bypasses the cache but still warms it for the next caller.
     aid = _resolve_account_id(_request_ctx.get())
     q = query or search
-    coalesce_key = ("list_chats", aid, limit, offset, order, filter, list_id, q)
     # The badge folds its counts from the plain recent page-0 window — when
     # THIS request happens to be that exact view, a live read here also resets
     # the badge's staleness clock (see _chats_window_fetched_at).
@@ -4468,21 +4631,17 @@ async def list_chats(
         limit == _ROSTER_SCAN_MAX and offset == 0 and order == "recent"
         and not filter and list_id is None and not q
     )
-    async def _fetch():
-        def _read():
-            value = _assemble_chats_page(
-                _get_client(), limit=limit, offset=offset, order=order,
-                filter=filter, list_id=list_id, q=q,
-            )
-            if is_badge_window:
-                _chats_window_fetched_at[aid] = _time_mod.monotonic()
-            return value
-        return await relay_coalesce.coalesce(
-            coalesce_key, lambda: asyncio.to_thread(_proxy, _read),
+    def _read(client):
+        value = _assemble_chats_page(
+            client, limit=limit, offset=offset, order=order,
+            filter=filter, list_id=list_id, q=q,
         )
-    resp = await relay_cache.get_or_fetch(
+        if is_badge_window:
+            _chats_window_fetched_at[aid] = _time_mod.monotonic()
+        return value
+    resp = await _cached_of_read(
         "list_chats", aid, (limit, offset, order, filter, list_id, q),
-        ttl_seconds=_LIST_CHATS_TTL, fetcher=_fetch, bypass=refresh,
+        _LIST_CHATS_TTL, _read, refresh,
     )
     # Manual Refresh (?refresh=1) on the plain recent view just re-read the very
     # window the roster badge folds its counts from — drop the cached fold so
@@ -4551,39 +4710,15 @@ async def chat_folders(
     """Fan-lists the user has pinned (or can pin) to the chat sidebar.
     Mirrors OF's `/lists?filter=can_pin_chat&isChat=true&format=infinite`.
 
-    BC8: 60s TTL relay_cache + coalesce — this was the last inbox-family
+    BC8: 60s TTL relay_cache — this was the last inbox-family
     endpoint with neither, so every inbox open spent a live OF round-trip on a
-    list that changes maybe once a week. Invalidated by every list write below
-    (`_invalidate_chat_folders`); `?refresh=1` bypasses.
-
-    Now `async def`: the cache and the coalescer are both awaitables, so the
-    blocking OF read moves into `asyncio.to_thread` exactly as `list_chats`
-    does. `to_thread` copies the context, so `_get_client()` still resolves the
-    same account inside the worker."""
+    list that changes maybe once a week. Invalidated by every OFClient list
+    write (`relay_cache.invalidate_lists`); `?refresh=1` bypasses."""
     aid = _resolve_account_id(_request_ctx.get())
-    coalesce_key = ("chat_folders", aid, limit, offset)
-
-    async def _fetch():
-        return await relay_coalesce.coalesce(coalesce_key, lambda: asyncio.to_thread(
-            _proxy, lambda: _get_client().chat_folders(limit=limit, offset=offset),
-        ))
-
-    return await relay_cache.get_or_fetch(
-        "chat_folders", aid, (limit, offset),
-        ttl_seconds=_CHAT_FOLDERS_TTL, fetcher=_fetch, bypass=refresh,
+    return await _cached_of_read(
+        "chat_folders", aid, (limit, offset), _CHAT_FOLDERS_TTL,
+        lambda c: c.chat_folders(limit=limit, offset=offset), refresh,
     )
-
-
-def _invalidate_chat_folders() -> None:
-    """Drop this account's cached folder list after a write that changed it.
-
-    Sync (relay_cache.invalidate does no I/O) so the sync list-write routes can
-    call it inline. Never raises: an invalidation miss costs one stale minute,
-    but a raise here would fail a write that already succeeded upstream."""
-    try:
-        relay_cache.invalidate("chat_folders", _resolve_account_id(_request_ctx.get()))
-    except Exception:  # noqa: BLE001
-        log.debug("chat_folders invalidation skipped", exc_info=True)
 
 
 class _PinChatBody(BaseModel):
@@ -4594,11 +4729,7 @@ class _PinChatBody(BaseModel):
 def pin_list_to_chat(list_id: int, body: _PinChatBody = Body(...)) -> dict[str, Any]:
     """Pin or unpin a fan list as a chat-sidebar folder.
     Maps to PATCH /lists/{id} with `{"isPinnedToChat": <bool>}`."""
-    out = _proxy(lambda: _get_client().set_list_pinned_to_chat(list_id, body.pinned))
-    # `isPinnedToChat` IS the field the chip strip filters on — without this the
-    # pin the operator just clicked would not appear for up to a full TTL.
-    _invalidate_chat_folders()
-    return out
+    return _proxy(lambda: _get_client().set_list_pinned_to_chat(list_id, body.pinned))
 
 
 @app.get("/api/of/v2/chats/{chat_id}/messages")
@@ -4615,24 +4746,19 @@ async def get_messages(
     # time. Coalescing still applies on both paths.
     aid = _resolve_account_id(_request_ctx.get())
     coalesce_key = ("get_messages", aid, chat_id, before_id, limit, order)
-    async def _fetch():
-        return await relay_coalesce.coalesce(coalesce_key, lambda: asyncio.to_thread(
-            _proxy, lambda: _get_client().get_messages(
-                chat_id, limit=limit, order=order, before_id=before_id,
-            ),
-        ))
+    def _read(client):
+        return client.get_messages(chat_id, limit=limit, order=order, before_id=before_id)
     if before_id is None:
         # Head page: skip cache entirely. New inbound DMs arrive via the
         # WS pump + SSE; caching the head would mask them for ~TTL.
-        payload = await _fetch()
+        payload = await relay_coalesce.coalesce(coalesce_key, lambda: _of_read(aid, _read))
     else:
         # Paginated tail: mostly immutable, but PPV lock/unlock state can flip
         # on an old message when a fan pays — so cap the cache at 5min (not
         # 10) to bound how long a just-paid PPV lingers as "locked". Still
         # plenty to coalesce a scroll-burst; `bypass=refresh` forces fresh.
-        payload = await relay_cache.get_or_fetch(
-            "get_messages_tail", aid, (chat_id, before_id, limit),
-            ttl_seconds=300.0, fetcher=_fetch, bypass=refresh,
+        payload = await _cached_of_read(
+            "get_messages_tail", aid, (chat_id, before_id, limit, order), 300.0, _read, refresh,
         )
     # Media render-stability (18_chat_render_stability §1.1): surface
     # width/height at each media item's top level so the client sizes the
@@ -4685,17 +4811,9 @@ async def get_pinned(
     Cheap enough to call per open chat: one OF request, no pagination (see
     of_client.get_pinned_messages — `hasMore` lies on this filter)."""
     aid = _resolve_account_id(_request_ctx.get())
-    coalesce_key = ("chat_pinned", aid, chat_id)
-
-    async def _fetch():
-        rows = await relay_coalesce.coalesce(
-            coalesce_key,
-            lambda: asyncio.to_thread(_proxy, lambda: _get_client().get_pinned_messages(chat_id)),
-        )
-        return {"list": rows}
-
-    return await relay_cache.get_or_fetch(
-        "chat_pinned", aid, (chat_id,), ttl_seconds=60.0, fetcher=_fetch, bypass=refresh,
+    return await _cached_of_read(
+        "chat_pinned", aid, (chat_id,), 60.0,
+        lambda c: {"list": c.get_pinned_messages(chat_id)}, refresh,
     )
 
 
@@ -4958,19 +5076,19 @@ class _MassMessageBody(BaseModel):
 
 async def _open_mass_run(
     request: Request,
+    account_id: str,
     *,
     user_lists: list,
     included_users: list[int],
     excluded_users: list[int],
     excluded_user_lists: list | None = None,
     funnel_id: int | None = None,
-) -> tuple[str, int | None, int | None]:
-    """Resolve account + X-Employee-Id and mint a `mass_runs` row so every
-    per-fan outbound row downstream can reference it. Returns
-    `(account_id, employee_id, mass_run_id)` — `mass_run_id` may be None if
-    the mint failed (the broadcast still proceeds; attribution degrades to
-    NULL, same fallback as the single-fan path)."""
-    account_id = _resolve_account_id(request)
+) -> tuple[int | None, int | None]:
+    """Resolve X-Employee-Id and mint a `mass_runs` row for the caller's
+    already-resolved account so every per-fan outbound row downstream can
+    reference it. Returns `(employee_id, mass_run_id)` —
+    `mass_run_id` may be None if the mint failed (the broadcast still proceeds;
+    attribution degrades to NULL, same fallback as the single-fan path)."""
     # Resolves header (owner) OR chatter mirror Employee under the
     # account's owner. Chatters never carry X-Employee-Id and the header
     # is the only way the old path knew "who sent this"; without this
@@ -5007,7 +5125,7 @@ async def _open_mass_run(
             mass_run_id = int(run.id)
     except Exception:
         log.exception("mass_runs mint failed (account=%s)", account_id)
-    return account_id, employee_id, mass_run_id
+    return employee_id, mass_run_id
 
 
 async def _close_mass_run(
@@ -5193,8 +5311,10 @@ async def of_send_mass(
     it. After OF returns, per-fan attribution rows are written here — the
     WS pump intentionally skips outbound chat_message events, so this is
     the single producer of outbound persistence for broadcasts."""
-    account_id, employee_id, mass_run_id = await _open_mass_run(
+    account_id = _resolve_account_id(request)
+    employee_id, mass_run_id = await _open_mass_run(
         request,
+        account_id,
         user_lists=body.user_lists,
         included_users=body.included_users,
         excluded_users=body.excluded_users,
@@ -5206,7 +5326,7 @@ async def of_send_mass(
     from automation_executor import of_write_with_retry
     result = await of_write_with_retry(
         lambda: _proxy(
-            lambda: _get_client().send_mass_message(
+            lambda: _load_client(account_id).send_mass_message(
                 text=body.text,
                 user_lists=body.user_lists,
                 included_users=body.included_users,
@@ -5312,12 +5432,9 @@ async def send_message(
     Automation employee when the header is absent). The transcoder skips
     outbound chat_message events on purpose; this is the single producer
     of outbound rows."""
-    # Extract context BEFORE _proxy — its lambda has no request scope.
-    try:
-        account_id = _resolve_account_id(request)
-    except HTTPException:
-        # _resolve_account_id already shaped the error; let it propagate.
-        raise
+    # Resolved once: a headerless request re-resolving later can land on a
+    # different active account and send from (or attribute to) the wrong one.
+    account_id = _resolve_account_id(request)
     # Same chatter-aware resolution as the mass-message path above. For
     # owner sessions this reads X-Employee-Id; for chatter sessions it
     # looks up (chatter, account_owner) → Employee, materialising the
@@ -5332,7 +5449,7 @@ async def send_message(
     # /users/list pattern at server.py around line 2388.
     result = await asyncio.to_thread(
         _proxy,
-        lambda: _get_client().send_message(
+        lambda: _load_client(account_id).send_message(
             chat_id,
             text=body.text,
             locked_text=body.locked_text,
@@ -5378,15 +5495,6 @@ async def send_message(
     except Exception:
         log.debug("pin sent media dispatch failed (chat_id=%s)", chat_id, exc_info=True)
 
-    # The reply moved the chat window (lastMessage direction → owe-reply/unread
-    # drop, preview text). The WS echo of our own send also busts these, but it
-    # can lag the response or be missed outright (pump down) — bust here so the
-    # sender's own next list/badge read reflects the reply immediately.
-    relay_cache.invalidate("list_chats", account_id)
-    relay_cache.invalidate("roster_count", account_id)
-    if body.media_files:
-        relay_cache.invalidate("chat_media", account_id, match=lambda ex: ex[:1] == (chat_id,))
-
     return result
 
 
@@ -5402,15 +5510,7 @@ async def of_init(
     paidMessage / messageUnlock / purchase in event_transcoder.py.
     """
     aid = _resolve_account_id(_request_ctx.get())
-    coalesce_key = ("init", aid)
-    async def _fetch():
-        return await relay_coalesce.coalesce(coalesce_key, lambda: asyncio.to_thread(
-            _proxy, lambda: _get_client().init(),
-        ))
-    return await relay_cache.get_or_fetch(
-        "init", aid, (),
-        ttl_seconds=300.0, fetcher=_fetch, bypass=refresh,
-    )
+    return await _cached_of_read("init", aid, (), 300.0, lambda c: c.init(), refresh)
 
 @app.get("/api/of/v2/labels")
 async def of_labels() -> dict[str, Any]:
@@ -5450,15 +5550,9 @@ async def of_notifications(
     # `type or ""` collapses absent and empty to ONE entry, matching
     # of_client.notifications, which forwards `type` only when truthy.
     extras = (limit, offset, type or "")
-    coalesce_key = ("notifications", aid) + extras
-    async def _fetch():
-        return await relay_coalesce.coalesce(coalesce_key, lambda: asyncio.to_thread(
-            _proxy, lambda: _get_client().notifications(
-                limit=limit, offset=offset, type=type),
-        ))
-    return await relay_cache.get_or_fetch(
-        "notifications", aid, extras,
-        ttl_seconds=30.0, fetcher=_fetch, bypass=refresh,
+    return await _cached_of_read(
+        "notifications", aid, extras, 30.0,
+        lambda c: c.notifications(limit=limit, offset=offset, type=type), refresh,
     )
 
 @app.get("/api/of/v2/users/notifications/count")
@@ -5471,14 +5565,8 @@ async def of_notifications_count(
     staring at). Invalidated by the same event set as BC3.
     """
     aid = _resolve_account_id(_request_ctx.get())
-    coalesce_key = ("notifications_count", aid)
-    async def _fetch():
-        return await relay_coalesce.coalesce(coalesce_key, lambda: asyncio.to_thread(
-            _proxy, lambda: _get_client().notifications_count(),
-        ))
-    return await relay_cache.get_or_fetch(
-        "notifications_count", aid, (),
-        ttl_seconds=30.0, fetcher=_fetch, bypass=refresh,
+    return await _cached_of_read(
+        "notifications_count", aid, (), 30.0, lambda c: c.notifications_count(), refresh,
     )
 
 @app.get("/api/of/v2/users/notifications/settings/tabs-order")
@@ -5492,26 +5580,16 @@ async def of_my_settings(
 ):
     """Full settings dump (account, payments, streaming keys, etc.).
 
-    BC5: 5min TTL relay_cache. Invalidated explicitly when our own write
-    endpoints touch settings (PATCH /users/me, PATCH
-    /users/me/reply-on-subscribe) — those handlers call
-    `relay_cache.invalidate("my_settings", aid)` after a successful upstream
-    write.
+    BC5: 5min TTL relay_cache. Our own /users/me writes (profile PATCH,
+    reply-on-subscribe, bundles) bust it in the client
+    (`relay_cache.invalidate_self_profile`).
 
     NOT WS-event-driven: a chatter editing settings on onlyfans.com (outside
     this app) won't trigger invalidation. **5 minutes is the upper bound on
     staleness** in that case; callers can force a fresh fetch via ?refresh=1.
     """
     aid = _resolve_account_id(_request_ctx.get())
-    coalesce_key = ("my_settings", aid)
-    async def _fetch():
-        return await relay_coalesce.coalesce(coalesce_key, lambda: asyncio.to_thread(
-            _proxy, lambda: _get_client().my_settings(),
-        ))
-    return await relay_cache.get_or_fetch(
-        "my_settings", aid, (),
-        ttl_seconds=300.0, fetcher=_fetch, bypass=refresh,
-    )
+    return await _cached_of_read("my_settings", aid, (), 300.0, lambda c: c.my_settings(), refresh)
 
 @app.get("/api/of/v2/users/hints")
 def of_hints():
@@ -5596,18 +5674,11 @@ async def of_tagged_friend_users(
     entries — OF's response shape differs per substring.
     """
     aid = _resolve_account_id(_request_ctx.get())
-    coalesce_key = ("tagged_friend_users", aid, search, limit, offset, filter, sort, skip_users)
-    async def _fetch():
-        return await relay_coalesce.coalesce(coalesce_key, lambda: asyncio.to_thread(
-            _proxy, lambda: _get_client().tagged_friend_users(
-                search=search, limit=limit, offset=offset,
-                filter=filter, sort=sort, skip_users=skip_users,
-            ),
-        ))
-    return await relay_cache.get_or_fetch(
-        "tagged_friend_users", aid,
-        (search, limit, offset, filter, sort, skip_users),
-        ttl_seconds=300.0, fetcher=_fetch, bypass=refresh,
+    return await _cached_of_read(
+        "tagged_friend_users", aid, (search, limit, offset, filter, sort, skip_users), 300.0,
+        lambda c: c.tagged_friend_users(search=search, limit=limit, offset=offset,
+                                        filter=filter, sort=sort, skip_users=skip_users),
+        refresh,
     )
 
 @app.get("/api/of/v2/users/{user_id}/posts")
@@ -5943,23 +6014,13 @@ async def of_schedules(
 ):
     """Calendar view of scheduled chats + posts in a date range."""
     aid = _resolve_account_id(_request_ctx.get())
-    extras = (publish_date, publish_date_end, time_zone, limit)
-    coalesce_key = ("schedules", aid, *extras)
-
-    async def _fetch():
-        return await relay_coalesce.coalesce(
-            coalesce_key,
-            lambda: asyncio.to_thread(
-                _proxy,
-                lambda: _get_client().schedules(
-                    publish_date=publish_date, publish_date_end=publish_date_end,
-                    time_zone=time_zone, limit=limit,
-                ),
-            ),
-        )
-
-    return await relay_cache.get_or_fetch(
-        "schedules", aid, extras, ttl_seconds=60.0, fetcher=_fetch, bypass=refresh,
+    return await _cached_of_read(
+        "schedules", aid, (publish_date, publish_date_end, time_zone, limit), 60.0,
+        lambda c: c.schedules(
+            publish_date=publish_date, publish_date_end=publish_date_end,
+            time_zone=time_zone, limit=limit,
+        ),
+        refresh,
     )
 
 @app.get("/api/of/v2/schedules/counters")
@@ -5984,22 +6045,10 @@ async def of_transactions(
 ):
     """Earning transactions (tips/subs/messages/posts)."""
     aid = _resolve_account_id(_request_ctx.get())
-    extras = (limit, offset, type, start, end)
-    coalesce_key = ("payouts_transactions", aid, *extras)
-
-    async def _fetch():
-        return await relay_coalesce.coalesce(
-            coalesce_key,
-            lambda: asyncio.to_thread(
-                _proxy,
-                lambda: _get_client().transactions(
-                    limit=limit, offset=offset, type=type, start=start, end=end,
-                ),
-            ),
-        )
-
-    return await relay_cache.get_or_fetch(
-        "payouts_transactions", aid, extras, ttl_seconds=60.0, fetcher=_fetch, bypass=refresh,
+    return await _cached_of_read(
+        "payouts_transactions", aid, (limit, offset, type, start, end), 60.0,
+        lambda c: c.transactions(limit=limit, offset=offset, type=type, start=start, end=end),
+        refresh,
     )
 
 @app.get("/api/of/v2/payouts/stats")
@@ -6037,30 +6086,24 @@ async def get_user(
     showing the stale value because enrichWithUsers short-circuits to
     the local `by-ids` lookup for any fan we already know."""
     aid = _resolve_account_id(_request_ctx.get())
-    key = ("get_user", aid, user_id_or_username)
 
     async def _fetch():
-        async def _inner():
-            resp = await asyncio.to_thread(
-                _proxy, lambda: _get_client().get_user(user_id_or_username)
-            )
-            if not isinstance(resp, dict):
-                return resp
-            # Overlay inside the fetcher — see /users/list rationale.
-            fid = resp.get("id")
-            if isinstance(fid, int):
-                try:
-                    await _sync_of_user_overlay(aid, {str(fid): resp})
-                except Exception:
-                    log.exception("custom_nickname stitch failed for /users/{id}")
+        resp = await _of_read(aid, lambda c: c.get_user(user_id_or_username))
+        if not isinstance(resp, dict):
             return resp
-
-        return await relay_coalesce.coalesce(key, _inner)
+        # Overlay inside the fetcher — see /users/list rationale.
+        fid = resp.get("id")
+        if isinstance(fid, int):
+            try:
+                await _sync_of_user_overlay(aid, {str(fid): resp})
+            except Exception:
+                log.exception("custom_nickname stitch failed for /users/{id}")
+        return resp
 
     # Skip caching non-numeric username lookups: write invalidations are keyed
     # by numeric user_id, so a username-keyed entry would miss a rename bust.
     if not str(user_id_or_username).isdigit():
-        return await _fetch()
+        return await relay_coalesce.coalesce(("get_user", aid, user_id_or_username), _fetch)
 
     return await relay_cache.get_or_fetch(
         "get_user", aid, (str(user_id_or_username),),
@@ -6327,16 +6370,6 @@ async def of_unsend_message(request: Request, message_id: int):
         await mark_unsent(aid, message_id, fan_id=with_user_id)
     except Exception as e:
         log.warning("unsend mirror flip failed message_id=%s: %s", message_id, e)
-    try:
-        aid = _resolve_account_id(request)
-        if with_user_id is not None:
-            relay_cache.invalidate("chat_pinned", aid, match=lambda ex: ex == (with_user_id,))
-            relay_cache.invalidate("chat_media", aid, match=lambda ex: ex[:1] == (with_user_id,))
-        else:
-            relay_cache.invalidate("chat_pinned", aid)
-            relay_cache.invalidate("chat_media", aid)
-    except Exception:
-        pass
     return resp
 
 @app.post("/api/of/v2/messages/{message_id}/like")
@@ -6353,23 +6386,11 @@ def of_pin_message(message_id: int, user_id: int):
     """Pin a message inside a chat. Path mirrors OF's wire shape
     (`/messages/{msg}/pin/user/{chat_partner}`) — the shorter `/pin` form
     didn't reliably pin to the chat's visible pinned list."""
-    out = _proxy(lambda: _get_client().pin_message(message_id, user_id))
-    try:
-        aid = _resolve_account_id(_request_ctx.get())
-        relay_cache.invalidate("chat_pinned", aid, match=lambda ex: ex == (user_id,))
-    except Exception:
-        pass
-    return out
+    return _proxy(lambda: _get_client().pin_message(message_id, user_id))
 
 @app.delete("/api/of/v2/messages/{message_id}/pin/user/{user_id}")
 def of_unpin_message(message_id: int, user_id: int):
-    out = _proxy(lambda: _get_client().unpin_message(message_id, user_id))
-    try:
-        aid = _resolve_account_id(_request_ctx.get())
-        relay_cache.invalidate("chat_pinned", aid, match=lambda ex: ex == (user_id,))
-    except Exception:
-        pass
-    return out
+    return _proxy(lambda: _get_client().unpin_message(message_id, user_id))
 
 # Chat-level actions (VERIFIED LIVE) — mark read/unread, mute, hide.
 # Static path BEFORE dynamic /chats/{chat_id}/... to avoid `chat_id="mark-as-read"`
@@ -6534,19 +6555,11 @@ async def of_auto_mute_creators_cancel(job_id: str, request: Request) -> dict:
 @app.post("/api/of/v2/chats/{chat_id}/hide")
 def of_hide_chat(chat_id: int):
     """Hide chat from inbox (chat still exists; fan can still message)."""
-    r = _proxy(lambda: _get_client().hide_chat(chat_id))
-    # OF already drops the chat from its `/chats` feed server-side, but our
-    # relay caches that feed for 10 min — without busting it the hidden row
-    # lingers in the inbox until the TTL expires. Drop it so the row vanishes
-    # on the very next refetch the hide mutation already fires.
-    _bust_chat_list_cache()
-    return r
+    return _proxy(lambda: _get_client().hide_chat(chat_id))
 
 @app.delete("/api/of/v2/chats/{chat_id}/hide")
 def of_unhide_chat(chat_id: int):
-    r = _proxy(lambda: _get_client().unhide_chat(chat_id))
-    _bust_chat_list_cache()  # symmetric: surface the un-hidden chat immediately
-    return r
+    return _proxy(lambda: _get_client().unhide_chat(chat_id))
 
 
 # ── Per-fan "Restrict from automations" (durable skip_list, NOT an OF call) ──
@@ -6770,29 +6783,14 @@ async def of_chat_media(
     section. `opened=1` is a different filter — items the fan has
     viewed, including free messages — kept for the "any viewed" case."""
     aid = _resolve_account_id(_request_ctx.get())
-    extras = (chat_id, limit, offset, last_id, skip_users, opened, purchased, from_user)
-    coalesce_key = ("chat_media", aid, *extras)
-
-    async def _fetch():
-        return await relay_coalesce.coalesce(
-            coalesce_key,
-            lambda: asyncio.to_thread(
-                _proxy,
-                lambda: _get_client().chat_media(
-                    chat_id,
-                    limit=limit,
-                    offset=offset,
-                    last_id=last_id,
-                    skip_users=skip_users,
-                    opened=opened,
-                    purchased=purchased,
-                    from_user=from_user,
-                ),
-            ),
-        )
-
-    return await relay_cache.get_or_fetch(
-        "chat_media", aid, extras, ttl_seconds=300.0, fetcher=_fetch, bypass=refresh,
+    return await _cached_of_read(
+        "chat_media", aid,
+        (chat_id, limit, offset, last_id, skip_users, opened, purchased, from_user), 300.0,
+        lambda c: c.chat_media(
+            chat_id, limit=limit, offset=offset, last_id=last_id, skip_users=skip_users,
+            opened=opened, purchased=purchased, from_user=from_user,
+        ),
+        refresh,
     )
 
 @app.get("/api/of/v2/chats/{chat_id}/messages/search")
@@ -6808,23 +6806,11 @@ def of_search_chat(chat_id: int, query: str = Query(..., min_length=1, descripti
 @app.post("/api/of/v2/users/{user_id}/block")
 def of_block_user(user_id: int):
     """Block a user (hides chat + prevents future messages from them)."""
-    out = _proxy(lambda: _get_client().block_user(user_id))
-    try:
-        aid = _resolve_account_id(_request_ctx.get())
-        relay_cache.invalidate("get_user", aid, match=lambda ex: ex == (str(user_id),))
-    except Exception:
-        pass
-    return out
+    return _proxy(lambda: _get_client().block_user(user_id))
 
 @app.delete("/api/of/v2/users/{user_id}/block")
 def of_unblock_user(user_id: int):
-    out = _proxy(lambda: _get_client().unblock_user(user_id))
-    try:
-        aid = _resolve_account_id(_request_ctx.get())
-        relay_cache.invalidate("get_user", aid, match=lambda ex: ex == (str(user_id),))
-    except Exception:
-        pass
-    return out
+    return _proxy(lambda: _get_client().unblock_user(user_id))
 
 @app.post("/api/of/v2/users/{user_id}/restrict")
 async def of_restrict_user(user_id: int, request: Request, ack: bool = Query(True),
@@ -6882,7 +6868,6 @@ async def of_restrict_user(user_id: int, request: Request, ack: bool = Query(Tru
     # row's disappearance) immediately.
     relay_cache.invalidate("list_chats", account_id)
     relay_cache.invalidate("roster_count", account_id)
-    relay_cache.invalidate("get_user", account_id, match=lambda ex: ex == (str(user_id),))
     return {"ok": True, "restricted": True, "acked": acked, "hidden": hidden, "of": result}
 
 @app.delete("/api/of/v2/users/{user_id}/restrict")
@@ -6902,7 +6887,6 @@ async def of_unrestrict_user(user_id: int, request: Request) -> dict:
                     account_id, user_id, exc_info=True)
     relay_cache.invalidate("list_chats", account_id)
     relay_cache.invalidate("roster_count", account_id)
-    relay_cache.invalidate("get_user", account_id, match=lambda ex: ex == (str(user_id),))
     return {"ok": True, "restricted": False, "of": result}
 
 @app.get("/api/of/v2/stories")
@@ -6991,11 +6975,7 @@ def of_delete_welcome_template():
 @app.patch("/api/of/v2/users/me/reply-on-subscribe")
 def of_set_reply_on_subscribe(body: _ReplyOnSubscribeBody = Body(...)):
     """Toggle the master `replyOnSubscribe` flag on /users/me."""
-    result = _proxy(lambda: _get_client().set_reply_on_subscribe(body.enabled))
-    # BC5 invalidation: this write changes /users/me/settings.replyOnSubscribe.
-    aid = _resolve_account_id(_request_ctx.get())
-    relay_cache.invalidate("my_settings", aid)
-    return result
+    return _proxy(lambda: _get_client().set_reply_on_subscribe(body.enabled))
 
 @app.put("/api/of/v2/messages/templates/{template_id}")
 def of_update_template(template_id: str, body: _TemplatePatchBody = Body(...)):
@@ -7106,11 +7086,7 @@ def of_update_profile(body: dict = Body(...)):
     """PATCH /users/me — update profile fields. Body is any JSON dict; keys
     match /users/me response shape. Confirmed working live for `about`."""
     result = _proxy(lambda: _get_client().update_profile(**body))
-    # BC5 invalidation: many /users/me fields are mirrored under
-    # /users/me/settings, so any profile patch may change the cached blob.
     aid = _resolve_account_id(_request_ctx.get())
-    relay_cache.invalidate("my_settings", aid)
-    relay_cache.invalidate("users_me", aid)
     # A profile PATCH can move `subscribePrice` — re-read the page tier next ask.
     account_page.invalidate(aid)
     return result
@@ -7258,10 +7234,6 @@ async def of_schedule_message(chat_id: int, request: Request,
         tagged_users=body.tagged_users,
         auto_tag=False,   # same composer, same operator — see of_send_message
     ))
-    try:
-        relay_cache.invalidate("schedules", _resolve_account_id(request))
-    except Exception:
-        pass
     return out
 
 
@@ -7532,6 +7504,9 @@ async def of_send_or_schedule_mass(
     # audiences they ride the Auto_Exclude list path below (excluded_users).
     _skipped_answered: list[int] = []
     _answered_total = 0
+    # Resolved once for the audience, exclude sync, mint, send and retries: a
+    # headerless request re-resolving can hit a different active account.
+    account_id = _resolve_account_id(request)
     # Run UNCONDITIONALLY (not just when an audience knob is set): the resolver
     # ALSO applies the always-on "Do Not Mass" exclude list + not-yet-fired
     # queued-send dedup, so a plain composer blast still skips an excluded /
@@ -7539,9 +7514,8 @@ async def of_send_or_schedule_mass(
     # so build it only when unread_limit is set.
     if True:
         from audiences import MASSDMEXCLUDE_LIST, MASSPPVEXCLUDE_LIST, resolve_mass_audience
-        _aid = _resolve_account_id(request)
         resolved = await resolve_mass_audience(
-            _aid,
+            account_id,
             included_users=body.user_ids,
             excluded_users=body.excluded_users,
             recent_chat_hours=body.recent_chat_hours,
@@ -7552,7 +7526,7 @@ async def of_send_or_schedule_mass(
             unread_limit=body.unread_limit,
             # Priced blast → PPV opt-out list; unpriced → DM opt-out list.
             exclude_list_name=(MASSPPVEXCLUDE_LIST if (body.price or 0) > 0 else MASSDMEXCLUDE_LIST),
-            client=_get_client() if body.unread_limit else None,
+            client=_load_client(account_id) if body.unread_limit else None,
         )
         body.user_ids = resolved["included_users"]
         body.excluded_users = resolved["excluded_users"]
@@ -7580,21 +7554,21 @@ async def of_send_or_schedule_mass(
     # Auto_Exclude membership; automation<->automation sends hold it through.)
     if body.excluded_users and (body.user_lists or body.online_only or body.filters):
         from audiences import broadcast_lock, ensure_exclude_list
-        _aid2 = _resolve_account_id(request)
-        async with broadcast_lock(_aid2):
+        async with broadcast_lock(account_id):
             auto_lid = await ensure_exclude_list(
-                _aid2, body.excluded_users, client=_get_client())
+                account_id, body.excluded_users, client=_load_client(account_id))
         if auto_lid is not None and auto_lid not in (body.excluded_user_lists or []):
             body.excluded_user_lists = [*(body.excluded_user_lists or []), auto_lid]
-    account_id, employee_id, mass_run_id = await _open_mass_run(
+    employee_id, mass_run_id = await _open_mass_run(
         request,
+        account_id,
         user_lists=body.user_lists,
         included_users=body.user_ids,
         excluded_users=body.excluded_users,
         excluded_user_lists=body.excluded_user_lists,
         funnel_id=body.funnel_id,
     )
-    client = _get_client()
+    client = _load_client(account_id)
     # OF throttles consecutive broadcast POSTs with a 400 "Please allow 10
     # seconds". Every automation absorbs that already (of_write_paced pre-spaces
     # >=11s, of_write_with_retry re-tries once after an async pause); this
@@ -7698,10 +7672,6 @@ async def of_send_or_schedule_mass(
         # audience. The UI prints "N already answered — skipped".
         result["_skipped_already_answered"] = _answered_total or len(_skipped_answered)
         result["_skipped_already_answered_ids"] = _skipped_answered
-    try:
-        relay_cache.invalidate("schedules", _resolve_account_id(request))
-    except Exception:
-        pass
     return result
 
 @app.delete("/api/of/v2/messages/queue/{queue_id}")
@@ -7747,8 +7717,6 @@ async def of_cancel_scheduled(request: Request, queue_id: int):
         await mark_queue_unsent(account_id, queue_id)
     except Exception as e:
         log.warning("queue unsend mirror flip failed queue_id=%s: %s", queue_id, e)
-    relay_cache.invalidate("schedules", account_id)
-    relay_cache.invalidate("chat_media", account_id)
     return resp
 
 # Posts writes ------------------------------------------------------
@@ -7811,9 +7779,7 @@ def of_unpin_post(post_id: int):
 
 @app.post("/api/of/v2/lists")
 def of_create_list(body: _NameBody = Body(...)):
-    out = _proxy(lambda: _get_client().create_list(body.name))
-    _invalidate_chat_folders()
-    return out
+    return _proxy(lambda: _get_client().create_list(body.name))
 
 # list_id is typed `str` (not `int`) so built-in lists like 'fans', 'recent',
 # 'bookmarks' work alongside custom numeric ids. OF's API accepts both.
@@ -7821,59 +7787,29 @@ def of_create_list(body: _NameBody = Body(...)):
 @app.patch("/api/of/v2/lists/{list_id}")
 def of_rename_list(list_id: str, body: _NameBody = Body(...)):
     """Rename a list. OF uses PATCH (not PUT) — verified live."""
-    out = _proxy(lambda: _get_client().rename_list(list_id, body.name))
-    _invalidate_chat_folders()
-    return out
+    return _proxy(lambda: _get_client().rename_list(list_id, body.name))
 
 @app.delete("/api/of/v2/lists/{list_id}")
 def of_delete_list(list_id: str):
-    out = _proxy(lambda: _get_client().delete_list(list_id))
-    _invalidate_chat_folders()
-    return out
+    return _proxy(lambda: _get_client().delete_list(list_id))
 
 @app.post("/api/of/v2/lists/{list_id}/users/{user_id}")
 def of_add_user_to_list(list_id: str, user_id: int):
-    out = _proxy(lambda: _get_client().add_user_to_list(list_id, user_id))
-    _invalidate_chat_folders()  # usersCount rides in the folders payload
-    try:
-        aid = _resolve_account_id(_request_ctx.get())
-        relay_cache.invalidate("get_user", aid, match=lambda ex: ex == (str(user_id),))
-    except Exception:
-        pass
-    return out
+    return _proxy(lambda: _get_client().add_user_to_list(list_id, user_id))
 
 @app.delete("/api/of/v2/lists/{list_id}/users/{user_id}")
 def of_remove_user_from_list(list_id: str, user_id: int):
-    out = _proxy(lambda: _get_client().remove_user_from_list(list_id, user_id))
-    _invalidate_chat_folders()  # usersCount rides in the folders payload
-    try:
-        aid = _resolve_account_id(_request_ctx.get())
-        relay_cache.invalidate("get_user", aid, match=lambda ex: ex == (str(user_id),))
-    except Exception:
-        pass
-    return out
+    return _proxy(lambda: _get_client().remove_user_from_list(list_id, user_id))
 
 # Labels writes -----------------------------------------------------
 
 @app.post("/api/of/v2/labels/{label_id}/users/{user_id}")
 def of_add_label_to_user(label_id: int, user_id: int):
-    out = _proxy(lambda: _get_client().add_label_to_user(label_id, user_id))
-    try:
-        aid = _resolve_account_id(_request_ctx.get())
-        relay_cache.invalidate("get_user", aid, match=lambda ex: ex == (str(user_id),))
-    except Exception:
-        pass
-    return out
+    return _proxy(lambda: _get_client().add_label_to_user(label_id, user_id))
 
 @app.delete("/api/of/v2/labels/{label_id}/users/{user_id}")
 def of_remove_label_from_user(label_id: int, user_id: int):
-    out = _proxy(lambda: _get_client().remove_label_from_user(label_id, user_id))
-    try:
-        aid = _resolve_account_id(_request_ctx.get())
-        relay_cache.invalidate("get_user", aid, match=lambda ex: ex == (str(user_id),))
-    except Exception:
-        pass
-    return out
+    return _proxy(lambda: _get_client().remove_label_from_user(label_id, user_id))
 
 # Subscriber tools — FOUND via Playwright UI capture.
 # OF uses ONE endpoint PUT /subscriptions/{id} with body containing either
@@ -7889,40 +7825,21 @@ class _SubscriptionPatchBody(BaseModel):
     notice: str | None = None
     displayName: str | None = None
 
-def _bust_chat_list_cache(user_id: int | None = None) -> None:
-    """Drop the account's cached `list_chats` (and `get_user` for this fan) so a
-    nickname/note change shows immediately instead of after the TTL."""
-    try:
-        aid = _resolve_account_id(_request_ctx.get())
-        relay_cache.invalidate("list_chats", aid)
-        if user_id is not None:
-            relay_cache.invalidate("get_user", aid, match=lambda ex: ex == (str(user_id),))
-        else:
-            relay_cache.invalidate("get_user", aid)
-    except Exception as e:  # noqa: BLE001 — cache bust must never break the write response
-        log.warning("relay_cache: chat-list invalidate after subscription write failed: %s", e)
-
 @app.put("/api/of/v2/subscriptions/{user_id}/note")
 def of_set_fan_note(user_id: int, body: _NoteBody = Body(...)):
     """Set the creator-side private note on a fan. Send empty string to clear."""
-    result = _proxy(lambda: _get_client().set_fan_note(user_id, body.note))
-    _bust_chat_list_cache(user_id)
-    return result
+    return _proxy(lambda: _get_client().set_fan_note(user_id, body.note))
 
 @app.put("/api/of/v2/subscriptions/{user_id}/custom-name")
 def of_set_fan_custom_name(user_id: int, body: _CustomNameBody = Body(...)):
     """Set the custom nickname for a fan. Send empty string to clear."""
-    result = _proxy(lambda: _get_client().set_fan_custom_name(user_id, body.name))
-    _bust_chat_list_cache(user_id)
-    return result
+    return _proxy(lambda: _get_client().set_fan_custom_name(user_id, body.name))
 
 @app.put("/api/of/v2/subscriptions/{user_id}")
 def of_update_subscription(user_id: int, body: _SubscriptionPatchBody = Body(...)):
     """Generic update: set notice and/or displayName together in one call."""
     payload = {k: v for k, v in body.model_dump().items() if v is not None}
-    result = _proxy(lambda: _get_client().update_subscription(user_id, **payload))
-    _bust_chat_list_cache(user_id)
-    return result
+    return _proxy(lambda: _get_client().update_subscription(user_id, **payload))
 
 # Media upload -----------------------------------------------------
 # Three-step flow: dedupe-hash check → POST /upload/signed/create →
@@ -9392,23 +9309,33 @@ class _StreamAccess:
         self.conn = conn
         self.account_id = account_id
         self.audience = _EventAudience(frozenset())
+        self.is_master = False
         self._checked_at = 0.0
+        self._signed_in = False
+
+    def _share_token_ok(self) -> bool:
+        # Websockets skip the HTTP share gate, and a re-check must see a
+        # rotated token: prove it here on every authorize.
+        token = _effective_share_token()
+        return not token or token in (
+            self.conn.cookies.get(_SHARE_COOKIE), self.conn.query_params.get("t"))
 
     async def authorize(self) -> None:
         """401 without a principal, 403 for an account they don't hold."""
-        ids: frozenset[str] | None = None
-        user = (await _lookup_user_session(self.conn.cookies)).user
-        if user is not None:
-            ids = user.account_ids
+        user, ids = await _cookie_principal(self.conn.cookies)
+        if ids is None:
+            # A stream opened signed in ends with its session; it never falls
+            # through to the anonymous hatch (that would widen it to every
+            # account).
+            if (self._signed_in or not _allow_anonymous_account_access()
+                    or not self._share_token_ok()):
+                raise HTTPException(status_code=401, detail="sign in required")
         else:
-            chatter, _, _ = await _lookup_chatter_session(self.conn.cookies)
-            if chatter is not None:
-                ids = chatter.account_ids
-        if ids is None and not _allow_anonymous_account_access():
-            raise HTTPException(status_code=401, detail="sign in required")
-        if ids is not None and self.account_id is not None and self.account_id not in ids:
-            raise HTTPException(status_code=403, detail="not your account")
+            self._signed_in = True
+            if self.account_id is not None and self.account_id not in ids:
+                raise HTTPException(status_code=403, detail="not your account")
         self.audience.account_ids = ids
+        self.is_master = _is_master(user)
         self._checked_at = _time_mod.monotonic()
 
     async def still_open(self) -> bool:
@@ -9490,34 +9417,52 @@ async def ws_events(websocket: WebSocket) -> None:
         await websocket.close(code=1008, reason=e.detail)
         return
     allowed_ids = access.audience.account_ids
-    share_token = _effective_share_token()
-    if allowed_ids is None and share_token and share_token not in (
-        websocket.cookies.get(_SHARE_COOKIE), websocket.query_params.get("t"),
-    ):
-        # Anonymous access still sits behind the share gate, which is HTTP only.
-        await websocket.close(code=1008, reason="sign in required")
-        return
     await websocket.accept()
     q: asyncio.Queue = asyncio.Queue(maxsize=500)
-    _event_subscribers.add(q)
+
+    def _wants(event: Any) -> bool:
+        if not access.audience.allows(event):
+            return False
+        return not (only_account and isinstance(event, dict)
+                    and event.get("__account_id") not in (None, only_account))
+
+    _event_subscribers[q] = _wants
+
+    async def _until_disconnect() -> None:
+        # An idle socket only notices the client left on a receive; without one
+        # a closed tab stays subscribed until the next event or re-check.
+        with contextlib.suppress(Exception):
+            while (await websocket.receive())["type"] != "websocket.disconnect":
+                pass
+
+    gone = asyncio.create_task(_until_disconnect())
     try:
-        await websocket.send_json({
+        ready: dict[str, Any] = {
             "__ready": True,
-            "subscribers": len(_event_subscribers),
             "filter_account_id": only_account,
             "accounts": [{"id": a["id"], "nickname": a["nickname"], "color": a.get("color")}
                          for a in account_registry.list_accounts()
                          if allowed_ids is None or a["id"] in allowed_ids],
-        })
+        }
+        if allowed_ids is None or access.is_master:
+            ready["subscribers"] = len(_event_subscribers)
+        await websocket.send_json(ready)
         while True:
-            event = await q.get()
+            # Wake on idle too: the enqueue filter only learns of a granted
+            # account through this re-check (SSE gets it from its heartbeat).
+            getter = asyncio.create_task(q.get())
+            try:
+                await asyncio.wait({getter, gone}, timeout=max(_STREAM_RECHECK_S, 0.05),
+                                   return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                getter.cancel()
+            if gone.done():
+                return
+            event = getter.result() if getter.done() and not getter.cancelled() else None
             if not await access.still_open():
                 await websocket.close(code=1008, reason="access ended")
                 return
-            if not access.audience.allows(event):
-                continue
-            if only_account and isinstance(event, dict) \
-                    and event.get("__account_id") not in (None, only_account):
+            if event is None or not _wants(event):
                 continue
             await websocket.send_json(event)
     except WebSocketDisconnect:
@@ -9525,7 +9470,8 @@ async def ws_events(websocket: WebSocket) -> None:
     except Exception as e:
         log.warning("ws client error: %s", e)
     finally:
-        _event_subscribers.discard(q)
+        _event_subscribers.pop(q, None)
+        gone.cancel()
 
 
 @app.get("/admin/events/stats")
@@ -9534,8 +9480,7 @@ async def event_stats() -> dict[str, Any]:
     Useful to confirm each account's WS is alive without subscribing.
     Relay-wide for the master; anyone else gets their own accounts only."""
     ids = assert_principal()
-    user = _get_request_user()
-    if user is not None and user.is_admin:
+    if _is_master(_get_request_user()):
         ids = None
     pumps = {
         aid: {"running": not t.done(), "cancelled": t.cancelled() if t.done() else False}
@@ -9557,12 +9502,15 @@ async def event_stats() -> dict[str, Any]:
             "started_at": _event_stats["started_at"],
             "last_event_ts": max((s["last_event_ts"] for s in mine), default=None),
         }
-    return {
+    out = {
         **stats,
         "pumps": pumps,
         "pumps_running": sum(1 for p in pumps.values() if p["running"]),
         "supervisor_running": (_supervisor_task is not None and not _supervisor_task.done()),
     }
+    if ids is None:
+        out["persist"] = _events_persist_stats()
+    return out
 
 
 class _WebhookBody(BaseModel):
