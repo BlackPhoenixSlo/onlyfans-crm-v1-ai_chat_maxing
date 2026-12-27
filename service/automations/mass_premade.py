@@ -130,11 +130,14 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     send_payload["media_files"] = media  # resolved sample wins over the pool
     res = await send_mass_run(account_id, send_payload, run_id=run_id)
 
-    if res.get("status") == "skipped":
-        # Nothing went out (no text / empty audience) — don't strand the queue.
-        log.warning("mass_premade: send skipped (%s) — draining rest", res.get("reason"))
+    if res.get("status") in ("skipped", "error"):
+        # Nothing went out (no text / empty audience / failed audience guard) —
+        # don't strand the queue.
+        log.warning("mass_premade: send %s (%s) — draining rest",
+                    res["status"], res.get("reason"))
         remaining = await _drip_rest(account_id, rest)
-        return {"status": "skipped", "reason": res.get("reason"), "remaining": remaining}
+        return {"status": res["status"], "reason": res.get("reason"),
+                "sent": 0, "remaining": remaining}
 
     queue_id = res.get("queue_id")
     mass_run_id = res.get("mass_run_id")

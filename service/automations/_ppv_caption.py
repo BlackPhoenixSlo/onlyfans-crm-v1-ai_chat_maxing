@@ -428,7 +428,7 @@ async def caption_for(account_id: str, fan_id: int, media_ids: list[int], *,
         # saw. Leaving that clause in would forbid the whole point of this lane.
         account_id, item, dm.caption_style_prompt(style, voice, audience="1to1"),
         model,
-        body_extra=body_suffix(
+        body_extra=dm.caption_close(voice) + body_suffix(
             await _him_context(account_id, fan_id, spend_facts),
             price_cents=price_cents, was_cents=was_cents),
         purpose=PURPOSE, fan_id=int(fan_id))

@@ -1125,8 +1125,8 @@ _DEFAULTS: dict = {
     #   hook_upsell_theme_chain — On: a hook pack he buys keeps its theme for the next
     #     one, up to step 3; an unpaid one ends that theme and the next pack is about
     #     something else. Step 3 always costs more than step 2 did, up to $200.
-    #     Ships OFF.
-    "hook_upsell_theme_chain": False,
+    #     Ships ON, inert until `hook_upsell_enabled` is.
+    "hook_upsell_theme_chain": True,
     #   hook_upsell_effort — R4-c. The hook READ's reasoning effort, one of
     #     `_hook_upsell.EFFORT_PICKS`. "auto" is one step above the model's weakest
     #     setting; a pick the account's model does not offer falls back to auto.

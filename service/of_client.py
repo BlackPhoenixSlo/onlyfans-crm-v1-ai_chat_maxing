@@ -70,7 +70,6 @@ DEFAULT_TIMEOUT_S = 30
 # vault. Throughput comes from _PART_CONCURRENCY instead.
 _PART_SIZE = 5 * 1024 * 1024
 _HASH_CHUNK = 1024 * 1024
-_S3_BASE = "https://of2transcoder.s3-accelerate.amazonaws.com/"
 # Parts uploaded at once. A single S3 stream is usually throttled well below a
 # server's uplink, so this is where the wall-clock win is on a fast box; on a
 # home connection the uplink saturates first and the setting barely matters.
@@ -201,6 +200,39 @@ def s3_etag_and_md5(path: "str | Path", part_size: int = _PART_SIZE) -> tuple[st
 
 HERE = Path(__file__).resolve().parent
 SESSIONS_DIR = HERE / "sessions"
+
+
+# OnlyFans throttles some paths to about one call a second and says so:
+# `429 "Too many requests. Please allow 1 seconds."`, payload.retry=1. Waiting
+# only the asked second lands on the edge of its window, hence the margin. A
+# longer ask than the cap is handed to the caller instead of parking a thread.
+_THROTTLE_TRIES = 4
+_THROTTLE_MARGIN_S = 0.5
+_THROTTLE_MAX_WAIT_S = 15.0
+
+
+def throttle_wait_s(resp) -> float:
+    """Seconds a 429 asks us to wait (1 when it does not say)."""
+    try:
+        body = resp.json()
+    except Exception:  # noqa: BLE001 — a proxy/Cloudflare 429 is HTML
+        body = None
+    err = body.get("error") if isinstance(body, dict) else None
+    for holder in (body, err):
+        payload = holder.get("payload") if isinstance(holder, dict) else None
+        ask = payload.get("retry") if isinstance(payload, dict) else None
+        if isinstance(ask, (int, float)) and not isinstance(ask, bool) and ask >= 0:
+            return float(ask)
+    ask = str((getattr(resp, "headers", None) or {}).get("retry-after") or "")
+    if ask.isdigit():
+        return float(ask)
+    m = re.search(r"allow (\d+) second", getattr(resp, "text", "") or "", re.I)
+    return float(m.group(1)) if m else 1.0
+
+
+def is_throttled(exc: BaseException) -> bool:
+    """Did OnlyFans refuse this call with a 429?"""
+    return getattr(getattr(exc, "response", None), "status_code", None) == 429
 
 
 class OFAPIError(Exception):
@@ -450,14 +482,19 @@ class OFClient:
         return self._http_call("GET", url)
 
     def _http_call(self, method: str, url: str, *,
-                   json_body: dict | None = None) -> requests.Response:
+                   json_body: dict | None = None,
+                   retry_throttled: bool = False) -> requests.Response:
         """All outbound OF calls funnel here so failures (proxy 403, TLS, DNS,
         timeout) get a single structured log line with the context we need to
         debug: which account, which proxy, which OF endpoint.
 
         Also the single place we passively observe OF's current build hash:
         every response carries `x-of-rev` in the headers, which feeds the
-        global live-rev cache for drift detection (see live_rev.py)."""
+        global live-rev cache for drift detection (see live_rev.py).
+
+        A 429 is waited out and retried for GETs, and for writes whose caller
+        passes `retry_throttled` (list membership). Never for a message send:
+        those have their own paced retry in automation_executor."""
         # The x-hash warmup runs its own _proxy_retry here, never nested in the one below.
         self._ensure_x_hash()
         try:
@@ -474,7 +511,20 @@ class OFClient:
                     return self.http.get(url, headers=headers, timeout=self.timeout_s)
                 return self.http.request(method, url, json=json_body,
                                          headers=headers, timeout=self.timeout_s)
-            r = self._proxy_retry(_do, what=f"{method} {_short_path(url)}")
+            what = f"{method} {_short_path(url)}"
+            r = self._proxy_retry(_do, what=what)
+            if method == "GET" or retry_throttled:
+                for attempt in range(1, _THROTTLE_TRIES):
+                    if r.status_code != 429:
+                        break
+                    wait = throttle_wait_s(r) + _THROTTLE_MARGIN_S
+                    if wait > _THROTTLE_MAX_WAIT_S:
+                        break
+                    log_of.info("throttled account=%s %s — waiting %.1fs (%d/%d)",
+                                self.account_id, what, wait, attempt,
+                                _THROTTLE_TRIES - 1)
+                    time.sleep(wait)
+                    r = self._proxy_retry(_do, what=what)
             # Opportunistic rev capture. OF echoes their current build in
             # `x-of-rev` on most /api2/v2/* responses; note() is a no-op
             # if the header's missing or unchanged so this is cheap on
@@ -559,11 +609,13 @@ class OFClient:
 
     def request(self, method: str, path_or_url: str, *,
                 json_body: dict | None = None,
-                params: dict | None = None) -> requests.Response:
+                params: dict | None = None,
+                retry_throttled: bool = False) -> requests.Response:
         """Generic signed request. `method` in {GET, POST, PUT, PATCH, DELETE}.
         OF's sign algorithm is body-independent, so the same headers work for all methods."""
         url = self._build_url(path_or_url, params)
-        return self._http_call(method.upper(), url, json_body=json_body)
+        return self._http_call(method.upper(), url, json_body=json_body,
+                               retry_throttled=retry_throttled)
 
     def request_json(self, method: str, path_or_url: str, **kw) -> Any:
         """request() + raise OFAPIError on non-2xx + .json() the success body.
@@ -2492,7 +2544,8 @@ class OFClient:
 
     def create_list(self, name: str) -> Any:
         """POST /api2/v2/lists — create custom fan list."""
-        out = self.post_json(f"{API_BASE}/lists", json_body={"name": name})
+        out = self.post_json(f"{API_BASE}/lists", json_body={"name": name},
+                             retry_throttled=True)
         relay_cache.bust_for(self, relay_cache.invalidate_lists)
         return out
 
@@ -2511,13 +2564,15 @@ class OFClient:
 
     def add_user_to_list(self, list_id: int, user_id: int) -> Any:
         """POST /api2/v2/lists/{list_id}/users/{user_id}."""
-        out = self.post_json(f"{API_BASE}/lists/{list_id}/users/{user_id}")
+        out = self.post_json(f"{API_BASE}/lists/{list_id}/users/{user_id}",
+                             retry_throttled=True)
         relay_cache.bust_for(self, relay_cache.invalidate_lists, user_id)
         return out
 
     def remove_user_from_list(self, list_id: int, user_id: int) -> Any:
         """DELETE /api2/v2/lists/{list_id}/users/{user_id}."""
-        out = self.delete_json(f"{API_BASE}/lists/{list_id}/users/{user_id}")
+        out = self.delete_json(f"{API_BASE}/lists/{list_id}/users/{user_id}",
+                               retry_throttled=True)
         relay_cache.bust_for(self, relay_cache.invalidate_lists, user_id)
         return out
 
@@ -2572,8 +2627,8 @@ class OFClient:
     #
     #   1) GET  /api2/v2/vault/media/hash?h={md5}&size={bytes}  → 404 = new,
     #          200 = exists (returns the matching media id, skipping re-upload).
-    #   2) POST /api2/v2/upload/signed/create  { key, parts, contentType, secure }
-    #          → { putUrl, getUrl }   — both presigned for `of2transcoder.s3-accelerate.amazonaws.com`
+    #   2) POST /api2/v2/upload/signed/create  { key, parts, contentType, secure, userPrefix }
+    #          → { putUrl, getUrl, key?, uploadToken? }   — both presigned for `of2transcoder.s3-accelerate.amazonaws.com`
     #   3) PUT  {putUrl} with raw file bytes → 200, empty body + S3 etag
     #
     # The `key` field is built CLIENT-SIDE and includes the future vault media
@@ -2612,6 +2667,10 @@ class OFClient:
           parts  > 1 → {uploadId, keys:[{part, putUrl}], getUrl}  and NO putUrl
         So a caller that asks for multipart must not look for `putUrl`, and
         must follow up with finish_signed_upload() once every part is stored.
+
+        Since web build 202612251629 it may also carry its own `key`, which
+        replaces ours from here on, and an `uploadToken` that convert expects
+        back as `file[uploadToken]`.
         """
         return self.post_json(
             f"{API_BASE}/upload/signed/create",
@@ -2620,6 +2679,7 @@ class OFClient:
                 "parts": parts,
                 "contentType": content_type,
                 "secure": secure,
+                "userPrefix": "upload",
             },
         )
 
@@ -2652,8 +2712,7 @@ class OFClient:
     # once something references it — see materialize_to_vault. upload_media →
     # materialize_to_vault → upload_to_vault is the full flow.
 
-    def convert_register(self, *, s3_etag: str, s3_location: str, s3_key: str,
-                         s3_bucket: str, filename: str, secure: bool = False,
+    def convert_register(self, *, s3_file: dict,
                          watermark_text: str | None = None,
                          watermark_position: str = "bottom_right",
                          upload_args: dict | None = None,
@@ -2661,10 +2720,13 @@ class OFClient:
         """POST https://convert.onlyfans.com/file/upload (the metadata-claim
         step OF JS performs after a successful S3 PUT, on dedupe miss).
 
-        Sends FormData with `file[ETag/Location/Key/Bucket/name/secure]` +
-        the preset fields from /users/me.upload.geoUploadArgs, plus an
-        optional watermark. Response carries `{processId, host, sourceUrl,
-        extra, files, ...}` — those fields go verbatim into the next
+        Sends FormData with the preset fields from
+        /users/me.upload.geoUploadArgs, every field of `s3_file` as `file[...]`
+        (`ETag/Location/Key/Bucket/name` + `uploadToken` when OF issued one),
+        and an optional watermark. Mirrors OF's own builder (web build
+        202612251629), which drops `secure` and the alternative presets.
+        Response carries `{processId, host, sourceUrl, extra, files, ...}` —
+        those fields go verbatim into the next
         /chats/{id}/messages or /posts body's `mediaFiles[].`
 
         Important: this endpoint runs with `withCredentials: false` in OF's
@@ -2677,27 +2739,21 @@ class OFClient:
         except ImportError as e:
             raise RuntimeError("curl_cffi.CurlMime missing — pip install curl_cffi") from e
 
-        args = upload_args or {}
+        args = {k: v for k, v in (upload_args or {}).items()
+                if k not in ("preset_png", "preset_public", "protected_preset")}
         mp = CurlMime()
-        # Preset / control fields (booleans become "true"/"false" strings —
-        # FormData semantics, OF's JS does Object.entries(formdata) so we
-        # match by stringifying truthy → "true").
-        for k, v in (args.items() if args else ()):
-            if isinstance(v, dict):
-                for sub_k, sub_v in v.items():
-                    mp.addpart(name=f"{k}[{sub_k}]", data=str(sub_v))
-            elif isinstance(v, bool):
-                mp.addpart(name=k, data="true" if v else "false")
-            elif v is not None:
-                mp.addpart(name=k, data=str(v))
 
-        # The file reference — points at the S3 object we just PUT.
-        mp.addpart(name="file[ETag]", data=f'"{s3_etag}"')
-        mp.addpart(name="file[Location]", data=s3_location)
-        mp.addpart(name="file[Key]", data=s3_key)
-        mp.addpart(name="file[Bucket]", data=s3_bucket)
-        mp.addpart(name="file[name]", data=filename)
-        mp.addpart(name="file[secure]", data="true" if secure else "false")
+        def _add(fields: dict, prefix: str = "") -> None:
+            for k, v in fields.items():
+                name = f"{prefix}[{k}]" if prefix else k
+                if isinstance(v, dict):
+                    _add(v, name)
+                elif isinstance(v, bool):
+                    mp.addpart(name=name, data="true" if v else "false")
+                elif v is not None:
+                    mp.addpart(name=name, data=str(v))
+
+        _add({**args, "file": s3_file})
 
         # Optional watermark (OF JS appends only if user opts in)
         if watermark_text:
@@ -2838,6 +2894,7 @@ class OFClient:
         part_count = max(1, -(-size // _PART_SIZE))   # ceil
         signed = self.request_signed_upload(
             key=key, content_type=ct, parts=part_count, secure=False)
+        key = signed.get("key") or key
         part_urls = signed.get("keys")
         multipart = isinstance(part_urls, list) and bool(part_urls)
 
@@ -2936,7 +2993,7 @@ class OFClient:
             # dedupe handle stays `md5_hex`, computed from the source bytes.
             etag = (finished or {}).get("ETag") or done[-1]["ETag"]
             etag = str(etag).strip('"')
-            put_url = signed.get("getUrl") or f"{_S3_BASE}{key}"
+            put_url = by_part[1]
         else:
             # Single PUT means the whole body in memory — curl_cffi's `data`
             # takes bytes or a BytesIO and reads either whole, so there is no
@@ -2967,6 +3024,9 @@ class OFClient:
         s3_bucket = s3_host.split(".")[0]           # "of2transcoder"
         # OF's JS strips the query string from Location in the form
         s3_location = put_url.split("?")[0]
+        s3_file = {"ETag": f'"{etag}"', "Location": s3_location, "Key": key,
+                   "Bucket": s3_bucket, "name": filename,
+                   "uploadToken": signed.get("uploadToken")}
 
         # Retry once on a TRANSPORT timeout — the claim references a fixed S3
         # object, so a duplicate claim is inert (nothing ever attaches it) and is
@@ -2980,9 +3040,7 @@ class OFClient:
         try:
             try:
                 claim = self.convert_register(
-                    s3_etag=etag, s3_location=s3_location,
-                    s3_key=key, s3_bucket=s3_bucket,
-                    filename=filename, secure=False,
+                    s3_file=s3_file,
                     watermark_text=watermark_text,
                     upload_args=upload_args,
                     timeout_s=convert_timeout,
@@ -2993,9 +3051,7 @@ class OFClient:
                 log_of.warning("convert claim timed out after %ss for %s (%.0f MB) "
                                "— retrying once", convert_timeout, filename, size / 1e6)
                 claim = self.convert_register(
-                    s3_etag=etag, s3_location=s3_location,
-                    s3_key=key, s3_bucket=s3_bucket,
-                    filename=filename, secure=False,
+                    s3_file=s3_file,
                     watermark_text=watermark_text,
                     upload_args=upload_args,
                     timeout_s=convert_timeout,
@@ -3041,6 +3097,7 @@ class OFClient:
                 "rejected": rejected,
                 "send_with": None,
                 "upload_key": key,
+                "s3_file": s3_file,
                 "etag": etag,
                 "md5": md5_hex,
                 "dedupe_key": dedupe_key,
@@ -3263,8 +3320,8 @@ class OFClient:
                      else "carrier ready but no media id surfaced before timeout"),
         }
 
-    def _claim_uploaded(self, *, upload_key: str, etag: str, filename: str,
-                        size: int = 0, watermark_text: str | None = None,
+    def _claim_uploaded(self, *, s3_file: dict, etag: str, size: int = 0,
+                        watermark_text: str | None = None,
                         timeout_s: int | None = None) -> dict:
         """Re-run ONLY the convert claim for bytes already sitting in S3.
 
@@ -3295,11 +3352,10 @@ class OFClient:
         Returns the same `send_with` shape as upload_media, or `ready: False`
         plus `rejected` and a `note`.
         """
+        upload_key, filename = s3_file["Key"], s3_file["name"]
         try:
             claim = self.convert_register(
-                s3_etag=etag, s3_location=f"{_S3_BASE}{upload_key}",
-                s3_key=upload_key, s3_bucket="of2transcoder",
-                filename=filename, secure=False,
+                s3_file=s3_file,
                 watermark_text=watermark_text, upload_args=self._upload_args(),
                 timeout_s=timeout_s or _CONVERT_TIMEOUT_S,
             )
@@ -3380,7 +3436,7 @@ class OFClient:
             if up.get("rejected"):
                 claim_retry_delays = ()
             for delay in (claim_retry_delays or ()):
-                if not up.get("upload_key"):
+                if not up.get("s3_file"):
                     break
                 claim_retries += 1
                 log_of.warning("vault: claim failed for %s, retrying in %ss (%d/%d)",
@@ -3388,8 +3444,7 @@ class OFClient:
                                len(claim_retry_delays))
                 _time.sleep(delay)
                 again = self._claim_uploaded(
-                    upload_key=up["upload_key"], etag=up.get("etag") or "",
-                    filename=up.get("filename") or Path(file_path).name,
+                    s3_file=up["s3_file"], etag=up.get("etag") or "",
                     size=up.get("size") or 0, watermark_text=watermark_text)
                 if again.get("ready"):
                     up = {**up, **again, "md5": up.get("md5"),

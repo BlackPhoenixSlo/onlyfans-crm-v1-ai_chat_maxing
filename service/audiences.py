@@ -25,6 +25,7 @@ from db.models import (
     Blacklist, Fan, FunnelResponder, FunnelState, List as ListModel, ListMember,
     MassRun, Message, NudgeState, ScheduledJob,
 )
+from of_client import is_throttled
 
 log = logging.getLogger("of-relay.audiences")
 
@@ -685,6 +686,10 @@ def _sync_exclude_list_blocking(client, ids: set[int]) -> int:
         try:
             client.add_user_to_list(list_id, uid)
         except Exception as e:  # noqa: BLE001 — per-user tolerance, see above
+            if is_throttled(e):
+                # Still throttled after of_client's own waits. This fan is
+                # listable, so skipping him would let the blast reach him.
+                raise
             add_fail += 1
             last_err = e
     # Judge the guard by its COVERAGE, never by this tick's add success rate.

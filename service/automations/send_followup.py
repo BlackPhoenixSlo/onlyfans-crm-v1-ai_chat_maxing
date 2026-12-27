@@ -56,6 +56,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 import automation_executor as ax  # _make_client / _parse_iso / fan-lease seams
 import llm_client                  # call .chat at runtime so tests can patch it
 from . import rhythm  # tz_hours_for — THE clock (fixed offset first, zone as fallback)
+from . import content_resolver
 from . import _voice  # whose voice this account writes in (NULL → 'her')
 from ._pools import int_list
 from ._vault_pool import denied_ids
@@ -63,7 +64,8 @@ from attribution import write_outbound_attribution
 from audiences import contact_guard_excludes, resolve_window_hours
 from automation_registry import register
 from ._common import (
-    _sell_customs_from_row, apply_word_restriction, bool_knob, load_strip_emojis,
+    _sell_customs_from_row, apply_word_restriction, bool_knob,
+    load_painful_texting_flag, load_strip_emojis,
     quarantine_if_undeliverable, resolve_fan_name,
     resolve_model, send_dropping_bad_media, skip_unreachable_fan, strip_emojis,
 )
@@ -114,23 +116,38 @@ _RESTART_COOLDOWN_H = 72
 
 # Per-step nudge instruction handed to the LLM as the user turn. Each escalates
 # the re-engagement warmth without ever guilt-tripping the fan.
-# Ported verbatim-in-spirit from V1 send_followup.build_followup_prompt's
-# step_instructions: the "questions&teases" voice, step-2 references ONE real
-# profile detail, step-3 has a hint of FOMO. 1-3 lines, real emojis, no markdown.
 _STEP_USER_INSTRUCTIONS = {
-    1: ("Write a short, light, flirty message: a casual question-and-tease OR a "
-        "simple personal question based on their profile. Keep it 1-3 lines, "
-        "conversational texting style, real emojis, no markdown. Don't be needy "
-        "or mention that they haven't replied — be natural, like you just "
-        "thought of them."),
-    2: ("Write a more personal question-and-tease that references ONE specific "
-        "detail from their profile info. Keep it 1-3 lines, flirty but genuine. "
-        "Real emojis, no markdown. Don't mention the silence — just reach out "
-        "naturally, like you remembered something about them."),
-    3: ("This is the FINAL follow-up. Write a warm, slightly playful "
-        "question-and-tease with a hint of FOMO — something new, exclusive, or "
-        "that you're specifically thinking of them. Keep it 1-3 lines, real "
-        "emojis, no markdown. After this you stop messaging until they reply."),
+    1: ("Write a short, light, flirty message: a tease OR a simple personal "
+        "question based on their profile. Don't be needy or mention that they "
+        "haven't replied. Be natural, like you just thought of them."),
+    2: ("Make it more personal: if their profile gives you something, let ONE "
+        "specific detail of it in. Flirty but genuine. Don't mention the "
+        "silence, just reach out naturally, like you remembered something "
+        "about them."),
+    3: ("Make it warm and playful, a little bolder than usual. Don't mention "
+        "the silence, and never say it is your last message."),
+}
+
+# voice → (a described photo goes with the text, no photo she may talk about).
+_EXAMPLES = {
+    "her": (
+        '"robe\'s open and im gonna pretend thats an accident"\n'
+        '"be honest, would u hear a single word i said in this dress"\n'
+        '"one sock on, one sock gone.. thats the whole outfit lol"\n'
+        '"my back looks so innocent here. the rest of me isnt"',
+        '"u strike me as trouble n i mean that as a compliment"\n'
+        'he cooks: "so when do i get fed.. i tip in kisses"\n'
+        '"quick one, are u actually shy or is that ur move"\n'
+        'he plays chess: "id lose to u on purpose just to see ur smug face"',
+    ),
+    "him": (
+        '"shirt\'s gone. look all you want"\n'
+        '"this towel is doing about half its job"\n'
+        '"you, me, this bench. you\'d forget what you came to lift"',
+        '"you\'re trouble. i can work with that"\n'
+        'he lifts: "so what do you bench. be honest, i\'ll know"\n'
+        '"been good today, or do i need to ask twice"',
+    ),
 }
 
 
@@ -213,7 +230,9 @@ def _slot_image_id(cfg: dict, hour: int) -> int | None:
 
 
 def _compose_system(cfg: dict, tod: str, activity: str, clock: str,
-                    fan_name: str, fan_bio: str) -> str:
+                    fan_name: str, fan_bio: str, photo: str = "") -> str:
+    """`photo` is the stored description of the attached photo, "" when there is
+    no photo or nothing is known about it."""
     # The FaceTime refusal is voice-varying: the female one names the fan "babe"
     # and "hun", which from a male creator reads as a woman typing. cfg carries
     # the resolved bundle (see _load_ai_config); absent → the female lane, which
@@ -223,13 +242,15 @@ def _compose_system(cfg: dict, tod: str, activity: str, clock: str,
                or "You are a warm, flirty OnlyFans creator re-engaging a fan "
                   "who has gone quiet.").strip()
     parts = [persona]
+    if cfg.get("painful_on", True):
+        parts.append(v.painful_texting)
     location = (cfg.get("location") or "").strip()
     if location:
         parts.append(f"You are based in {location}.")
     if clock:
         where = f" in {location}" if location else ""
         parts.append(f"Right now it is {clock} ({tod}{where}).")
-    if activity:
+    if activity and not photo:
         parts.append(f"You are currently {activity}. "
                      f"You may reference this naturally.")
     who = []
@@ -239,17 +260,35 @@ def _compose_system(cfg: dict, tod: str, activity: str, clock: str,
         who.append(f"What you know about him: {fan_bio}")
     if who:
         parts.append(" ".join(who))
+    if photo:
+        parts.append(
+            f"This photo of you goes out with your text. It shows: {photo}\n"
+            "Anything you say about what you wear, what you are doing or where you "
+            "are has to be written there: no added drink, pet, room or story.")
+    else:
+        parts.append("Never mention or describe a photo.")
+    about = "the photo or him" if photo else "him or you"
     parts.append(
-        "Write ONE re-engagement DM (1-3 lines, casual texting tone, real emojis, "
-        "no markdown). Use the fan's first name naturally if it's a real name. "
+        "Write ONE re-engagement DM: casual phone texting, about 25 words at most, "
+        "one emoji at most, no markdown, no long dash. ONE thought: one true detail "
+        f"about {about}, with the tease or how it feels in the same breath. Never a "
+        "list, and never an order at the end (check, find, watch the..). Say only "
+        "what you were told here. "
+        "Use the fan's first name naturally if it's a real name. "
         "Never mention that they haven't replied or that it's been a while, and "
-        "never sound desperate or needy. Output only the message text — no "
+        "never sound desperate or needy. This is a free check-in, not a sale: never "
+        "hint at more to come, and never say you made, filmed, posted or unlocked "
+        "anything. Output only the message text, no "
         "surrounding quotes, no preamble."
     )
+    parts.append(
+        "How it should sound (never copy these, they are about "
+        + ("other photos" if photo else "other fans")
+        + "; open and shape yours differently):\n"
+        + _EXAMPLES[v.voice][0 if photo else 1])
     parts.append(v.live_proof)
     # This engine carries no humanizer, so the emoji vocabulary that rides inside
-    # it never reached here — the instruction above asks for "real emojis" and
-    # names none, which lets the model default to the female set. Hers is "", so
+    # it never reached here — the instruction above allows an emoji and names none, which lets the model default to the female set. Hers is "", so
     # the female prompt is byte-identical; his gains the one rule he was missing.
     return "\n\n".join(parts) + v.emoji_vocab
 
@@ -355,10 +394,11 @@ def _pick_next_step(
 # ── DB seams (own session each — house pattern) ───────────────────────
 
 async def _load_ai_config(account_id: str) -> dict:
+    painful_on = await load_painful_texting_flag(account_id)
     async with get_session() as s:
         cfg = await s.get(AccountAiConfig, account_id)
         if cfg is None:
-            return {}
+            return {"painful_on": painful_on}
         acts: dict = {}
         if cfg.time_activities_json:
             try:
@@ -389,6 +429,7 @@ async def _load_ai_config(account_id: str) -> dict:
             "time_activities": acts,
             "time_images": imgs,
             "model": cfg.model,
+            "painful_on": painful_on,
             # The voice bundle rides on cfg because BOTH _compose_system call
             # sites already receive it, and it is resolved off the row this
             # function already holds — no second query. NULL voice → the female
@@ -587,6 +628,25 @@ def _bot_folder_media_id(client, hour: int, denied: Collection[int]) -> int | No
     return None
 
 
+async def _pick_photo(account_id: str, cfg: dict, hour: int) -> tuple[int | None, str]:
+    """(media id, its stored description) for this time of day: the configured
+    per-slot image first, then the legacy folder picker."""
+    mid = _slot_image_id(cfg, hour)
+    if mid is None:
+        try:
+            client = await asyncio.to_thread(ax._make_client, account_id)
+        except Exception:
+            log.debug("send_followup photo client failed account=%s", account_id,
+                      exc_info=True)
+            return None, ""
+        mid = await asyncio.to_thread(
+            _bot_folder_media_id, client, hour, await denied_ids(account_id))
+    if mid is None:
+        return None, ""
+    described = await content_resolver._descriptions(account_id, [mid])
+    return mid, described[0][1] if described else ""
+
+
 # ── Compose-only preview (no send, no state write) ────────────────────
 
 async def preview_compose(
@@ -633,11 +693,12 @@ async def preview_compose(
     # Representative silence = the step's silence threshold (what triggers it).
     silence_hours = float(_STEP_THRESHOLDS_H[step])
     model = model or await resolve_model(account_id, _PURPOSE, None)
+    photo, shown = await _pick_photo(account_id, cfg, hour)
     res = await llm_client.chat(
         model=model,
         messages=[
             {"role": "system", "content": _compose_system(
-                cfg, tod, activity, clock, name, bio)},
+                cfg, tod, activity, clock, name, bio, shown)},
             {"role": "user", "content": _compose_user(
                 step, name, silence_hours,
                 (cfg.get("_voice") or _voice.HER).fan_address)},
@@ -650,7 +711,7 @@ async def preview_compose(
     text = apply_word_restriction((getattr(res, "content", "") or "").strip())
     if strip_emoji_on:
         text = strip_emojis(text)
-    return {"text": text, "image": _slot_image_id(cfg, hour),
+    return {"text": text, "image": photo,
             "name": name, "slot": _slot_key(hour), "step": step}
 
 
@@ -735,6 +796,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     cap_hit = False
     image_attached = 0
     first_error: str | None = None
+    photo: int | None = None
+    shown = ""
 
     def _note_error(what: str) -> None:
         """Count an error AND keep the FIRST one's text for the run stats.
@@ -747,6 +810,50 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
         errors += 1
         if first_error is None:
             first_error = " ".join(str(what).split())[:240]
+
+    async def _draft(fan: dict, step: int, silence_hours: float) -> str:
+        """The nudge for the current photo, or "" with the reason already counted."""
+        nonlocal cap_hit
+        fid = fan["fan_id"]
+        try:
+            res = await llm_client.chat(
+                model=model,
+                messages=[
+                    {"role": "system", "content": _compose_system(
+                        cfg, tod, activity, clock,
+                        fan["name"], bios.get(fid, ""), shown)},
+                    {"role": "user", "content": _compose_user(
+                        step, fan["name"], silence_hours,
+                        (cfg.get("_voice") or _voice.HER).fan_address)},
+                ],
+                purpose=_PURPOSE,
+                account_id=account_id,
+                fan_id=fid,
+                temperature=_TEMPERATURE,
+            )
+        except LLMCapExceeded:
+            cap_hit = True
+            log.warning("send_followup daily LLM cap reached account=%s — stopping",
+                        account_id)
+            return ""
+        except Exception as gen_exc:
+            _note_error(f"generate: {gen_exc}")
+            log.warning("send_followup generate failed account=%s fan=%s",
+                        account_id, fid, exc_info=True)
+            return ""
+
+        text = apply_word_restriction((getattr(res, "content", "") or "").strip())
+        if strip_emoji_on:
+            text = strip_emojis(text)
+        if not text:
+            # Was a SILENT counter bump. An empty draft is a real failure —
+            # the model returned nothing, or the emoji/word filters ate the
+            # whole line — and it looked identical to a send error in stats.
+            _note_error("empty draft after filters")
+            log.warning("send_followup empty draft account=%s fan=%s "
+                        "(model returned nothing, or filters stripped it all)",
+                        account_id, fid)
+        return text
 
     for fan in eligible:
         fid = fan["fan_id"]
@@ -824,62 +931,24 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             continue
         sent_ok = False
         try:
-            try:
-                res = await llm_client.chat(
-                    model=model,
-                    messages=[
-                        {"role": "system", "content": _compose_system(
-                            cfg, tod, activity, clock,
-                            fan["name"], bios.get(fid, ""))},
-                        {"role": "user", "content": _compose_user(
-                            next_step, fan["name"], silence_hours,
-                            (cfg.get("_voice") or _voice.HER).fan_address)},
-                    ],
-                    purpose=_PURPOSE,
-                    account_id=account_id,
-                    fan_id=fid,
-                    temperature=_TEMPERATURE,
-                )
-            except LLMCapExceeded:
-                cap_hit = True
-                log.warning("send_followup daily LLM cap reached account=%s — stopping",
-                            account_id)
-                break
-            except Exception as gen_exc:
-                _note_error(f"generate: {gen_exc}")
-                log.warning("send_followup generate failed account=%s fan=%s",
-                            account_id, fid, exc_info=True)
-                continue
-
-            text = apply_word_restriction((getattr(res, "content", "") or "").strip())
-            if strip_emoji_on:
-                text = strip_emojis(text)
+            if with_image and photo is None:
+                photo, shown = await _pick_photo(account_id, cfg, hour)
+            text = await _draft(fan, next_step, silence_hours)
             if not text:
-                # Was a SILENT counter bump. An empty draft is a real failure —
-                # the model returned nothing, or the emoji/word filters ate the
-                # whole line — and it looked identical to a send error in stats.
-                _note_error("empty draft after filters")
-                log.warning("send_followup empty draft account=%s fan=%s "
-                            "(model returned nothing, or filters stripped it all)",
-                            account_id, fid)
+                if cap_hit:
+                    break
                 continue
 
             if dry_run:
                 sent += 1  # would-send; don't advance state on a dry run
                 continue
 
-            # Optional time-of-day vault image. Prefer the account's configured
-            # per-slot image id (time_images); fall back to the legacy folder picker.
-            media_files: list[int] = []
-            if with_image:
-                mid = _slot_image_id(cfg, hour)
-                if mid is None:
-                    client_for_vault = await asyncio.to_thread(ax._make_client, account_id)
-                    mid = await asyncio.to_thread(
-                        _bot_folder_media_id, client_for_vault, hour,
-                        await denied_ids(account_id))
-                if mid is not None:
-                    media_files = [mid]
+            async def _without_photo() -> str:
+                # OF refused the photo this text is about; it stays off for the run.
+                nonlocal text, photo, shown, with_image
+                with_image, photo, shown = False, None, ""
+                text = await _draft(fan, next_step, silence_hours)
+                return text
 
             client = await asyncio.to_thread(ax._make_client, account_id)
             try:
@@ -888,8 +957,9 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 # only on a returned send, so the same fans stayed eligible and
                 # were regenerated every tick forever.
                 outcome = await send_dropping_bad_media(
-                    client, fid, text, media_files, log=log,
-                    send_purpose="gated")
+                    client, fid, text, [] if photo is None else [photo], log=log,
+                    send_purpose="gated",
+                    rewrite=_without_photo if shown else None)
                 result = outcome.result
             except Exception as e:
                 _note_error(f"send: {e}")
@@ -903,6 +973,11 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                     await quarantine_if_undeliverable(client, account_id, fid)
                 log.warning("send_followup send failed account=%s fan=%s",
                             account_id, fid, exc_info=True)
+                continue
+
+            if not text:
+                if cap_hit:
+                    break
                 continue
 
             if outcome.media_landed:

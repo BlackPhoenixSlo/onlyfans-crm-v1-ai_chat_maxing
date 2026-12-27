@@ -89,12 +89,22 @@ _COPY_TONE = {"her": "dirty, explicit, slutty", "him": "blunt and filthy"}
 
 _CAPTION_HEAT_HER = (
     "HEAT (most important): the words alone must get him hard. Write like dirty "
-    "sexting, never tame ad copy. Be graphic, shameless and vivid about what the "
-    "facts show and what it does to your body (dripping, throbbing, soaking, tits, "
-    "ass, pussy, clit, cock, tongue) — matched to what is actually in the media. Extreme and specific, never mild: not 'naughty' "
-    "or 'come see' but the dirty visual and how horny it gets you; not 'wet' but "
-    "'dripping down my thighs'; never vague ('something special', 'my fav', "
-    "'dont sleep on it').\n"
+    "sexting, never tame ad copy. Be graphic and shameless about what the facts "
+    "show: if tits, ass or pussy are out, say so plainly and dirty. Never 'naughty' "
+    "or 'come see', never vague ('something special', 'my fav', 'dont sleep on it').\n"
+    "SHAPE: the caption is the ONE hottest true detail in the facts, with your tease "
+    "or how it feels in the same thought. Drop the rest, he sees it when he opens it: "
+    "if you name the clothes, leave out the pose and the room. Never a list of "
+    "clothes, pose, body parts and place. 25 words at most, 12 to 18 is best. It has "
+    "to sound typed with one thumb, a bit messy, not written.\n"
+    "  BAD, a list: 'red dress pulled up, bent over the sofa in the living room, "
+    "lookin back at u'\n"
+    "  GOOD, one thing and a thought: 'this dress stopped doin its job like an hour "
+    "ago n i kinda love it'\n"
+    "NEVER: a next one, more coming or a 'part 2' (BUILD-UP ONLY in the facts limits "
+    "what you may claim, it is not something to hint at). Never 'just made this for "
+    "u' or 'just unlocked this for u'. No long dash. Never end on an order like "
+    "'check the..', 'find the..' or 'watch the..'.\n"
     "POV: you always speak as yourself ('i'/'my' is your body — pussy, tits, ass; "
     "'u'/'ur' is him — his cock, his hands, his mouth). Casual texting voice: "
     "lowercase, 'u'/'ur'/'rn', '..' pauses. Never read like a sales template.\n"
@@ -115,6 +125,24 @@ def _caption_heat(voice: str = "her") -> str:
     return _CAPTION_HEAT_HIM if _lane(voice) == "him" else _CAPTION_HEAT_HER
 
 
+# Goes last in the user turn, after `SELLING_BRIEF`: that brief says to name the
+# garment, and with it as the last word every line opened on the outfit.
+_CAPTION_CLOSE_HER = (
+    "\n\nNOW WRITE IT. He can see the picture is of you, so do not describe it and "
+    "do not open on the clothes. Text him one thought about it (a confession, a "
+    "dare, a joke, how it felt) with ONE true detail inside. 12 to 18 words. The "
+    "other facts only tell you what you may not get wrong."
+)
+
+
+def caption_close(voice: str = "her") -> str:
+    return "" if _lane(voice) == "him" else _CAPTION_CLOSE_HER
+
+
+def _caption_ground_truth(voice: str = "her") -> str:
+    return _CAPTION_GROUND_TRUTH_HIM if _lane(voice) == "him" else _CAPTION_GROUND_TRUTH
+
+
 def _caption_examples(voice: str = "her") -> str:
     return _CAPTION_EXAMPLES_HIM if _lane(voice) == "him" else _CAPTION_EXAMPLES
 
@@ -124,7 +152,7 @@ def caption_register(voice: str | None = "her", audience: str = "mass") -> str:
     truth, the mass-audience clause (unless `audience` is "1to1"), then the
     register examples last — they are the strongest signal, so rules go above."""
     mass = str(audience or "").strip().lower() != "1to1"
-    return (_caption_heat(voice) + _CAPTION_GROUND_TRUTH
+    return (_caption_heat(voice) + _caption_ground_truth(voice)
             + (_CAPTION_MASS_AUDIENCE if mass else "")
             + _caption_examples(voice))
 
@@ -161,7 +189,7 @@ _JSON_OBJ_RE = re.compile(r"\{.*\}", re.DOTALL)
 # second spelling of either half — the examples are the strongest signal here, so
 # anything that has to be obeyed goes above them, not after. `_CAPTION_REGISTER`
 # below is the two halves joined, and is what the 1:1 lane reads.
-_CAPTION_GROUND_TRUTH = (
+_CAPTION_GROUND_TRUTH_BASE = (
     # The ground-truth line comes FIRST and names the failure mode, because the
     # examples below are the strongest signal in this prompt and they carry
     # concrete nouns. Live draw 2026-08-23 on a BLACK lace set returned "red set
@@ -174,16 +202,28 @@ _CAPTION_GROUND_TRUTH = (
     "not in the facts above. If the facts do not say it, you may not write it.\n"
     "If PENETRATION or a payoff act is absent (BUILD-UP ONLY), never claim\n"
     "penetration, toys, fingering, gushing or cumming happens in the media — sell\n"
-    "what IS shown plus how wet and horny it makes you. If PARTNER PRESENT appears,\n"
+    "what IS shown plus {feel}. If PARTNER PRESENT appears,\n"
     "never pretend it is solo or that it is his cock in the clip.\n"
     "You do not know WHEN this was filmed, whether it expires, or whether it is\n"
     "leaving. Never claim a time, a deadline or a limited window.\n"
 )
 
+_CAPTION_GROUND_TRUTH = _CAPTION_GROUND_TRUTH_BASE.format(
+    feel="how horny it makes you") + (
+    "Never say wet, dripping, throbbing, soaked or cumming, not even as a feeling,\n"
+    "unless the facts show it.\n"
+)
+
+_CAPTION_GROUND_TRUTH_HIM = _CAPTION_GROUND_TRUTH_BASE.format(
+    feel="how wet and horny it makes you")
+
 _CAPTION_EXAMPLES = (
-    "Match the register of these (adapt to the facts, never copy them):\n"
-    '  "tits out on my knees in just panties.. pussy already throbbing wishing ur hands were squeezing my ass"\n'
-    '  "spread out on the sheets already dripping down my thighs.. u gonna last staring at this?"\n'
+    "How it should sound (never copy these or their details, they are other media):\n"
+    '  "panties pulled to one side bc takin them off felt too polite.. so yeah thats my whole pussy"\n'
+    '  "be honest, if my tits were this close to ur face would u even hear me talkin?"\n'
+    '  "face down ass up n not even a lil sorry"\n'
+    '  "why do i even own a robe.. one nipple out n i feel like such a slut lol"\n'
+    '  "my ass looks so fuckable in this mirror im kinda jealous of whoever opens it"\n'
 )
 
 _CAPTION_EXAMPLES_HIM = (
@@ -312,10 +352,10 @@ async def caption_hook(account_id: str, media_id: int, style: str, *,
         item = await s.get(VaultItem, (account_id, int(media_id)))
     if item is None:
         return {"ok": False, "status": "missing", "cost_millicents": 0}
+    voice = (await load_voice_blocks(account_id)).voice
     res = await _copy_call(
-        account_id, item,
-        caption_style_prompt(style, (await load_voice_blocks(account_id)).voice),
-        model)
+        account_id, item, caption_style_prompt(style, voice), model,
+        body_extra=caption_close(voice))
     if not res.get("ok"):
         return res
     line = str(res["data"].get("caption") or "").strip()

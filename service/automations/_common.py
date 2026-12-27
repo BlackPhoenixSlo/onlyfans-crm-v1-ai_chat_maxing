@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import NamedTuple
@@ -209,9 +210,13 @@ class SendOutcome(NamedTuple):
 async def send_dropping_bad_media(
     client, fan_id, text: str, media_files: list, *, log=log,
     send_purpose: str | None = None,
+    rewrite: Callable[[], Awaitable[str]] | None = None,
 ) -> SendOutcome:
     """`client.send_message`, except a refused ATTACHMENT degrades to text-only
     instead of losing the message entirely.
+
+    `rewrite` supplies the text-only wording when `text` talks about the refused
+    attachment; "" from it sends nothing.
 
     `send_purpose` is the audience-coverage transport assert (gated / fenced /
     manual / not_fan_dm / exempt:<reason>): untagged raises under the test
@@ -249,6 +254,10 @@ async def send_dropping_bad_media(
         "of_media_rejected fan=%s media=%s — resending text-only (%s)",
         fan_id, list(media_files), str(rejected).splitlines()[0][:120],
     )
+    if rewrite is not None:
+        text = await rewrite()
+        if not text:
+            return SendOutcome(None, media_landed=False)
     return SendOutcome(await _post([]), media_landed=False)
 
 

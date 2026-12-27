@@ -21,7 +21,7 @@ from sqlalchemy import delete, func, select, update
 from db.engine import get_session
 from db.models import List as ListModel
 from db.models import ListMember, WallMedia, WallScanState
-from auth import assert_account_owned
+from auth import assert_account_owned, assert_principal
 from audiences import (
     MASSDMEXCLUDE_LIST,
     MASSPPVEXCLUDE_LIST,
@@ -100,9 +100,8 @@ async def list_list_members(
             raise HTTPException(status_code=404, detail="list not found")
         # Reuse the same 404 message so we don't leak existence of other
         # users' lists. assert_account_owned would 403; we want 404 here.
-        from auth import get_request_user
-        _u = get_request_user()
-        if _u is not None and list_row.account_id not in _u.account_ids:
+        ids = assert_principal()
+        if ids is not None and list_row.account_id not in ids:
             raise HTTPException(status_code=404, detail="list not found")
         rows = (
             await s.execute(
