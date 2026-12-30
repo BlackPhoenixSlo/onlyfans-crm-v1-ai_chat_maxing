@@ -634,7 +634,7 @@ export default function VaultManagePanel() {
               {describeSweep.busy
                 ? `Describing ${describeText.label}`
                 : capped
-                  ? "Daily AI cap reached"
+                  ? "Describe cap reached"
                   : `Describe all${plan.data?.undescribed ? ` (${plan.data.undescribed})` : ""}`}
             </button>
             {/* Which bake-off prompt the sweep runs. B is the default and the only
@@ -763,7 +763,7 @@ export default function VaultManagePanel() {
             title={capped ? capReason : undefined}
             className="px-2.5 py-1 rounded-md text-xs border border-emerald-500/50 bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/20 disabled:opacity-50"
           >
-            {capped ? "Daily AI cap reached" : "Describe selected"}
+            {capped ? "Describe cap reached" : "Describe selected"}
           </button>
           {busy && <span className="text-xs text-fg-dim">{busy}</span>}
           <button

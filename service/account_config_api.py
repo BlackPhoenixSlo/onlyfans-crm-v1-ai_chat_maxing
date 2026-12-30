@@ -41,7 +41,8 @@ from automations._persona import (
 )
 from brain_defaults import brain_defaults
 from db.engine import get_session
-from db.models import (AccountAiConfig, AudienceEnrollment, AutomationRule,
+from db.models import (DEFAULT_CHAT_CAP_CENTS, DEFAULT_DESCRIBE_CAP_CENTS,
+                       AccountAiConfig, AudienceEnrollment, AutomationRule,
                        List as ListModel)
 from geo_timezones import resolve_timezone_for_place
 from llm_client import MODELS, LLMCapExceeded
@@ -219,7 +220,9 @@ def _serialize(row: AccountAiConfig | None) -> dict[str, Any]:
         "voice": (norm_voice(row.voice) if row else VOICE_HER),
         "timezone": row.timezone if row else None,
         "utc_offset": row.utc_offset if row else 0,
-        "daily_cost_cap_cents": row.daily_cost_cap_cents if row else 100,
+        "daily_cost_cap_cents": row.daily_cost_cap_cents if row else DEFAULT_CHAT_CAP_CENTS,
+        "describe_cost_cap_cents": (
+            row.describe_cost_cap_cents if row else DEFAULT_DESCRIBE_CAP_CENTS),
         "model": row.model if row else None,
         "model_by_purpose": _parse_obj(row.model_by_purpose) if row else {},
         "reasoning_effort": _effective_effort(row),
@@ -307,7 +310,11 @@ async def get_account_config(account_id: str = Query(...)) -> dict[str, Any]:
     # and it was that possible disagreement the client then had to defend against.
     # Indexing makes the agreement structural and drops three `deepcopy`s and two
     # 26-row builds per request on the way.
-    brains = {v: brain_defaults(v) for v in (VOICE_HER, VOICE_HIM)}
+    # The caps are set here because the deploy never ships brain_defaults.py, so
+    # the box's own copy still says $1 and has no describe cap.
+    caps = {"daily_cost_cap_cents": DEFAULT_CHAT_CAP_CENTS,
+            "describe_cost_cap_cents": DEFAULT_DESCRIBE_CAP_CENTS}
+    brains = {v: {**brain_defaults(v), **caps} for v in (VOICE_HER, VOICE_HIM)}
     canon = {v: _persona_fact_meta(v) for v in (VOICE_HER, VOICE_HIM)}
     return {
         "account_id": account_id,
@@ -563,10 +570,13 @@ async def put_account_config(body: _ConfigBody = Body(...)) -> dict[str, Any]:
     if not (-24 <= utc_offset <= 24):
         raise HTTPException(422, "utc_offset must be between -24 and 24 hours")
 
-    cap_raw = cfg.get("daily_cost_cap_cents", 100)
-    if isinstance(cap_raw, bool) or not isinstance(cap_raw, (int, float)) or cap_raw < 0:
-        raise HTTPException(422, "daily_cost_cap_cents must be a non-negative number")
-    cap = int(cap_raw)
+    def _cap(key: str, default: int) -> int:
+        raw = cfg.get(key, default)
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw < 0:
+            raise HTTPException(422, f"{key} must be a non-negative number")
+        return int(raw)
+
+    cap = _cap("daily_cost_cap_cents", DEFAULT_CHAT_CAP_CENTS)
 
     # model_by_purpose: {purpose: model}; each model validated against MODELS.
     # The KEY is deliberately not checked against MODEL_PURPOSES: a stored blob
@@ -650,6 +660,10 @@ async def put_account_config(body: _ConfigBody = Body(...)) -> dict[str, Any]:
     # NULL == "her" keeps the column sparse.
     if voice_sent:
         vals["voice"] = voice if voice == VOICE_HIM else None
+    # Sent-only, so a client from before the split cannot reset it.
+    if "describe_cost_cap_cents" in cfg:
+        vals["describe_cost_cap_cents"] = _cap(
+            "describe_cost_cap_cents", DEFAULT_DESCRIBE_CAP_CENTS)
     # Audience columns join the upsert only when their key was SENT (absent ==
     # unchanged — see the branches above). NULL == off keeps the columns sparse.
     if aud.mode_sent:

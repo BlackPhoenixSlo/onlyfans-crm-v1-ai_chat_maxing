@@ -43,6 +43,8 @@ from automations._common import STYLE_CONSISTENCY_KEYS
 from db.engine import get_session
 from db.models import (
     CATALOG_IS_SINGLE,
+    DEFAULT_CHAT_CAP_CENTS,
+    DEFAULT_DESCRIBE_CAP_CENTS,
     Account,
     AccountAiConfig,
     AutomationRule,
@@ -89,7 +91,8 @@ _BACKUP_KEEP = 20
 # the day that column was added. (No count in this comment on purpose: the old
 # "17" had drifted to 21 unnoticed, which is exactly the rot the test prevents.)
 CONFIG_SCALAR_COLS = ("persona", "welcome_rules", "utc_offset", "timezone", "location",
-                      "language", "voice", "daily_cost_cap_cents", "model",
+                      "language", "voice", "daily_cost_cap_cents",
+                      "describe_cost_cap_cents", "model",
                       # Rides with `model` — it is that model's setting, and a
                       # value the destination's model cannot honour is DROPPED
                       # at read time (llm_client), never wedged into a lane.
@@ -824,7 +827,9 @@ async def post_settings_import(body: _ImportBody = Body(...)) -> dict[str, Any]:
         if values.get("utc_offset") is None:
             values["utc_offset"] = 0
         if values.get("daily_cost_cap_cents") is None:
-            values["daily_cost_cap_cents"] = 100
+            values["daily_cost_cap_cents"] = DEFAULT_CHAT_CAP_CENTS
+        if values.get("describe_cost_cap_cents") is None:
+            values["describe_cost_cap_cents"] = DEFAULT_DESCRIBE_CAP_CENTS
         for col in CONFIG_JSON_COLS:
             v = cfg_in.get(col)
             values[col] = json.dumps(v) if isinstance(v, (dict, list)) else v

@@ -1189,12 +1189,23 @@ export default function BrainPanel() {
               )}
             </label>
             <label className="block space-y-1">
-              <span className="text-[11px] uppercase tracking-wide text-fg-dim">Daily cap (¢)</span>
+              <span className="text-[11px] uppercase tracking-wide text-fg-dim">Chat cap (¢/day)</span>
               <Input
                 type="number"
                 min={0}
                 value={String(form.daily_cost_cap_cents)}
                 onChange={(e) => set("daily_cost_cap_cents", Math.max(0, Number(e.target.value) || 0))}
+                title="Daily AI budget for chatting and everything except describing the vault. 200 = $2.00."
+              />
+            </label>
+            <label className="block space-y-1">
+              <span className="text-[11px] uppercase tracking-wide text-fg-dim">Describe cap (¢/day)</span>
+              <Input
+                type="number"
+                min={0}
+                value={String(form.describe_cost_cap_cents)}
+                onChange={(e) => set("describe_cost_cap_cents", Math.max(0, Number(e.target.value) || 0))}
+                title="Separate daily AI budget for describing the vault. Hitting it never stops chat. 300 = $3.00."
               />
             </label>
           </div>

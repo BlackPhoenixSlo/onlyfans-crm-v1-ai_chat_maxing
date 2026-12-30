@@ -62,7 +62,8 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 import chat_text
 import tenant_keys
 from db.engine import get_session
-from db.models import AccountAiConfig, GrokCall, GrokDailyCost
+from db.models import (
+    DEFAULT_CHAT_CAP_CENTS, DEFAULT_DESCRIBE_CAP_CENTS, AccountAiConfig, GrokCall, GrokDailyCost)
 from llm_providers import (
     LLMProvider, PROVIDERS, fallback_key, house_key)
 
@@ -83,7 +84,26 @@ from llm_models import LLMModel, MODELS  # noqa: E402,F401
 _CHARS_PER_TOKEN = 4
 _ASSUMED_OUTPUT_TOKENS = 1024
 _MILLICENTS_PER_CENT = 100  # internal cost unit: 1 cent = 100 millicents
-_DEFAULT_CAP_CENTS = 100  # mirrors AccountAiConfig.daily_cost_cap_cents default
+
+# Two daily budgets per account, each ONE total across every provider, so a
+# describe run that spends its money cannot silence chat and vice versa. The
+# lane name is what `grok_daily_cost.provider` stores for the row.
+LANE_CHAT = "chat"
+LANE_DESCRIBE = "describe"
+_DESCRIBE_PURPOSES = frozenset({
+    "describe_media", "describe_media_copy", "describe_flags", "vault_jev_flags",
+    "vault_meaning_embed"})
+_CAP_COLUMNS = {
+    LANE_CHAT: AccountAiConfig.daily_cost_cap_cents,
+    LANE_DESCRIBE: AccountAiConfig.describe_cost_cap_cents,
+}
+_DEFAULT_CAP_CENTS = {LANE_CHAT: DEFAULT_CHAT_CAP_CENTS, LANE_DESCRIBE: DEFAULT_DESCRIBE_CAP_CENTS}
+
+
+def spend_lane(purpose: str) -> str:
+    """Which of the account's two daily budgets a call is paid from."""
+    return LANE_DESCRIBE if purpose in _DESCRIBE_PURPOSES else LANE_CHAT
+
 _REQUEST_TIMEOUT_S = 120.0
 
 # Transient-failure retry for the single fire (19 §2 step 4). Every automation
@@ -540,20 +560,20 @@ def _clean_chat_text(text: str, *, finish_reason: str | None = None) -> str:
     return text
 
 
-async def _get_cap_cents(account_id: str | None) -> int:
+async def _get_cap_cents(account_id: str | None, lane: str = LANE_CHAT) -> int:
     if not account_id:
-        return _DEFAULT_CAP_CENTS
+        return _DEFAULT_CAP_CENTS[lane]
     async with get_session() as s:
         cap = await s.scalar(
-            select(AccountAiConfig.daily_cost_cap_cents).where(
+            select(_CAP_COLUMNS[lane]).where(
                 AccountAiConfig.account_id == account_id
             )
         )
-    return int(cap) if cap is not None else _DEFAULT_CAP_CENTS
+    return int(cap) if cap is not None else _DEFAULT_CAP_CENTS[lane]
 
 
-async def cap_state(account_id: str | None, provider: str) -> dict[str, Any]:
-    """Today's spend against the per-(account, provider) daily cap. Read-only.
+async def cap_state(account_id: str | None, lane: str) -> dict[str, Any]:
+    """Today's spend against the per-(account, lane) daily cap. Read-only.
 
     The cap is ENFORCED in `_reserve`, per call, which is the only place it can
     be enforced correctly. This is the same row read for callers that need to
@@ -564,13 +584,13 @@ async def cap_state(account_id: str | None, provider: str) -> dict[str, Any]:
 
     `capped` is computed from the money rather than from the row's sticky
     `is_capped` flag. That flag is set when a reservation is refused and never
-    cleared, so raising `daily_cost_cap_cents` mid-day makes calls succeed again
+    cleared, so raising the cap mid-day makes calls succeed again
     while it stays True — a gate reading it would keep refusing against a budget
     that is no longer spent. It is still reported, as `flagged`, because "we hit
     the cap today" is worth showing even after the cap is raised.
     """
     day = datetime.utcnow().strftime("%Y-%m-%d")
-    cap_mc = int(await _get_cap_cents(account_id) * _MILLICENTS_PER_CENT)
+    cap_mc = int(await _get_cap_cents(account_id, lane) * _MILLICENTS_PER_CENT)
     async with get_session() as s:
         row = (await s.execute(
             select(GrokDailyCost.cost_cents, GrokDailyCost.is_capped).where(
@@ -579,13 +599,13 @@ async def cap_state(account_id: str | None, provider: str) -> dict[str, Any]:
                 # house-account row has to be addressed with IS NULL.
                 GrokDailyCost.account_id.is_(None) if account_id is None
                 else GrokDailyCost.account_id == account_id,
-                GrokDailyCost.provider == provider,
+                GrokDailyCost.provider == lane,
             )
         )).first()
     spent_mc = int(row[0] or 0) if row else 0
     return {
         "day": day,
-        "provider": provider,
+        "lane": lane,
         "cap_millicents": cap_mc,
         "spent_millicents": spent_mc,
         "remaining_millicents": max(0, cap_mc - spent_mc),
@@ -595,9 +615,9 @@ async def cap_state(account_id: str | None, provider: str) -> dict[str, Any]:
 
 
 async def _reserve(day: str, account_id: str | None, reserve_cents: int, cap_cents: int,
-                   now: datetime, provider: str, count: int = 1) -> int:
+                   now: datetime, lane: str, count: int = 1) -> int:
     """Atomically reserve `reserve_cents` against the per-(day, account,
-    provider) cap.
+    lane) cap.
 
     One statement does the read-check-write: INSERT … ON CONFLICT DO UPDATE that
     bumps cost_cents/call_count ONLY while the running total stays <= cap. The
@@ -616,7 +636,7 @@ async def _reserve(day: str, account_id: str | None, reserve_cents: int, cap_cen
         .values(
             day=day,
             account_id=account_id,
-            provider=provider,
+            provider=lane,
             cost_cents=reserve_cents,
             call_count=count,
             is_capped=False,
@@ -646,7 +666,7 @@ async def _reserve(day: str, account_id: str | None, reserve_cents: int, cap_cen
                 select(GrokDailyCost.cost_cents).where(
                     GrokDailyCost.day == day,
                     GrokDailyCost.account_id == account_id,
-                    GrokDailyCost.provider == provider,
+                    GrokDailyCost.provider == lane,
                 )
             )
             await s.execute(
@@ -654,7 +674,7 @@ async def _reserve(day: str, account_id: str | None, reserve_cents: int, cap_cen
                 .where(
                     GrokDailyCost.day == day,
                     GrokDailyCost.account_id == account_id,
-                    GrokDailyCost.provider == provider,
+                    GrokDailyCost.provider == lane,
                 )
                 .values(is_capped=True, updated_at=now)
             )
@@ -671,7 +691,7 @@ async def _reserve(day: str, account_id: str | None, reserve_cents: int, cap_cen
                 .where(
                     GrokDailyCost.day == day,
                     GrokDailyCost.account_id == account_id,
-                    GrokDailyCost.provider == provider,
+                    GrokDailyCost.provider == lane,
                 )
                 .values(
                     cost_cents=GrokDailyCost.cost_cents - reserve_cents,
@@ -687,18 +707,18 @@ async def _reserve(day: str, account_id: str | None, reserve_cents: int, cap_cen
     return total
 
 
-async def _reserve_mc(day: str, account_id: str | None, reserve_mc: int, now: datetime, provider: str,
+async def _reserve_mc(day: str, account_id: str | None, reserve_mc: int, now: datetime, lane: str,
                       count: int = 1) -> int:
-    cap_mc = int(await _get_cap_cents(account_id) * _MILLICENTS_PER_CENT)
-    return await _reserve(day, account_id, int(reserve_mc), cap_mc, now, provider, count=count)
+    cap_mc = int(await _get_cap_cents(account_id, lane) * _MILLICENTS_PER_CENT)
+    return await _reserve(day, account_id, int(reserve_mc), cap_mc, now, lane, count=count)
 
 
 async def _adjust_daily(day: str, account_id: str | None, cost_delta: int,
-                        count_delta: int, now: datetime, provider: str) -> None:
+                        count_delta: int, now: datetime, lane: str) -> None:
     """Reconcile the rollup after the call: apply the (actual - reserved) cost
     delta on success, or release the whole reservation on failure. No-op when
     both deltas are zero (the common case while seed prices are 0). Scoped to the
-    (day, account_id, provider) row the matching _reserve created."""
+    (day, account_id, lane) row the matching _reserve created."""
     if cost_delta == 0 and count_delta == 0:
         return
     async with get_session() as s:
@@ -707,7 +727,7 @@ async def _adjust_daily(day: str, account_id: str | None, cost_delta: int,
             .where(
                 GrokDailyCost.day == day,
                 GrokDailyCost.account_id == account_id,
-                GrokDailyCost.provider == provider,
+                GrokDailyCost.provider == lane,
             )
             .values(
                 cost_cents=GrokDailyCost.cost_cents + cost_delta,
@@ -857,7 +877,7 @@ async def _finalize_call(call_id: int | None, **values: Any) -> None:
 class ExternalHold:
     day: str
     account_id: str | None
-    provider: str
+    lane: str
     reserve_mc: int
     now: datetime
     call_id: int | None
@@ -885,11 +905,11 @@ class ExternalHold:
         )
         if not ok and actual_mc == 0:
             await _adjust_daily(
-                self.day, self.account_id, -self.reserve_mc, -1, self.now, self.provider
+                self.day, self.account_id, -self.reserve_mc, -1, self.now, self.lane
             )
         else:
             await _adjust_daily(
-                self.day, self.account_id, actual_mc - self.reserve_mc, 0, self.now, self.provider
+                self.day, self.account_id, actual_mc - self.reserve_mc, 0, self.now, self.lane
             )
 
 
@@ -907,7 +927,7 @@ class ExternalMeter:
     async def admit(self, reserve_mc: int) -> None:
         """Reserve one more dispatch on this hold before sending it; raises LLMCapExceeded if it won't fit."""
         h = self.hold
-        await _reserve_mc(h.day, h.account_id, reserve_mc, h.now, h.provider, count=0)
+        await _reserve_mc(h.day, h.account_id, reserve_mc, h.now, h.lane, count=0)
         self.hold = replace(h, reserve_mc=h.reserve_mc + int(reserve_mc))
 
     async def __aenter__(self) -> "ExternalMeter":
@@ -936,7 +956,8 @@ async def reserve_external(
 ) -> ExternalHold:
     now = datetime.utcnow()
     day = now.strftime("%Y-%m-%d")
-    await _reserve_mc(day, account_id, reserve_mc, now, provider)
+    lane = spend_lane(purpose)
+    await _reserve_mc(day, account_id, reserve_mc, now, lane)
     try:
         call_id = await _insert_pending_call(
             purpose=purpose,
@@ -950,12 +971,12 @@ async def reserve_external(
             now=now,
         )
     except BaseException:
-        await asyncio.shield(_adjust_daily(day, account_id, -int(reserve_mc), -1, now, provider))
+        await asyncio.shield(_adjust_daily(day, account_id, -int(reserve_mc), -1, now, lane))
         raise
     return ExternalHold(
         day=day,
         account_id=account_id,
-        provider=provider,
+        lane=lane,
         reserve_mc=int(reserve_mc),
         now=now,
         call_id=call_id,
@@ -1006,11 +1027,12 @@ async def _chat_once(
 
     now = datetime.utcnow()
     day = now.strftime("%Y-%m-%d")
+    lane = spend_lane(purpose)
 
     # ── 2. Atomic pre-flight cap reservation (in millicents) ────────────
     est_in = _estimate_input_tokens(messages)
     reserve_mc = _cost_millicents(model, est_in, _ASSUMED_OUTPUT_TOKENS)
-    await _reserve_mc(day, account_id, reserve_mc, now, prov.name)  # raises LLMCapExceeded
+    await _reserve_mc(day, account_id, reserve_mc, now, lane)  # raises LLMCapExceeded
 
     # ── Build the OpenAI-compatible body ────────────────────────────────
     body: dict[str, Any] = {
@@ -1079,7 +1101,7 @@ async def _chat_once(
             await _finalize_call(call_id, status="error", error_text=msg[:2000],
                                  latency_ms=latency_ms,
                                  prompt_json=_redacted_json(body))
-            await _adjust_daily(day, account_id, -reserve_mc, -1, now, prov.name)  # release reservation
+            await _adjust_daily(day, account_id, -reserve_mc, -1, now, lane)  # release reservation
             log.warning("llm_client: %s call failed model=%s purpose=%s status=%s latency=%dms",
                         prov.name, model, purpose, e.response.status_code, latency_ms)
             raise LLMHTTPError(msg, status=e.response.status_code) from e
@@ -1093,7 +1115,7 @@ async def _chat_once(
                 await _finalize_call(call_id, status="error", error_text=msg[:2000],
                                      latency_ms=latency_ms,
                                      prompt_json=_redacted_json(body))
-                await _adjust_daily(day, account_id, -reserve_mc, -1, now, prov.name)
+                await _adjust_daily(day, account_id, -reserve_mc, -1, now, lane)
                 raise LLMConfigError(msg) from e
             if not last:
                 log.warning("llm_client: %s %s — retry %d/%d model=%s purpose=%s latency=%dms",
@@ -1104,7 +1126,7 @@ async def _chat_once(
             await _finalize_call(call_id, status="error", error_text=msg[:2000],
                                  latency_ms=latency_ms,
                                  prompt_json=_redacted_json(body))
-            await _adjust_daily(day, account_id, -reserve_mc, -1, now, prov.name)
+            await _adjust_daily(day, account_id, -reserve_mc, -1, now, lane)
             log.warning("llm_client: %s call errored model=%s purpose=%s latency=%dms (%s)",
                         prov.name, model, purpose, latency_ms, type(e).__name__)
             raise LLMHTTPError(msg) from e
@@ -1149,7 +1171,7 @@ async def _chat_once(
         cost_cents=actual_mc,  # millicents (see _cost_millicents)
     )
     # Reconcile the rollup with the real cost (delta vs. the estimate reserved).
-    await _adjust_daily(day, account_id, actual_mc - reserve_mc, 0, now, prov.name)
+    await _adjust_daily(day, account_id, actual_mc - reserve_mc, 0, now, lane)
 
     log.info("llm_client: %s %s purpose=%s latency=%dms in=%s out=%s cache_hit=%s "
              "reasoning=%s cost=%dmc",

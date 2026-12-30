@@ -209,6 +209,13 @@ async def init_db() -> None:
                     with sync_engine.begin() as conn:
                         for stmt in alter_stmts:
                             conn.execute(text(stmt))
+                        # Once, with the column that splits the budget: accounts still on
+                        # the old $1 default move to the new chat default (owner 2026-12-30).
+                        if "describe_cost_cap_cents" not in cols_by_table.get(
+                                "account_ai_config", {"describe_cost_cap_cents"}):
+                            conn.execute(text(
+                                "UPDATE account_ai_config SET daily_cost_cap_cents=200 "
+                                "WHERE daily_cost_cap_cents=100"))
 
                 # Additive-INDEX catch-up (create_all skips existing tables; protects uq_employees_chatter_owner).
                 for table_name, table_obj in Base.metadata.tables.items():

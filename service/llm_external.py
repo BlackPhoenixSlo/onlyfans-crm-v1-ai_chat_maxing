@@ -29,6 +29,7 @@ async def _release_and_finalize(
     reserve_mc: int,
     now: datetime,
     provider: str,
+    lane: str,
     payload: dict[str, Any],
     msg: str,
     t0: float,
@@ -42,7 +43,7 @@ async def _release_and_finalize(
         latency_ms=latency_ms,
         prompt_json=llm_client._redacted_json(payload),
     )
-    await llm_client._adjust_daily(day, account_id, -reserve_mc, -1, now, provider)
+    await llm_client._adjust_daily(day, account_id, -reserve_mc, -1, now, lane)
     log.warning("llm_external: %s failed status=%s latency=%dms: %s",
                 provider, status, latency_ms, msg[:200])
 
@@ -94,14 +95,15 @@ async def post_external_json(
     now = datetime.utcnow()
     day = now.strftime("%Y-%m-%d")
     reserve_mc = max(0, int(est_millicents))
+    lane = llm_client.spend_lane(purpose)
 
     try:
         cap_mc = await asyncio.wait_for(
-            llm_client._get_cap_cents(account_id),
+            llm_client._get_cap_cents(account_id, lane),
             timeout=_remaining(deadline, prov.name, budget_s),
         ) * llm_client._MILLICENTS_PER_CENT
         await asyncio.wait_for(
-            llm_client._reserve(day, account_id, reserve_mc, cap_mc, now, prov.name),
+            llm_client._reserve(day, account_id, reserve_mc, cap_mc, now, lane),
             timeout=_remaining(deadline, prov.name, budget_s),
         )
     except asyncio.TimeoutError as e:
@@ -123,7 +125,7 @@ async def post_external_json(
             reserved = False
             await _fail_call(
                 call_id=None, day=day, account_id=account_id,
-                reserve_mc=reserve_mc, now=now, provider=prov.name,
+                reserve_mc=reserve_mc, now=now, provider=prov.name, lane=lane,
                 payload=payload, t0=t0,
                 msg=f"{prov.name} deadline exceeded ({budget_s:.1f}s)",
             )
@@ -136,7 +138,7 @@ async def post_external_json(
         attempts = max(1, int(max_attempts))
         fail_ctx = dict(
             call_id=call_id, day=day, account_id=account_id,
-            reserve_mc=reserve_mc, now=now, provider=prov.name,
+            reserve_mc=reserve_mc, now=now, provider=prov.name, lane=lane,
             payload=payload, t0=t0,
         )
 
@@ -196,7 +198,7 @@ async def post_external_json(
         if reserved:
             await asyncio.shield(_release_and_finalize(
                 call_id=call_id, day=day, account_id=account_id,
-                reserve_mc=reserve_mc, now=now, provider=prov.name,
+                reserve_mc=reserve_mc, now=now, provider=prov.name, lane=lane,
                 payload=payload, t0=t0, msg=f"{prov.name} cancelled",
             ))
         raise

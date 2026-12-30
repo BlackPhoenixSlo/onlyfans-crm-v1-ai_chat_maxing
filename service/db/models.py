@@ -1487,6 +1487,10 @@ class Blacklist(Base):
     added_at: Mapped[datetime] = _ts_now()
 
 
+DEFAULT_CHAT_CAP_CENTS = 200
+DEFAULT_DESCRIBE_CAP_CENTS = 300
+
+
 class AccountAiConfig(Base):
     """Per-model AI voice + caps. Persona + time_activities used by welcome/followup."""
     __tablename__ = "account_ai_config"
@@ -1560,7 +1564,13 @@ class AccountAiConfig(Base):
     # missing slot → normal AI restyle. e.g. {"afternoon_1": {"line": "just got back
     # from the beach, Thursday arvo in Argentina lol", "weekday": "Thursday"}}
     welcome_pinned_json: Mapped[str | None] = mapped_column(Text)
-    daily_cost_cap_cents: Mapped[int] = mapped_column(Integer, nullable=False, default=100)
+    # The account's two daily AI budgets, each one total across all providers.
+    # `daily_cost_cap_cents` is chat and everything else; describe has its own.
+    daily_cost_cap_cents: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=DEFAULT_CHAT_CAP_CENTS)
+    describe_cost_cap_cents: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=DEFAULT_DESCRIBE_CAP_CENTS,
+        server_default=text(str(DEFAULT_DESCRIBE_CAP_CENTS)))
     # Per-account LLM model override. NULL → llm_client's default model
     # (grok-4-1-fast-non-reasoning), preserving current behavior. See 19 §4.
     model: Mapped[str | None] = mapped_column(String)
@@ -2331,8 +2341,9 @@ class GrokCall(Base):
 class GrokDailyCost(Base):
     """Daily LLM spend rollup. Source of truth for the soft cap enforcement.
 
-    PK is `(day, account_id, provider)` so caps roll up per-account AND
-    per-provider (grok vs deepseek vs …). account_id is nullable + part of the
+    PK is `(day, account_id, provider)`. Since the two-budget split `provider`
+    holds the spend LANE ("chat" / "describe", llm_client.spend_lane); rows from
+    before it hold a provider name. Per-provider spend lives in `grok_calls`. account_id is nullable + part of the
     PK to allow a global rollup row alongside per-account rows; SQLite treats
     NULL as distinct in composite PKs. `provider` is NOT NULL (PK member) and
     defaults to 'grok' so pre-existing rows backfill cleanly — see migration

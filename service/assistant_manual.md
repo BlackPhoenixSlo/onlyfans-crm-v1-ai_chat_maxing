@@ -285,7 +285,7 @@ clears a paused account (see below).
 - **Creator** — **Female (default)** or **Male**. Male rewrites the texting frame, the FaceTime refusal, the creator-fact labels, the off-platform deflections and the script pack. Nothing else on the account changes, and no other account is touched.
 - **Language** — what the account writes in *and* which safety-word list runs. Changing it re-generates each fan's saved lines on their next profile pass.
 - **Creator clock (place & time)** — pick the creator's place from the dropdown. This one value drives every clock: the time line in the welcome, the "right now" line in every chat prompt, the sleep window and quiet hours. Left on "— not set (no clock in chat) —" there is no clock, no sleep window and no quiet hours. It is a fixed offset, so move it by hand at the daylight-saving changeover.
-- **Daily cap (¢)** — this account's AI spend ceiling for the day, in **cents**; a fresh brain starts at 100 (= $1.00). At the cap the sweep stops generating, but the run still finishes and reports ok with `cap_hit` on the run row — nothing errors, it just does less.
+- **Chat cap (¢/day)** and **Describe cap (¢/day)** — two separate AI budgets for the day, in **cents**, each one total across all AI providers. Describe pays only for describing the vault and starts at 300 (= $3.00); Chat pays for everything else and starts at 200 (= $2.00). One running out never stops the other. Both reset at midnight UTC. At the chat cap the sweep stops generating, but the run still finishes and reports ok with `cap_hit` on the run row — nothing errors, it just does less.
 - **Creator facts** — eleven boxes: Age, Work, Lives in, Relationship, Kids, Family, Looks, Tattoos, Pets, What she's into, What she won't do (the last two read "What he's into" / "What he won't do" on a male account). These are pinned into every chat prompt as facts the creator may never contradict. **A blank box is not neutral — it is a box the model improvises, differently each time.**
 - **Model** — **Default (all purposes)**, which you leave on "— system default —" unless you have a reason. **Thinking effort** only appears for models that have one. **Per-purpose overrides** — Fan profiles, Get to know fans (info-gather), Welcomes, Follow-ups, **Help chatbot** — each sits on "inherit default" until you change it, with one exception. **Help chatbot** reads **"always deepseek-v4-flash"** instead, because that route does *not* inherit the Default above: ~28k tokens of manual ride on every one of its calls at a ~98.6% cache hit, so it is priced on the cached-input rate and is held on DeepSeek unless you pin it yourself. Pin it here and your pin wins.
 - **Time-of-day lines & images** — six slots (Morning early/late, Afternoon early/late, Evening, Night): what the creator is doing, plus the image the welcome/follow-up attaches for that slot. **Answer "what are you up to?"** (on by default) uses those lines to write a fresh day each morning.
@@ -299,7 +299,7 @@ clears a paused account (see below).
 - A red "Fix one of them" line after Enrich means the persona says one thing and the photos show another (the persona names a breed, the photos show a different dog). Enrich never edits the persona, so correct whichever is wrong and save.
 - The button is dead until the Persona box has text. It also reads the **saved** brain, not what is on screen, so write the persona and press **Save brain** before pressing it. Its reply fills only boxes still empty when it lands, so text you typed meanwhile is kept; switch account before it lands and the reply is dropped.
 - If the place is ambiguous (or a half-hour zone) it reports "clock unresolved — pick the creator's place below" and leaves the clock alone.
-- **Reset to defaults** refills the persona, location, clock, daily cap, model and time-of-day lines from the starter brain for that Creator lane. It keeps this account's images, its creator facts, its Creator setting and its audience / co-performer settings. Nothing is written until you press Save brain.
+- **Reset to defaults** refills the persona, location, clock, daily caps, model and time-of-day lines from the starter brain for that Creator lane. It keeps this account's images, its creator facts, its Creator setting and its audience / co-performer settings. Nothing is written until you press Save brain.
 - A brand-new account opens **pre-filled with that starter brain** instead of blank — it is a worked example to overwrite, not this creator.
 
 ## Adding a chatter
@@ -590,7 +590,7 @@ going. If you have typed the same number into both, one of them is wrong.
    works without it, and there is no fallback.
 2. **Setup → Paste cURL** — connect the account (see Setting up).
 3. **Automations → Brain** — Persona, Location, Creator, Language, Creator
-   clock, **Daily cap (¢)** (a fresh brain starts at 100 = $1.00 — raise it),
+   clock, the two caps (**Chat cap** starts at $2.00 a day, **Describe cap** at $3.00),
    and all nine Creator facts. **Save brain**. Optionally press **🪄 Enrich**
    *after* saving, then Save again.
 4. **Brain → Welcome** — tick Enabled, **Enable welcome**.

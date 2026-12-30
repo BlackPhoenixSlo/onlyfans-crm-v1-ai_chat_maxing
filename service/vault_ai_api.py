@@ -1594,9 +1594,6 @@ async def _stamp_flags_failure(account_id: str, media_id: int, status: str,
         await s.commit()
 
 
-# Every describe/flags call goes to this provider, and the daily cap is held
-# per-(account, provider) — so this one row IS the budget a vision sweep spends.
-_VISION_PROVIDER = "deepinfra"
 
 
 async def _vision_budget(account_id: str) -> dict[str, Any]:
@@ -1610,13 +1607,13 @@ async def _vision_budget(account_id: str) -> dict[str, Any]:
     button, and the plan the buttons are drawn from — reads `blocked_reason`,
     which is empty exactly when nothing is blocking.
     """
-    state = await llm_client.cap_state(account_id, _VISION_PROVIDER)
+    state = await llm_client.cap_state(account_id, llm_client.LANE_DESCRIBE)
     reason = ""
     if state["capped"]:
-        reason = (f"Today's AI budget for this account is spent — "
+        reason = (f"Today's describe budget for this account is spent — "
                   f"${state['spent_millicents'] / 10000:.2f} of "
                   f"${state['cap_millicents'] / 10000:.2f}. It resets at "
-                  f"midnight UTC — or raise 'Daily cap' on the account's "
+                  f"midnight UTC — or raise 'Describe cap' on the account's "
                   f"Brain (Automations → Brain).")
     return {**state, "blocked_reason": reason}
 

@@ -142,17 +142,18 @@ GROUP BY purpose ORDER BY calls DESC;
 
 .print ''
 .print '--- 7. CAP HEADROOM (millicents/10000 = dollars; cap_cents/100 = dollars) ---'
-.print '    Summed across providers: grok_daily_cost holds one row per provider per day.'
+.print '    One row per spend lane per day (provider column = chat | describe); older rows name a provider and count as chat.'
 SELECT d.account_id AS acct, d.day,
+       CASE d.provider WHEN 'describe' THEN 'describe' ELSE 'chat' END AS lane,
        ROUND(SUM(d.cost_cents)/10000.0,3) AS spent,
        SUM(d.call_count) AS calls,
-       ROUND(MAX(a.daily_cost_cap_cents)/100.0,2) AS cap_dollars,
+       ROUND(MAX(CASE d.provider WHEN 'describe' THEN a.describe_cost_cap_cents ELSE a.daily_cost_cap_cents END)/100.0,2) AS cap_dollars,
        ROUND(100.0*(SUM(d.cost_cents)/10000.0)
-             /MAX(0.01,MAX(a.daily_cost_cap_cents)/100.0),1) AS pct_of_cap,
+             /MAX(0.01,MAX(CASE d.provider WHEN 'describe' THEN a.describe_cost_cap_cents ELSE a.daily_cost_cap_cents END)/100.0),1) AS pct_of_cap,
        MAX(d.is_capped) AS capped
 FROM grok_daily_cost d LEFT JOIN account_ai_config a ON a.account_id=d.account_id
 WHERE d.day >= date('now','-1 day')
-GROUP BY d.account_id, d.day
+GROUP BY d.account_id, d.day, lane
 ORDER BY pct_of_cap DESC;
 SQL
 

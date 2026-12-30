@@ -471,15 +471,9 @@ def _resolve_model(name: Any, *, fallback: str, require_vision: bool = False) ->
 
 async def _budget_millicents(account_id: str, cap_percent: int) -> int:
     """Millicents this run may spend before backing off ("describe-all reserve
-    X% of today's LLM cap" from the plan). 0 disables the soft ceiling — the
+    X% of today's describe cap" from the plan). 0 disables the soft ceiling — the
     hard cap inside `llm_client._reserve` still applies per-call."""
-    async with get_session() as s:
-        cap_cents = await s.scalar(
-            select(AccountAiConfig.daily_cost_cap_cents).where(
-                AccountAiConfig.account_id == account_id
-            )
-        )
-    cap_cents = int(cap_cents if cap_cents is not None else llm_client._DEFAULT_CAP_CENTS)
+    cap_cents = await llm_client._get_cap_cents(account_id, llm_client.LANE_DESCRIBE)
     pct = max(0, min(100, int(cap_percent)))
     # cents × percent = (cents × percent/100) × 100 millicents/cent → cents × percent.
     return cap_cents * pct

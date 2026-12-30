@@ -38,7 +38,10 @@ export interface BrainConfig {
    *  is unset. Saving the Brain clears it. */
   timezone: string | null;
   utc_offset: number;
+  /** Daily AI budget for chat and everything except describe, all providers together. */
   daily_cost_cap_cents: number;
+  /** Daily AI budget for describing the vault, all providers together. */
+  describe_cost_cap_cents: number;
   model: string | null;
   /** How hard the picked model may think. "" / null = use the model's own pin.
    *  The legal values are per PROVIDER, so the editor reads them from
