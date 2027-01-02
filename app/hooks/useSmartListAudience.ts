@@ -6,7 +6,7 @@
  * A Smart List is a saved fan-id segment (spend / recency / status / tag). This
  * hook owns the two picked sets, keeps them mutually exclusive (a list is
  * include OR exclude, never both), resets them when the account / all-models
- * scope changes, and resolves a picked set to explicit fan ids on send. Lifting
+ * scope changes; resolveSmartLists turns picks into fan ids on send. Lifting
  * it out of MassMessageComposer keeps the composer about message + audience-chip
  * assembly and gives the segment mechanics one testable home next to
  * useSmartLists.
@@ -20,6 +20,7 @@
 import { useCallback, useEffect, useState } from "react";
 
 import { useSmartLists, resolveSmartList, type SmartList } from "@/hooks/useSmartLists";
+import { dedupeFanIds, type FanId } from "@/lib/fanId";
 
 /** Toggle `id` in a copy of `s` — add if absent, remove if present. */
 function toggled(s: Set<number>, id: number): Set<number> {
@@ -40,50 +41,93 @@ export interface SmartListAudience {
   lists: SmartList[];
   include: Set<number>;
   exclude: Set<number>;
+  /** Frozen `uid` captured at selection time per picked Smart List ID. */
+  selectedUids: ReadonlyMap<number, string>;
   /** Toggle a list in `include`; a list can't be in both, so this also drops
    *  it from `exclude`. */
   toggleInclude: (id: number) => void;
   /** Toggle a list in `exclude`; symmetric — also drops it from `include`. */
   toggleExclude: (id: number) => void;
-  /** Resolve a picked set to a de-duped fan-id array (empty for an empty set). */
-  resolve: (ids: Set<number>) => Promise<number[]>;
+  /** Picked lists that no longer exist. Sending refuses them. */
+  deletedIds: number[];
+}
+
+/** The de-duped fan ids of the picked lists. `uids` are the ones frozen at pick
+ *  time, so a list deleted and replaced since is refused, not resolved. */
+export async function resolveSmartLists(
+  ids: number[],
+  accountId: string,
+  uids?: Record<number, string>,
+): Promise<FanId[]> {
+  const arrays = await Promise.all(ids.map((id) => resolveSmartList(id, accountId, uids?.[id])));
+  return dedupeFanIds(arrays.flat());
 }
 
 export function useSmartListAudience(
   accountId: string | null,
-  { allModels, composeMode }: { allModels: boolean; composeMode: boolean },
+  {
+    allModels,
+    composeMode,
+    platform,
+  }: { allModels: boolean; composeMode: boolean; platform?: string | null },
 ): SmartListAudience {
-  const listsQ = useSmartLists(allModels || composeMode ? null : accountId);
-  const [include, setInclude] = useState<Set<number>>(new Set());
-  const [exclude, setExclude] = useState<Set<number>>(new Set());
+  const isFansly = (platform ?? "onlyfans").toLowerCase() === "fansly";
+  const listsQ = useSmartLists(allModels || composeMode || isFansly ? null : accountId);
+  const lists = isFansly ? [] : (listsQ.data ?? []);
+  const [selection, setSelection] = useState<{
+    include: Set<number>;
+    exclude: Set<number>;
+    uids: Map<number, string>;
+  }>(() => ({ include: new Set(), exclude: new Set(), uids: new Map() }));
 
-  // Segments are per-account — a scope change invalidates the current picks.
+  // Segments are per-account and OnlyFans-only — a scope/platform change invalidates picks.
   useEffect(() => {
-    setInclude(new Set());
-    setExclude(new Set());
-  }, [accountId, allModels]);
+    setSelection({ include: new Set(), exclude: new Set(), uids: new Map() });
+  }, [accountId, allModels, isFansly]);
 
   const toggleInclude = useCallback((id: number) => {
-    setInclude((prev) => toggled(prev, id));
-    setExclude((prev) => without(prev, id));
-  }, []);
-  const toggleExclude = useCallback((id: number) => {
-    setExclude((prev) => toggled(prev, id));
-    setInclude((prev) => without(prev, id));
-  }, []);
+    if (isFansly) return;
+    const listUid = lists.find((l) => l.id === id)?.uid;
+    setSelection((prev) => {
+      const removing = prev.include.has(id);
+      const nextUids = new Map(prev.uids);
+      if (removing) nextUids.delete(id);
+      else if (typeof listUid === "string" && listUid.trim()) nextUids.set(id, listUid.trim());
+      return {
+        include: toggled(prev.include, id),
+        exclude: without(prev.exclude, id),
+        uids: nextUids,
+      };
+    });
+  }, [isFansly, lists]);
 
-  const resolve = useCallback(async (ids: Set<number>): Promise<number[]> => {
-    if (ids.size === 0) return [];
-    const arrays = await Promise.all([...ids].map((id) => resolveSmartList(id)));
-    return Array.from(new Set(arrays.flat()));
-  }, []);
+  const toggleExclude = useCallback((id: number) => {
+    if (isFansly) return;
+    const listUid = lists.find((l) => l.id === id)?.uid;
+    setSelection((prev) => {
+      const removing = prev.exclude.has(id);
+      const nextUids = new Map(prev.uids);
+      if (removing) nextUids.delete(id);
+      else if (typeof listUid === "string" && listUid.trim()) nextUids.set(id, listUid.trim());
+      return {
+        include: without(prev.include, id),
+        exclude: toggled(prev.exclude, id),
+        uids: nextUids,
+      };
+    });
+  }, [isFansly, lists]);
+
+  const deletedIds = listsQ.data
+    ? [...selection.include, ...selection.exclude].filter((id) => !lists.some((l) => l.id === id))
+    : [];
 
   return {
-    lists: listsQ.data ?? [],
-    include,
-    exclude,
+    lists,
+    include: selection.include,
+    exclude: selection.exclude,
+    selectedUids: selection.uids,
     toggleInclude,
     toggleExclude,
-    resolve,
+    deletedIds,
   };
 }

@@ -38,6 +38,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 import llm_client
 import vault_ai_config
 from auth import assert_account_owned
+from chatters import assert_whole_vault_access
 # The one copy of "a settings tab's Enabled owns this engine's rule row" — see
 # its docstring for why five config endpoints used to hand-roll their own.
 from automation_rules_api import ensure_kind_rule
@@ -967,7 +968,23 @@ async def put_ai_chatter_config(body: _ConfigBody = Body(...)) -> dict[str, Any]
                 raise HTTPException(422, f"unknown timezone: {tz!r}")
     now = datetime.utcnow()
     payload = json.dumps(clean)
+    rule_action: str | None = None
+    engine_parked = False
+    from automations import _effect_reservations as _er, _reply_owner
     async with get_session() as s:
+        if clean.get("enabled"):
+            await _er._begin_immediate(s)
+            ok, _ep, why = await _reply_owner.account_allows_kind_in_session(
+                s, body.account_id, "ai_chatter"
+            )
+            if not ok:
+                row = await s.get(AccountAiConfig, body.account_id)
+                try:
+                    engine_parked = bool(json.loads(row.ai_chatter_config_json).get("enabled"))
+                except (AttributeError, TypeError, ValueError):
+                    engine_parked = False
+                if not engine_parked:
+                    raise HTTPException(409, f"cannot enable ai_chatter while reply_owner is active ({why})")
         values: dict[str, Any] = {"ai_chatter_config_json": payload, "updated_at": now}
         if body.timezone is not None:
             values["timezone"] = tz
@@ -976,24 +993,26 @@ async def put_ai_chatter_config(body: _ConfigBody = Body(...)) -> dict[str, Any]
             .values(account_id=body.account_id, utc_offset=0, **values)
             .on_conflict_do_update(index_elements=["account_id"], set_=values)
         )
-    # "Enabled" is the WHOLE of on: this blob AND the `automation_rules` row that
-    # runs the engine, which used to be a second checkbox on the tab that nobody
-    # could tell apart from this one. `ensure_kind_rule` owns what that means.
-    #
-    # ⚠️ Only when the key was actually SENT. Every caller that merges a patch
-    # over the stored config (the tab, prod-config.sh) carries it — but an
-    # account that has NEVER saved has no `enabled` key at all, and reading that
-    # absence as "off" would park a running rule on the first unrelated save.
-    #
-    # Nothing but the switch is passed: the cadence, payload and name are the
-    # operator's, tuned in the rules editor, and a config save must not stamp on
-    # them. A brand-new row gets the cadence the editor would have offered.
-    if "enabled" in clean:          # `_validate_cfg` keeps the key iff it was sent
-        async with get_session() as s:
-            action = await ensure_kind_rule(
-                s, body.account_id, "ai_chatter", enable=clean["enabled"])
+        # "Enabled" is the WHOLE of on: this blob AND the `automation_rules` row that
+        # runs the engine, which used to be a second checkbox on the tab that nobody
+        # could tell apart from this one. `ensure_kind_rule` owns what that means.
+        #
+        # ⚠️ Only when the key was actually SENT. Every caller that merges a patch
+        # over the stored config (the tab, prod-config.sh) carries it — but an
+        # account that has NEVER saved has no `enabled` key at all, and reading that
+        # absence as "off" would park a running rule on the first unrelated save.
+        #
+        # Nothing but the switch is passed: the cadence, payload and name are the
+        # operator's, tuned in the rules editor, and a config save must not stamp on
+        # them. A brand-new row gets the cadence the editor would have offered.
+        # Another reply owner parked this rule: saving the settings must not wake it.
+        if "enabled" in clean and not engine_parked:          # `_validate_cfg` keeps the key iff it was sent
+            rule_action = await ensure_kind_rule(
+                s, body.account_id, "ai_chatter", enable=clean["enabled"]
+            )
+    if rule_action is not None:
         log.info("ai_chatter_rule_sync account=%s action=%s enabled=%s",
-                 body.account_id, action, clean["enabled"])
+                 body.account_id, rule_action, clean["enabled"])
     log.info("ai_chatter_config_saved account=%s tz=%s cfg=%s",
              body.account_id, tz, clean)
     async with get_session() as s:
@@ -1137,6 +1156,7 @@ async def generate_vault_ppv_week(
     config (price bands + combine toggle) drives the plan.
     """
     assert_account_owned(account_id)
+    await assert_whole_vault_access(account_id)
     import vault_ppv_week as vw
 
     async with get_session() as s:
@@ -1179,6 +1199,7 @@ async def approve_vault_ppv_arc(body: _ArcApproveBody = Body(...)) -> dict[str, 
     request body would make "what was approved" forgeable. Same account config and
     same exclusivity rules as the preview, so what was read is what is armed."""
     assert_account_owned(body.account_id)
+    await assert_whole_vault_access(body.account_id)
     import vault_arc
     import vault_ppv_week as vw
 
@@ -1210,6 +1231,7 @@ async def approve_vault_ppv_arc(body: _ArcApproveBody = Body(...)) -> dict[str, 
 async def vault_ppv_arc_status(account_id: str = Query(...)) -> dict[str, Any]:
     """What the armed arc is doing — live job state per drop. Read-only."""
     assert_account_owned(account_id)
+    await assert_whole_vault_access(account_id)
     import vault_arc
     return await vault_arc.status(account_id)
 
@@ -1219,6 +1241,7 @@ async def cancel_vault_ppv_arc(account_id: str = Body(..., embed=True)) -> dict[
     """Stand the arc down — every drop that has not fired yet is dropped. Drops
     already sent are history and stay sent."""
     assert_account_owned(account_id)
+    await assert_whole_vault_access(account_id)
     import vault_arc
     return await vault_arc.cancel(account_id)
 
@@ -1244,6 +1267,7 @@ async def list_singles(account_id: str = Query(...)) -> dict[str, Any]:
     """The singles payload. Legacy script items (`script_id NOT NULL`) are not
     listed — they are inert data, filtered off the shelf at offer time too."""
     assert_account_owned(account_id)
+    await assert_whole_vault_access(account_id)
     async with get_session() as s:
         items = (await s.execute(
             select(CatalogItem).where(CatalogItem.account_id == account_id,
@@ -1325,6 +1349,7 @@ async def put_singles(body: _ItemsBody = Body(...)) -> dict:
     script rows are inert data this editor never touches (deleting one would
     CASCADE its content_offers away)."""
     assert_account_owned(body.account_id)
+    await assert_whole_vault_access(body.account_id)
     if len(body.items) > _MAX_ITEMS:
         raise HTTPException(422, f"too many items (max {_MAX_ITEMS})")
     clean = [_validate_item(it) for it in body.items]
@@ -1357,6 +1382,7 @@ async def suggest_singles_content(
     import vault_solo_fill
 
     assert_account_owned(account_id)
+    await assert_whole_vault_access(account_id)
     res = await vault_solo_fill.suggest_singles(account_id, only_empty=only_empty)
     # `items` carries whole vault rows (describe blobs); the client only needs
     # the ids, and the thumbs come from the existing by-id vault read.
@@ -1389,6 +1415,7 @@ async def generate_catalog_lines(body: _GenerateLinesBody = Body(...)) -> dict[s
     import vault_catalog_copy
 
     assert_account_owned(body.account_id)
+    await assert_whole_vault_access(body.account_id)
     return await vault_catalog_copy.generate_lines(
         body.account_id, limit=max(1, min(int(body.limit), 12)))
 
@@ -1419,6 +1446,7 @@ async def suggest_singles_content_with_drafts(
     import vault_solo_fill
 
     assert_account_owned(body.account_id)
+    await assert_whole_vault_access(body.account_id)
     res = await vault_solo_fill.suggest_singles(
         body.account_id, only_empty=body.only_empty, drafts=body.drafts,
         allow_reuse=body.allow_reuse)
@@ -1449,6 +1477,7 @@ async def suggest_singles_texts(account_id: str = Query(...)) -> dict[str, Any]:
     import vault_catalog_seed
 
     assert_account_owned(account_id)
+    await assert_whole_vault_access(account_id)
     return await vault_catalog_seed.suggest_texts(account_id)
 
 
@@ -1462,6 +1491,7 @@ class _SimulateBody(BaseModel):
 @router.post("/admin/catalog/singles/simulate")
 async def simulate(body: _SimulateBody = Body(...)) -> dict[str, Any]:
     assert_account_owned(body.account_id)
+    await assert_whole_vault_access(body.account_id)
     from automations.ai_chatter import _Cand  # local: avoid cycles
     # The DRY RUN has to be built the way the live turn is, or it stops being a dry
     # run and becomes a different prompt that happens to return text. The live path

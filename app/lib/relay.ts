@@ -35,6 +35,9 @@ export interface RelayContext {
    *  "background" (chat-list enrichment, periodic refresh, prefetch)
    *  may queue behind user-initiated work. Default: "user". */
   priority?: "user" | "background";
+  /** Stable per-logical-send key sent as `X-Idempotency-Key` so retries
+   *  cannot double-send if the first attempt succeeded before a drop. */
+  idempotencyKey?: string | null;
 }
 
 
@@ -57,6 +60,7 @@ function buildHeaders(init?: RequestInit, ctx?: RelayContext): HeadersInit {
   if (ctx?.employeeId != null) headers.set("X-Employee-Id", String(ctx.employeeId));
   if (ctx?.accountId) headers.set("X-Account-Id", String(ctx.accountId));
   if (ctx?.priority === "background") headers.set("X-Priority", "background");
+  if (ctx?.idempotencyKey) headers.set("X-Idempotency-Key", ctx.idempotencyKey);
   // Only set content-type for JSON bodies. For FormData the browser
   // needs to set Content-Type itself so it can include the multipart
   // boundary — overriding here would corrupt the upload.
@@ -77,27 +81,30 @@ async function parseResponse<T>(r: Response): Promise<T> {
       (typeof body === "object" && body && "detail" in body && (body as Record<string, unknown>).detail) ||
       text || `HTTP ${r.status}`;
     // FastAPI returns `detail` as an object/array for upstream proxy
-    // errors (`{upstream_status, upstream_body}`) and validation errors
-    // (list of {loc, msg, type}). `String(obj)` yields "[object Object]"
-    // which surfaces as an unreadable error chip — flatten to JSON instead.
-    let detail: string;
-    if (typeof rawDetail === "string") detail = rawDetail;
-    else if (rawDetail && typeof rawDetail === "object") {
+    // errors (`{upstream_status, upstream_body}`), house errors (`{error,
+    // message?}`) and validation errors (list of {loc, msg, type}). This text
+    // lands in error lines, so it never carries raw JSON or an HTML error page;
+    // code that needs the whole thing reads `body`.
+    let detail = `HTTP ${r.status}`;
+    if (typeof rawDetail === "string") {
+      if (!/^\s*<|<html/i.test(rawDetail)) detail = rawDetail;
+    } else if (Array.isArray(rawDetail)) {
+      detail = rawDetail.map((e) => {
+        if (e && typeof e === "object" && "msg" in (e as Record<string, unknown>)) {
+          return String((e as Record<string, unknown>).msg);
+        }
+        return JSON.stringify(e);
+      }).join("; ");
+    } else if (rawDetail && typeof rawDetail === "object") {
       const d = rawDetail as Record<string, unknown>;
-      if (typeof d.upstream_status === "number" && typeof d.upstream_body === "string") {
-        detail = `upstream ${d.upstream_status}: ${String(d.upstream_body).slice(0, 200)}`;
-      } else if (Array.isArray(rawDetail)) {
-        detail = rawDetail.map((e) => {
-          if (e && typeof e === "object" && "msg" in (e as Record<string, unknown>)) {
-            return String((e as Record<string, unknown>).msg);
-          }
-          return JSON.stringify(e);
-        }).join("; ");
+      if (d.upstream_status != null) {
+        const why = extractOfMessage(d.upstream_body) ?? safePlainText(d.upstream_body);
+        detail = `upstream ${d.upstream_status}${why ? `: ${why}` : ""}`;
+      } else if (typeof d.message === "string" && d.message) {
+        detail = d.message;
       } else {
-        try { detail = JSON.stringify(rawDetail); } catch { detail = `HTTP ${r.status}`; }
+        detail = extractOfMessage(d.detail) ?? safePlainText(d.detail) ?? safePlainText(d.error) ?? detail;
       }
-    } else {
-      detail = `HTTP ${r.status}`;
     }
     throw new RelayError(r.status, body, detail);
   }
@@ -131,6 +138,75 @@ export function describeLoadError(
   if (/timeout/i.test(raw)) return "OnlyFans timed out.";
   if (/upstream 401|upstream 403/.test(raw)) return "This account's OnlyFans session expired.";
   return `Couldn't refresh: ${raw || "unknown error"}`;
+}
+
+function safePlainText(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const clean = raw.trim();
+  if (!clean || /[{}<>\n\r]/.test(clean) || /https?:\/\//i.test(clean)) return null;
+  return clean.slice(0, 140);
+}
+
+function extractOfMessage(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const jsonStart = raw.indexOf("{");
+  if (jsonStart < 0) return null;
+  try {
+    const parsed = JSON.parse(raw.slice(jsonStart)) as {
+      error?: { message?: unknown } | unknown;
+      message?: unknown;
+    };
+    const msg =
+      typeof parsed?.error === "object" && parsed.error !== null
+        ? (parsed.error as { message?: unknown }).message
+        : parsed?.message;
+    if (typeof msg !== "string") return null;
+    return safePlainText(msg.replace(/<[^>]*>/g, ""));
+  } catch {
+    return null;
+  }
+}
+
+export function writeErr(e: unknown, fallback: string): string {
+  if (e instanceof RelayError) {
+    const body = e.body as Record<string, unknown> | null | undefined;
+    const detail = body && typeof body === "object" ? body.detail : undefined;
+    const detailObj =
+      detail && typeof detail === "object" && !Array.isArray(detail)
+        ? (detail as Record<string, unknown>)
+        : null;
+    const upstreamBody =
+      typeof detailObj?.upstream_body === "string" ? detailObj.upstream_body : undefined;
+    const detailText =
+      typeof detail === "string"
+        ? detail
+        : typeof detailObj?.detail === "string"
+          ? detailObj.detail
+          : undefined;
+    const ofMsg =
+      extractOfMessage(upstreamBody) ??
+      extractOfMessage(detailText) ??
+      extractOfMessage(e.message);
+    if (ofMsg) return `${fallback}: ${ofMsg}`;
+    // OF's own status, from the proxy or from our "429 for <url>" exception text.
+    const ofStatus = typeof detailObj?.upstream_status === "number"
+      ? detailObj.upstream_status
+      : detailText?.match(/^(\d{3}) for https?:/)?.[1];
+    if (ofStatus) {
+      const why = safePlainText(upstreamBody);
+      return why ? `${fallback}: ${why}` : `${fallback} (OnlyFans HTTP ${ofStatus})`;
+    }
+    const errCode = typeof detailObj?.error === "string" ? detailObj.error : "";
+    if (e.status > 0 && e.status < 500 && !errCode.startsWith("of_")) {
+      // e.message = joined validation msgs or a text/plain body (parseResponse)
+      const plain =
+        safePlainText(detailText) ??
+        (e.message === `HTTP ${e.status}` ? null : safePlainText(e.message));
+      if (plain) return `${fallback}: ${plain}`;
+    }
+    if (Number.isFinite(e.status) && e.status > 0) return `${fallback} (HTTP ${e.status})`;
+  }
+  return fallback;
 }
 
 /**
@@ -444,7 +520,7 @@ export interface OFMessage {
   mediaCount?: number;
   /** Vault ids that were sent UNLOCKED (free preview) when `price > 0`.
    *  OF echoes the same `previews` field we sent in the request body. */
-  previews?: number[];
+  previews?: FanId[];
   /** Giphy id echoed by OF on GIF messages. Sibling of `media` — when
    *  set, the message body is a GIF, not vault media. The renderer fetches
    *  the GIF via `https://media.giphy.com/media/<id>/giphy.gif`. */
@@ -660,7 +736,7 @@ export interface SendMessageBody {
   /** Subset of `media_files` (numeric vault ids only) that ride along
    *  UNLOCKED when `price > 0`. Empty / omitted = everything locked.
    *  Fresh-claim dicts can't appear here — they have no id yet. */
-  previews?: number[];
+  previews?: FanId[];
   is_couple_people_media?: boolean;
   is_forward?: boolean;
   /** OF native quote-reply target id. When set, the receiver renders

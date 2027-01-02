@@ -74,13 +74,16 @@ from ._common import resolve_model
 from ._funnel_routing import strip_html
 from ._common import (
     hold_with_typing, load_hard_skip_ids, load_operator_stop_ids,
-    load_typing_indicator, load_typing_wpm, clean_first_name, resolve_fan_name,
-    should_skip_muted_creator, typing_delay_seconds,
+    load_typing_indicator, load_typing_wpm, clean_first_name,
+    quarantine_if_undeliverable, resolve_fan_name, should_skip_muted_creator,
+    skip_unreachable_fan, typing_delay_seconds,
 )
 from .pack_pricing import spend_bounds
 from vision import declines
 
 log = logging.getLogger("of-relay.automation.make_right")
+
+_REJECTED_PAUSE_S = 3600  # same rest as ai_chatter's `_NOID_PAUSE`
 
 # Built-in defaults — DISABLED + preview-only so the agent is inert until a creator
 # enables it AND opts into auto-send. Every numeric knob is operator-tunable.
@@ -675,6 +678,23 @@ def _parse_dt(iso):
         return None
 
 
+async def has_driver(account_id: str) -> bool:
+    """Does anything wake make_right here? Without W7 or its rule nobody would ever
+    answer the fan, so it owns nobody."""
+    import webhook_dispatch
+    from .welcome_turn import rule_enabled
+    return (await webhook_dispatch._load_config(account_id) is not None
+            or await rule_enabled(account_id, "make_right"))
+
+
+def still_owned(last_step: datetime | None, cfg: dict, now: datetime, *,
+                driven: bool) -> bool:
+    """Does an open exchange still hold this fan? If not, the other senders have him
+    back, so `_advance_phase` must close the row and never send again."""
+    return (driven and last_step is not None
+            and now - last_step < timedelta(hours=int(cfg.get("close_hours") or 48) + 1))
+
+
 async def _get_fan(account_id: str, fan_id: int) -> Fan | None:
     async with get_session() as s:
         f = await s.get(Fan, (str(account_id), int(fan_id)))
@@ -750,13 +770,26 @@ async def _build_exclusions(account_id: str, guard_hours: int, now: datetime,
 
 
 async def _send_bubbles(client, account_id: str, fan_id: int, bubbles: list[dict],
-                        wpm, indicator, now: datetime) -> tuple[bool, int | None]:
+                        wpm, indicator, now: datetime,
+                        *, send_state: dict | None = None) -> tuple[bool, int | None]:
     """Send an outbound TURN — a list of bubbles, each {text, media, price, previews}
     — typed one at a time. Writes attribution per bubble AND a VaultSend per media
     item (so a free piece never re-sends and a priced piece isn't re-offered).
     Returns (any_ok, last_media_message_id)."""
     any_ok = False
     last_media_msg: int | None = None
+
+    async def _remember(media: list, mid: int | None, price_cents: int) -> None:
+        async def _write() -> None:
+            async with get_session() as s:
+                for gm in media:
+                    s.add(VaultSend(account_id=str(account_id), fan_id=int(fan_id),
+                                    media_id=int(gm), message_id=mid,
+                                    price_cents=price_cents, sent_at=now))
+        await ax.retry_post_wire(
+            _write, label=(f"make_right: post-wire VaultSend account={account_id} "
+                           f"fan={fan_id} msg={mid} media={media}"), logger=log)
+
     for b in bubbles:
         text = b.get("text") or ""
         media = list(b.get("media") or [])
@@ -769,17 +802,42 @@ async def _send_bubbles(client, account_id: str, fan_id: int, bubbles: list[dict
         kwargs: dict = {"media_files": media, "price": round(price_cents / 100, 2)}
         if previews:
             kwargs["previews"] = previews
+        if send_state is not None:
+            # A hard kill past this point must not leave the repair reclaimable.
+            alias_ids = send_state.pop("alias_ids", None)
+            if alias_ids:
+                from . import _effect_reservations as _er
+                try:
+                    await _er.finish_repair_aliases(alias_ids, status="sent")
+                except Exception:
+                    log.warning("make_right pre-send alias save failed account=%s fan=%s",
+                                account_id, fan_id, exc_info=True)
+            send_state["wire_started"] = True
         try:
             result = await asyncio.to_thread(
                 lambda t=text, k=kwargs: client.send_message(fan_id, t, **k))
-        except Exception:
+        except Exception as exc:
             log.warning("make_right send failed account=%s fan=%s", account_id,
                         fan_id, exc_info=True)
+            if send_state is not None:
+                from . import _effect_reservations as _er
+                if _er.is_uncertain_send_error(exc):
+                    send_state["wire_uncertain"] = True
+                    if media and not price_cents:
+                        await _remember(media, None, 0)   # he may hold it: never pick it again
+                else:
+                    send_state["rejected"] = exc
+            if not any_ok:
+                break
             continue
         mid = result.get("id") if isinstance(result, dict) else None
         if not mid:
+            if not any_ok:
+                break
             continue
         any_ok = True
+        if send_state is not None:
+            send_state["wire_sent"] = True
         await write_outbound_attribution(
             account_id=account_id, fan_id=int(fan_id), message_id=int(mid),
             sent_by_employee_id=None, automation_kind="make_right",
@@ -787,18 +845,15 @@ async def _send_bubbles(client, account_id: str, fan_id: int, bubbles: list[dict
             created_at=ax._parse_iso(result.get("createdAt")) or now, emit_live=True)
         if media:
             last_media_msg = int(mid)
-            async with get_session() as s:
-                for gm in media:
-                    s.add(VaultSend(account_id=str(account_id), fan_id=int(fan_id),
-                                    media_id=int(gm), message_id=int(mid),
-                                    price_cents=price_cents, sent_at=now))
+            await _remember(media, int(mid), price_cents)
     return any_ok, last_media_msg
 
 
 async def _do_step(client, account_id: str, fan_id: int, action: str, cfg: dict,
                    tip_cfg: dict, rng: Random, fan: Fan | None, wpm, indicator,
                    now: datetime, kind: str = _DEFAULT_APOLOGY_KIND,
-                   gift: list[int] | None = None) -> tuple[bool, list[int]]:
+                   gift: list[int] | None = None,
+                   *, send_state: dict | None = None) -> tuple[bool, list[int]]:
     """Send ONE step of the exchange. Returns (ok, media_ids_sent). Actions:
       apology / apology_gift → the apology (+ the first free piece)
       free                   → a warm line + `gift_pieces_per_step` fresh free pieces
@@ -829,8 +884,9 @@ async def _do_step(client, account_id: str, fan_id: int, action: str, cfg: dict,
                 bubbles.append({"text": rng.choice(_lane("gift", _v)).replace("{name}", name),
                                 "media": gift, "price_cents": 0})
                 media_sent = gift
-        ok, _ = await _send_bubbles(client, account_id, fan_id, bubbles, wpm, indicator, now)
-        return ok, media_sent
+        ok, gift_mid = await _send_bubbles(client, account_id, fan_id, bubbles, wpm, indicator,
+                                           now, send_state=send_state)
+        return ok, media_sent if gift_mid else []
 
     if action == "free":
         gift, _src = await _pull_gift(client, account_id, fan_id,
@@ -845,10 +901,10 @@ async def _do_step(client, account_id: str, fan_id: int, action: str, cfg: dict,
             # already works this way — it appends its gift bubble only `if gift`.)
             return True, []
         lead = rng.choice(_lane("free", _v)).replace("{name}", name)
-        ok, _ = await _send_bubbles(client, account_id, fan_id,
-                                    [{"text": lead, "media": gift, "price_cents": 0}],
-                                    wpm, indicator, now)
-        return ok, gift
+        ok, gift_mid = await _send_bubbles(client, account_id, fan_id,
+                                           [{"text": lead, "media": gift, "price_cents": 0}],
+                                           wpm, indicator, now, send_state=send_state)
+        return ok, gift if gift_mid else []
 
     if action == "ppv":
         folder = str(cfg.get("ppv_folder") or "").strip()
@@ -865,8 +921,9 @@ async def _do_step(client, account_id: str, fan_id: int, action: str, cfg: dict,
                  or rng.choice(_lane("ppv_tease", _v))).replace("{name}", name)
         ok, _ = await _send_bubbles(
             client, account_id, fan_id,
-            [{"text": tease, "media": media, "price_cents": price_cents, "previews": media[:1]}],
-            wpm, indicator, now)
+            [{"text": tease, "media": media, "price_cents": price_cents,
+              "previews": media[:1] if len(media) > 1 else []}],
+            wpm, indicator, now, send_state=send_state)
         if not ok:
             # The PPV is the OPTIONAL closing pivot — the make-right core (apology +
             # free) already landed. A failed pivot must NOT trap the fan in a retry
@@ -881,10 +938,42 @@ async def _do_step(client, account_id: str, fan_id: int, action: str, cfg: dict,
         line = rng.choice(_lane("nudge", _v)).replace("{name}", name)
         ok, _ = await _send_bubbles(client, account_id, fan_id,
                                     [{"text": line, "media": [], "price_cents": 0}],
-                                    wpm, indicator, now)
+                                    wpm, indicator, now, send_state=send_state)
         return ok, []
 
     return False, []
+
+
+async def _do_step_once(*args, **kw) -> tuple[bool, list[int]]:
+    """`_do_step` for an open exchange: a step that landed, or may have, counts as
+    done whatever failed after it. Repeating it would gift him twice."""
+    state: dict = {}
+    try:
+        ok, media = await _do_step(*args, **kw, send_state=state)
+    except Exception:
+        if not (state.get("wire_sent") or state.get("wire_uncertain")):
+            raise
+        log.warning("make_right step failed after the wire — advancing", exc_info=True)
+        ok, media = True, []
+    return bool(ok or state.get("wire_sent") or state.get("wire_uncertain")), media
+
+
+async def _rest_rejected_fan(client, account_id: str, fan_id: int, state: dict) -> None:
+    """OF clearly refused the apology. Without a brake ai_chatter's next sweep reads
+    the same complaint and queues it again, every tick."""
+    exc = state.get("rejected")
+    try:
+        if exc is not None:
+            if ax.is_pre_dispatch_abort(exc):
+                return
+            if await skip_unreachable_fan(account_id, fan_id, exc, log=log):
+                return
+        elif await quarantine_if_undeliverable(client, account_id, fan_id, log=log):
+            return
+        await ax.start_fan_cooldown(account_id, fan_id, cooldown_s=_REJECTED_PAUSE_S)
+    except Exception:
+        log.warning("make_right rejected-fan rest failed account=%s fan=%s",
+                    account_id, fan_id, exc_info=True)
 
 
 async def _open_exchange(client, account_id: str, fan_id: int, incident: dict,
@@ -908,18 +997,82 @@ async def _open_exchange(client, account_id: str, fan_id: int, incident: dict,
     incident is the frame the real open sends. A one-turn `steps`
     closes resolved immediately; otherwise the row opens in_progress and the
     silence self-check is scheduled."""
-    if not await ax.acquire_fan_lease(account_id, fan_id, "make_right"):
+    from . import _effect_reservations as _er
+    from . import _reply_owner
+
+    lease_tok = await ax.acquire_fan_lease_token(account_id, fan_id, "make_right")
+    if lease_tok is None:
         return "lease_busy"
+    res_ids: list[int] = []
+    final_res_status: str | None = None
+    send_state: dict = {"wire_started": False, "wire_sent": False, "wire_uncertain": False}
     try:
+        paid_ids = list(incident.get("message_ids") or [])
+        if not paid_ids and str(incident.get("incident_key") or "").startswith("nonude:"):
+            try:
+                paid_ids = [int(str(incident["incident_key"]).split(":", 1)[1])]
+            except (TypeError, ValueError):
+                paid_ids = []
+        # The paid alias stops make_right and the script bot answering one purchase
+        # twice. Without a script bot (`reply_owner=NULL`) a second, different
+        # complaint about it is bounded by `per_fan_cap` alone.
+        if (await _reply_owner.load_owner_state(account_id, fresh=True)).mode is None:
+            paid_ids = []
+        raw_trig = rem_extra.get("trigger_message_id")
+        try:
+            trig_mid = int(raw_trig) if raw_trig is not None else None
+        except (TypeError, ValueError):
+            trig_mid = None
+        res_won, res_ids = await _er.reserve_repair_aliases(
+            account_id, fan_id,
+            paid_message_ids=paid_ids,
+            inbound_message_id=trig_mid,
+            incident_key=str(incident.get("incident_key") or ""),
+            engine="make_right",
+        )
+        if not res_won:
+            # Skip the duplicate apology, never the incident: an operator must be
+            # able to see what was suppressed (no-op if it is already in the ledger).
+            await _log_incident(
+                account_id, fan_id, incident, status="operator_only",
+                remediation={"reason": "repair_alias_conflict", **rem_extra},
+                now=now,
+            )
+            return "already_handled"
+
+        final_res_status = "failed"
+        send_state["alias_ids"] = res_ids
         # The callers ask before the lease; a rival may have sent and let go since.
         if await _incident_seen(account_id, incident["incident_key"]):
+            final_res_status = "confirmed"
             return "already_handled"
         rng = _step_rng(account_id, incident["incident_key"], 0)
-        ok, media = await _do_step(client, account_id, fan_id, steps[0], cfg,
-                                   tip_cfg, rng, fan, wpm, indicator, now,
-                                   kind=incident["kind"], gift=gift)
+        # Pass send_state into `_do_step` -> `_send_bubbles` so `wire_started` is
+        # ONLY flipped immediately before the first `client.send_message` call
+        # (AFTER voice reads, gift picking, LLM line, and typing delay).
+        ok, media = await _do_step(
+            client, account_id, fan_id, steps[0], cfg,
+            tip_cfg, rng, fan, wpm, indicator, now,
+            kind=incident["kind"], gift=gift, send_state=send_state,
+        )
         if not ok:
+            if send_state["wire_sent"] or send_state["wire_uncertain"]:
+                final_res_status = "sent"
+                try:
+                    await _log_incident(
+                        account_id, fan_id, incident, status="operator_only",
+                        remediation={"reason": "wire_uncertain", **rem_extra}, now=now,
+                    )
+                except Exception:
+                    log.warning("make_right uncertain-send operator_only log failed account=%s fan=%s",
+                                account_id, fan_id, exc_info=True)
+            else:
+                final_res_status = "failed"
+                await _rest_rejected_fan(client, account_id, fan_id, send_state)
             return "send_failed"
+        send_state["wire_sent"] = True
+        final_res_status = "sent"
+        await _er.finish_repair_aliases(res_ids, status="sent")
         rem = {"steps": steps, "step": 1, "incident_key": incident["incident_key"],
                "kind": incident["kind"], "wrongful_cents": incident["wrongful_cents"],
                "gift_history": ([{"step": 0, "media": media}] if media else []),
@@ -928,16 +1081,73 @@ async def _open_exchange(client, account_id: str, fan_id: int, incident: dict,
         await _log_incident(account_id, fan_id, incident,
                             status="resolved" if done else "in_progress",
                             remediation=rem, now=now)
+        final_res_status = "confirmed"
         if not done:
-            await _enqueue_silence_check(account_id, fan_id, cfg, now)
+            try:
+                await _enqueue_silence_check(account_id, fan_id, cfg, now)
+            except Exception:
+                log.warning("make_right silence enqueue failed account=%s fan=%s",
+                            account_id, fan_id, exc_info=True)
         return "opened"
+    except BaseException:
+        if send_state["wire_started"] or send_state["wire_sent"] or send_state["wire_uncertain"]:
+            final_res_status = "sent"
+        elif res_ids:
+            final_res_status = "failed"
+        raise
     finally:
-        await ax.release_fan_lease(account_id, fan_id)
+        try:
+            if res_ids and final_res_status is not None:
+                await asyncio.shield(_er.finish_repair_aliases(res_ids, status=final_res_status))
+        finally:
+            await asyncio.shield(
+                ax.release_fan_lease(account_id, fan_id, holder="make_right", token=lease_tok)
+            )
+
+
+async def _save_step(account_id: str, incident_key: str, *, status: str, rem: dict,
+                     now: datetime) -> None:
+    await ax.retry_post_wire(
+        lambda: _update_resolution(account_id, incident_key, status=status,
+                                   remediation=rem, now=now),
+        label=f"make_right: post-wire step save account={account_id} key={incident_key}",
+        logger=log)
+
+
+_LEASE_RETRY_S = 30
+_PAUSE_RETRY_MAX_S = 3600   # longer pauses wait for the +nudge_hours silence check
+
+
+async def _retry_lease_busy(account_id: str, payload: dict, retries: int,
+                            now: datetime, *, wait_s: float = _LEASE_RETRY_S) -> bool:
+    """Look again in 30 s when another sender holds the fan, at most twice."""
+    if retries >= 2:
+        return False
+    await ax.enqueue_job(account_id, "make_right", payload=payload,
+                         run_at=now + timedelta(seconds=wait_s))
+    import webhook_dispatch as _wd
+    _wd._schedule_wake(wait_s)
+    return True
+
+
+async def _retry_after_pause(account_id: str, fan_id: int, last_iso, retries: int,
+                             now: datetime) -> None:
+    """The sender that held the fan rests him afterwards, so our look meets that
+    pause: his reply is looked at again when it ends."""
+    import webhook_dispatch as _wd
+    until = await _wd._fan_paused_until(account_id, fan_id)
+    if until is None or not now < until <= now + timedelta(seconds=_PAUSE_RETRY_MAX_S):
+        return
+    if await _fan_replied_since(account_id, fan_id, last_iso):
+        await _retry_lease_busy(
+            account_id, {"only_fan_ids": [fan_id], "lease_retry": retries + 1}, retries, now,
+            wait_s=(until - now).total_seconds() + 1)
 
 
 async def _advance_phase(account_id: str, cfg: dict, tip_cfg: dict, client, wpm,
                          indicator, now: datetime, only_fan_ids: set[int] | None,
-                         stats: dict, *, apology_only: bool = False) -> None:
+                         stats: dict, *, apology_only: bool = False,
+                         lease_retry: int = 0) -> None:
     """Continue every IN-PROGRESS exchange whose fan replied since the last step —
     or, if he's gone quiet, nudge once then close to an operator. Reply-driven; the
     webhook enqueues this fan-scoped right after his DM, the periodic sweep catches
@@ -951,11 +1161,15 @@ async def _advance_phase(account_id: str, cfg: dict, tip_cfg: dict, client, wpm,
     # Hard exclusions ONLY — NOT the contact guard (we're mid-conversation with him).
     hard_excl = await _build_exclusions(account_id, 0, now, fan_ids,
                                         include_contact_guard=False)
+    driven = await has_driver(account_id)
     for r in rows:
         fid = int(r.fan_id)
-        if fid in hard_excl:
-            continue
         rem = _parse_rem(r)
+        if fid in hard_excl:
+            if only_fan_ids is not None:
+                await _retry_after_pause(account_id, fid, rem.get("last_step_at"),
+                                         lease_retry, now)
+            continue
         # `apology_only` = the dup-charge SCANNER is switched off, so only the
         # objection lane's own exchanges may continue. `trigger_message_id` is the
         # marker: `_run_payload_apology` is the only writer of it. Without this the
@@ -971,6 +1185,12 @@ async def _advance_phase(account_id: str, cfg: dict, tip_cfg: dict, client, wpm,
                                      remediation=rem, now=now)
             continue
         last_dt = _parse_dt(last_iso)
+        if not still_owned(last_dt or r.detected_at, cfg, now, driven=driven):
+            rem["reason"] = "went_silent" if driven else "no_driver"
+            await _update_resolution(account_id, r.incident_key, status="operator_only",
+                                     remediation=rem, now=now)
+            stats["closed_silent"] += 1
+            continue
         silent = (now - last_dt) if last_dt else None
         replied = await _fan_replied_since(account_id, fid, last_iso)
         fan = await _get_fan(account_id, fid)
@@ -978,11 +1198,16 @@ async def _advance_phase(account_id: str, cfg: dict, tip_cfg: dict, client, wpm,
 
         if replied:
             if not await ax.acquire_fan_lease(account_id, fid, "make_right"):
+                # His reply is the only wake this step gets on a scanner-off account.
+                if only_fan_ids is not None:
+                    await _retry_lease_busy(
+                        account_id, {"only_fan_ids": [fid], "lease_retry": lease_retry + 1},
+                        lease_retry, now)
                 continue
             try:
-                ok, media = await _do_step(client, account_id, fid, steps[step], cfg,
-                                           tip_cfg, rng, fan, wpm, indicator, now,
-                                           kind=rem.get("kind") or _DEFAULT_APOLOGY_KIND)
+                ok, media = await _do_step_once(client, account_id, fid, steps[step], cfg,
+                                                tip_cfg, rng, fan, wpm, indicator, now,
+                                                kind=rem.get("kind") or _DEFAULT_APOLOGY_KIND)
                 if ok:
                     rem["step"] = step + 1
                     rem["last_step_at"] = now.isoformat()
@@ -990,9 +1215,9 @@ async def _advance_phase(account_id: str, cfg: dict, tip_cfg: dict, client, wpm,
                     if media:
                         rem.setdefault("gift_history", []).append({"step": step, "media": media})
                     done = rem["step"] >= len(steps)
-                    await _update_resolution(account_id, r.incident_key,
-                                             status="resolved" if done else "in_progress",
-                                             remediation=rem, now=now)
+                    await _save_step(account_id, r.incident_key,
+                                     status="resolved" if done else "in_progress",
+                                     rem=rem, now=now)
                     stats["advanced"] += 1
                     if done:
                         stats["resolved"] += 1
@@ -1007,7 +1232,7 @@ async def _advance_phase(account_id: str, cfg: dict, tip_cfg: dict, client, wpm,
                 log.warning("make_right advance failed account=%s fan=%s", account_id,
                             fid, exc_info=True)
             finally:
-                await ax.release_fan_lease(account_id, fid)
+                await ax.release_fan_lease(account_id, fid, holder="make_right")
             continue
 
         if silent is not None and silent > timedelta(hours=close_h):
@@ -1019,18 +1244,20 @@ async def _advance_phase(account_id: str, cfg: dict, tip_cfg: dict, client, wpm,
             if not await ax.acquire_fan_lease(account_id, fid, "make_right"):
                 continue
             try:
-                ok, _ = await _do_step(client, account_id, fid, "nudge", cfg, tip_cfg,
-                                       rng, fan, wpm, indicator, now)
+                ok, _ = await _do_step_once(client, account_id, fid, "nudge", cfg, tip_cfg,
+                                            rng, fan, wpm, indicator, now)
                 if ok:
                     rem["nudged"] = True
-                    await _update_resolution(account_id, r.incident_key,
-                                             status="in_progress", remediation=rem, now=now)
+                    await _save_step(account_id, r.incident_key, status="in_progress",
+                                     rem=rem, now=now)
                     stats["nudged"] += 1
                     await _enqueue_silence_check(account_id, fid, cfg, now)
             except Exception:
                 stats["errors"] += 1
+                log.warning("make_right nudge failed account=%s fan=%s",
+                            account_id, fid, exc_info=True)
             finally:
-                await ax.release_fan_lease(account_id, fid)
+                await ax.release_fan_lease(account_id, fid, holder="make_right")
 
 
 async def _run_payload_apology(account_id: str, cfg: dict, hd: dict, *,
@@ -1097,10 +1324,35 @@ async def _run_payload_apology(account_id: str, cfg: dict, hd: dict, *,
     if await _incident_seen(account_id, incident_key):
         return {**base, "action": "already_handled"}
 
-    # Only what _log_incident / _open_exchange actually read (kind, incident_key,
-    # wrongful_cents) — the trigger message rides in rem_extra into the ledger.
+    # Share `repair_paid:<mid>` aliases ONLY when the payload explicitly names
+    # a paid message ID OR the complaint is about a purchase (content letdown /
+    # no-nudity / duplicate charge). A generic unrelated `hard_decline` must NOT
+    # reserve the fan's latest paid message and accidentally block a later real
+    # double-charge refund scan.
+    paid_alias_ids: list[int] = []
+    if hd.get("paid_message_id") is not None:
+        try:
+            paid_alias_ids.append(int(hd["paid_message_id"]))
+        except (TypeError, ValueError):
+            pass
+    elif kind in (NO_NUDITY, "content_letdown", "dup_charge", "double_charge", "already_owned"):
+        async with get_session() as s:
+            recent_paid = (await s.execute(
+                select(Message.message_id).where(
+                    Message.account_id == str(account_id),
+                    Message.fan_id == fan_id,
+                    Message.direction == "out",
+                    Message.price_cents > 0,
+                    Message.is_paid.is_(True),
+                    Message.purchased_at >= now - timedelta(hours=48),
+                ).order_by(Message.purchased_at.desc()).limit(1)
+            )).scalar_one_or_none()
+        if recent_paid is not None:
+            paid_alias_ids.append(int(recent_paid))
+
     incident = {"kind": kind, "fan_id": fan_id,
-                "incident_key": incident_key, "wrongful_cents": 0}
+                "incident_key": incident_key, "wrongful_cents": 0,
+                "message_ids": paid_alias_ids}
     cap = max(1, int(cfg.get("per_fan_cap") or 2))
     if await _resolved_count(account_id, fan_id) >= cap:
         if not dry_run:
@@ -1166,7 +1418,14 @@ async def _run_payload_apology(account_id: str, cfg: dict, hd: dict, *,
         # accurate while this lane was always a single turn and became a lie the
         # moment it could open a multi-turn exchange.
         return {**base, "action": "opened", "resolved": len(steps) <= 1}
-    if outcome in ("lease_busy", "already_handled"):
+    if outcome == "lease_busy":
+        retries = int(hd.get("lease_retry") or 0)
+        if await _retry_lease_busy(
+                account_id, {"hard_decline": {**hd, "lease_retry": retries + 1}},
+                retries, now):
+            return {**base, "action": "lease_busy_retry", "retry_in_s": _LEASE_RETRY_S}
+        return {**base, "action": "lease_busy"}
+    if outcome == "already_handled":
         return {**base, "action": outcome}
     return {**base, "status": "error", "action": "send_failed"}
 
@@ -1219,7 +1478,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     if send_mode or apology_advance:
         await _advance_phase(account_id, cfg, tip_cfg, client, wpm, indicator, now,
                              only_fan_ids, stats,
-                             apology_only=not send_mode)
+                             apology_only=not send_mode,
+                             lease_retry=int(payload.get("lease_retry") or 0))
 
     # ── OPEN phase — detect new double-charges and start an exchange ──
     incidents = await _detect_all(account_id, cfg, now, only_fan_ids)

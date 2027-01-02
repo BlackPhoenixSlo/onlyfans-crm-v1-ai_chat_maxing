@@ -43,6 +43,7 @@ Payload shape::
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from datetime import datetime, timedelta
 
@@ -117,6 +118,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     # image pool (pre-picked ids and/or a vault folder). A client is only needed
     # to expand a folder. See automations/_pools.py.
     text = pick_text(spec)
+    resend_count = int(spec.get("resend_count") or 0)  # malformed must fail before the send
     client = (
         await asyncio.to_thread(ax._make_client, account_id)
         if spec.get("media_folder_id") is not None else None
@@ -128,7 +130,21 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     send_payload = {k: spec[k] for k in _SEND_KEYS if k in spec}
     send_payload["text"] = text          # resolved text wins over any pool/raw
     send_payload["media_files"] = media  # resolved sample wins over the pool
-    res = await send_mass_run(account_id, send_payload, run_id=run_id)
+    try:
+        res = await send_mass_run(account_id, send_payload, run_id=run_id)
+    except Exception as e:
+        if not ax.is_uncertain_send(e):
+            raise
+        # OF may hold this broadcast: never resend it, but keep the queue moving.
+        log.error("mass_premade: send outcome unknown account=%s error=%r — not resent, "
+                  "its unsend/resend cycle is dropped: spec=%s", account_id, e,
+                  json.dumps(spec, default=str)[:4000])
+        ok_drip, val_drip = await _post_wire_drip_rest(account_id, rest, queue_id=None)
+        out = {"status": "error", "reason": "send_uncertain", "error_detail": repr(e)[:500],
+               "sent": 0, "remaining": int(val_drip) if ok_drip else 0}
+        if not ok_drip:
+            out["drip_failed"] = True
+        return out
 
     if res.get("status") in ("skipped", "error"):
         # Nothing went out (no text / empty audience / failed audience guard) —
@@ -146,37 +162,67 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     # ── 2) Schedule the unsend (forever-window mass delete) ─────────────
     unsend_job_id: int | None = None
     unsend_at_iso: str | None = None
+    unsend_failed = False
     unsend_after = _pos_float(spec.get("unsend_after_hours"))
     if unsend_after and queue_id is not None:
         unsend_at = now + timedelta(hours=unsend_after)
-        unsend_job_id = await ax.enqueue_job(
-            account_id, "unsend_messages",
-            payload={"targets": [{"queue_id": int(queue_id), "mass_run_id": mass_run_id}]},
-            run_at=unsend_at,
+        ok_unsend, val_unsend = await ax.retry_post_wire(
+            lambda: ax.enqueue_job(
+                account_id, "unsend_messages",
+                payload={"targets": [{"queue_id": int(queue_id), "mass_run_id": mass_run_id}]},
+                run_at=unsend_at,
+            ),
+            label=(
+                f"mass_premade: post-wire unsend enqueue account={account_id} "
+                f"queue_id={queue_id} mass_run_id={mass_run_id}"
+            ),
+            logger=log,
         )
-        unsend_at_iso = unsend_at.isoformat() + "Z"
+        if ok_unsend:
+            unsend_job_id, unsend_at_iso = val_unsend, unsend_at.isoformat() + "Z"
+        else:
+            unsend_failed = True
     elif unsend_after and queue_id is None:
         log.warning("mass_premade: unsend_after set but OF returned no queue id — no auto-unsend")
 
     # ── 3a) Way 1 resend: re-enqueue this message with count-1 ──────────
     resend_job_id: int | None = None
     resend_at_iso: str | None = None
-    resend_count = int(spec.get("resend_count") or 0)
+    resend_failed = False
     resend_after = _pos_float(spec.get("resend_after_hours"))
     if resend_count > 0 and resend_after:
         resend_spec = {**spec, "resend_count": resend_count - 1}
         resend_at = now + timedelta(hours=resend_after)
-        resend_job_id = await ax.enqueue_job(
-            account_id, "mass_premade",
-            payload={"messages": [resend_spec]},
-            run_at=resend_at,
+        ok_resend, val_resend = await ax.retry_post_wire(
+            lambda: ax.enqueue_job(
+                account_id, "mass_premade",
+                payload={"messages": [resend_spec]},
+                run_at=resend_at,
+            ),
+            label=(
+                f"mass_premade: post-wire resend enqueue account={account_id} "
+                f"queue_id={queue_id} spec={json.dumps(resend_spec, default=str)[:4000]}"
+            ),
+            logger=log,
         )
-        resend_at_iso = resend_at.isoformat() + "Z"
+        if ok_resend:
+            resend_job_id, resend_at_iso = val_resend, resend_at.isoformat() + "Z"
+        else:
+            resend_failed = True
 
     # ── 3b) Way 2 drip: hand the rest of the list forward ───────────────
-    remaining = await _drip_rest(account_id, rest)
+    drip_failed = False
+    if rest:
+        ok_drip, val_drip = await _post_wire_drip_rest(account_id, rest, queue_id=queue_id)
+        if ok_drip:
+            remaining = int(val_drip)
+        else:
+            drip_failed = True
+            remaining = 0
+    else:
+        remaining = 0
 
-    return {
+    out: dict = {
         "status": "ok",
         "sent": 1,
         "queue_id": queue_id,
@@ -189,6 +235,30 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
         "resends_left": max(resend_count - 1, 0) if resend_count > 0 else 0,
         "remaining": remaining,
     }
+    err_tags: list[str] = []
+    for failed, flag, tag in (
+        (unsend_failed, "unsend_failed", "unsend_enqueue_failed"),
+        (resend_failed, "resend_failed", "resend_enqueue_failed"),
+        (drip_failed, "drip_failed", "drip_enqueue_failed"),
+    ):
+        if failed:
+            out[flag] = True
+            err_tags.append(tag)
+    if err_tags:
+        out["status"] = "partial"
+        out["error"] = ",".join(err_tags)
+    return out
+
+
+async def _post_wire_drip_rest(account_id: str, rest: list, *, queue_id):
+    return await ax.retry_post_wire(
+        lambda: _drip_rest(account_id, rest),
+        label=(
+            f"mass_premade: post-wire drip enqueue account={account_id} "
+            f"queue_id={queue_id} remaining_items={json.dumps(rest, default=str)[:4000]}"
+        ),
+        logger=log,
+    )
 
 
 async def _drip_rest(account_id: str, rest: list) -> int:
@@ -199,9 +269,14 @@ async def _drip_rest(account_id: str, rest: list) -> int:
     head = rest[0] if isinstance(rest[0], dict) else {}
     delay_min = _pos_float(head.get("delay_minutes")) or 0
     run_at = datetime.utcnow() + timedelta(minutes=delay_min)
-    await ax.enqueue_job(
+    await ax.enqueue_rest(
         account_id, "mass_premade",
         payload={"messages": rest},
         run_at=run_at,
     )
     return len(rest)
+
+
+async def hand_rest_forward(account_id: str, payload: dict) -> None:
+    """The executor parked this job mid-send: only its head message is dropped."""
+    await _drip_rest(account_id, (payload.get("messages") or [])[1:])

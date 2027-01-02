@@ -105,7 +105,15 @@ async def put_autoreply_config(body: _ConfigBody = Body(...)) -> dict[str, Any]:
     clean = _validate(body.config)
     now = datetime.utcnow()
     payload = json.dumps(clean)
+    from automations import _effect_reservations as _er, _reply_owner
     async with get_session() as s:
+        if clean.get("enabled"):
+            await _er._begin_immediate(s)
+            ok, _ep, why = await _reply_owner.account_allows_kind_in_session(
+                s, body.account_id, "autoreply"
+            )
+            if not ok:
+                raise HTTPException(409, f"cannot enable autoreply while reply_owner is active ({why})")
         await s.execute(
             sqlite_insert(AccountAiConfig)
             .values(account_id=body.account_id, utc_offset=0,

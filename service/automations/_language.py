@@ -279,10 +279,12 @@ def thread_heat(messages, lang="en") -> bool:
 
 
 def detect_spend_regret(text, lang="en") -> bool:
-    if _es(lang):
-        return bool(text) and bool(_ES_SPEND_REGRET.search(text or ""))
+    """English always, plus his language: like `is_haggle`, a guarded-lang fan who
+    code-switches to "im broke" is still out of money."""
     from . import upsell
-    return bool(upsell.detect_spend_regret(text))
+    if upsell.detect_spend_regret(text):
+        return True
+    return _es(lang) and bool(text) and bool(_ES_SPEND_REGRET.search(text))
 
 
 def is_hard_decline(text, lang="en") -> bool:
@@ -290,6 +292,12 @@ def is_hard_decline(text, lang="en") -> bool:
         return bool(text) and bool(_ES_DECLINE.search(text or ""))
     from . import upsell
     return upsell.classify_decline(text) is not None
+
+
+def refuses_a_price(text, lang="en") -> bool:
+    """A decline or spend regret, in English or his language: no lane prices past one."""
+    return (is_hard_decline(text, "en") or is_hard_decline(text, lang)
+            or detect_spend_regret(text, lang))
 
 
 def detect_stated_cap(text, lang="en"):

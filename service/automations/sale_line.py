@@ -21,17 +21,22 @@ import llm_client                       # module import so tests can patch .chat
 from db.engine import get_session
 from db.models import Message, VaultSend
 from jsonsafe import load_json
+from skin_words import (
+    BODY as _BODY, BRA as _BRA, NOTHING_ON as _NOTHING_ON, PARTS as _PARTS,
+    SHOWN as _SHOWN, UNDER as _UNDER, UNDRESSED as _UNDRESSED,
+)
 
 from . import content_resolver
 from ._common import (
-    apply_word_restriction, load_strip_emojis, load_voice_blocks, resolve_model,
+    apply_word_restriction, load_painful_texting_flag, load_strip_emojis,
+    load_voice_blocks, resolve_model,
     scan_offplatform, strip_emojis,
 )
 from ._funnel_routing import strip_html
 from ._language import load_account_language
 from ._wordfilter import filter_banned, load_banned_words
 from .content_prompts import _thread_lines
-from .pack_claim import voice_line_ok
+from .pack_claim import plain_line, voice_line_ok
 from .pack_sender import PACK_LANGUAGES
 
 log = logging.getLogger("of-relay.automation.sale_line")
@@ -63,44 +68,59 @@ _BAN = re.compile(
     r"|\b(?:first|second|third|fourth|fifth|last|final) (?:one|part|bit|few|two)\b"
     r"|\b(?:at|by|near) the end\b|\bmiddle\b|\bhalf ?way\b", re.I)
 
+# What she can be wearing: one vocabulary for the claims and the descriptions. Only a
+# garment counts as worn: "her clothes piled beside her" is nothing she has on.
+_GARMENTS = (_UNDER + "|" + _BRA + r"|\b(?:shirts?|jeans|shorts|skirts?|dress(?:es)?|leggings|tights"
+             r"|pants|lingerie|bikinis?|swimsuits?|bodysuits?|robes?|hoodies?|stockings|pantyhose"
+             r"|fishnets?)\b")
+_ANY_GARMENT = _GARMENTS + r"|\b(?:tops?|clothes|clothing)\b"
+
 # "nude" is also a colour.
-_WORN = (r"(?:[- ]\w+){0,2}[- ](?:colou?r\w*|tones?|toned|shades?|bikini|bra|bralette|panties"
-         r"|thong|lingerie|underwear|bodysuit|top|dress|skirt|leggings|tights|stockings"
-         r"|pantyhose|fishnets?|heels|shoes|nails|lip\w*|polish|swimsuit|outfit)\b")
+_WORN = (r"(?:[- ]\w+){0,2}[- ](?:colou?r\w*|tones?|toned|shades?|tops?|heels|shoes|nails|lip\w*"
+         r"|polish|outfit|" + _GARMENTS + r")\b")
 _THERE = (r"(?:(?:my|her|his|the) )?(?:\w+ )?(?:pussy|clit\w*|vagina|vulva|labia|genitals?"
           r"|crotch|groin|cock|penis|dick|panties|underwear|thong)\b")
 
 # The descriptions say what is NOT there as well ("she is not touching herself"), so
-# that part of the sentence is evidence of nothing. "no bra" is.
+# that part of the sentence is evidence of nothing. "no bra" is evidence, of skin.
 _ABSENT = re.compile(
     r"(?:\b(?:no|not|never|without|neither|nor)\b|n't\b)"
-    r"(?! (?:a )?(?:bra|panties|underwear|top|shirt|clothes|clothing)\b)[^.;\n]*", re.I)
+    r"(?:(?P<garment> (?:a |any )?(?:" + _ANY_GARMENT + r")(?: (?:or|nor) (?:a |any )?(?:" + _ANY_GARMENT
+    + r"))?)|[^.;\n]*)", re.I)
 
-# (said in the line, has to be in the descriptions)
-_ACTS = tuple((re.compile(said, re.I), re.compile(shown, re.I)) for said, shown in (
-    (r"\b(?:toys?|dildo|vibrator|vibe)\b", r"\btoys?\b|dildo|vibrat|\bplug\b"),
-    (r"\b(?:naked|nude|topless|bare|nothin[g']? (?:on|under\w*|left)"
-     r"|(?:every|it)thing off|no (?:clothes|panties|underwear|bra))\b",
-     r"(?<!non[- ])(?<!semi[- ])(?<!almost )(?<!nearly )(?<!implied )(?<!partially )(?<!half[- ])"
-     r"\b(?:naked|topless|undressed|unclothed|nude(?!" + _WORN + r"))\b"
-     r"|\b(?:bare|exposed|visible) (?:breasts?|chest|nipples?|butt|ass|body|pussy|vulva)\b"
-     r"|\b(?:breasts?|nipples?|pussy|vulva) (?:are |is )?(?:bare|exposed|visible)\b"
-     r"|\bnothing (?:on|under\w*)\b|\b(?:no|without(?: a)?) (?:clothes|panties|underwear|bra)\b"),
+# Skin that is shown. One missing garment ("a dress with no bra") is not this.
+_NUDE = (r"(?<!non[- ])(?<!semi[- ])(?<!almost )(?<!nearly )(?<!implied )(?<!partially )(?<!half[- ])"
+         r"\b(?:" + _UNDRESSED + r"|nude(?!" + _WORN + r"))\b"
+         r"|\b(?:" + _SHOWN + r") (?:" + _PARTS + "|" + _BODY + r")\b"
+         r"|\b(?:" + _PARTS + r") (?:are |is )?(?:" + _SHOWN + r")\b"
+         r"|" + _NOTHING_ON)
+
+# (said in the line, has to be in the descriptions, may not be worn in them).
+# "Topless, in panties and jeans" is shown skin, and still not "no panties".
+_ACTS = tuple((re.compile(said, re.I), re.compile(shown, re.I), worn and re.compile(worn, re.I))
+              for said, shown, worn in (
+    (r"\b(?:toys?|dildo|vibrator|vibe)\b", r"\btoys?\b|dildo|vibrat|\bplug\b", None),
+    (r"\b(?:naked|nude|topless|bare)\b", _NUDE, None),
+    (r"\b(?:(?:fully|completely|totally|all) (?:naked|nude)|nothin[g']? (?:on|left)"
+     r"|(?:every|it)thing off|no clothes)\b", _NUDE, _GARMENTS),
+    (r"\bnothin[g']? under\w*", _NUDE, _UNDER + "|" + _BRA),
+    (r"\bno " + _UNDER, _NUDE + r"|\b(?:no|without(?: any)?) " + _UNDER, _UNDER),
+    (r"\bno " + _BRA, _NUDE + r"|\b(?:no|without(?: a)?) " + _BRA, _BRA),
     (r"\b(?:finger(?:s|ing)?|rubbing|touch(?:ing)? my ?self|playing with my ?self)\b",
      r"\bfingering|masturbat|\b(?:touch|rub)\w* (?:(?:my|her|him) ?self|" + _THERE + r")"
      r"|\b(?:fingers?|hands?) (?:(?:is|are) )?(?:\w+ )?"
-     r"(?:(?:in|inside|into|down) " + _THERE + r"|between (?:(?:my|her|his|the) )?(?:legs|thighs)\b)"),
+     r"(?:(?:in|inside|into|down) " + _THERE + r"|between (?:(?:my|her|his|the) )?(?:legs|thighs)\b)", None),
     (r"\bsee (?:it all|everythin[g']?|all of (?:me|it))\b",
      r"\b(?:naked|nude|topless|bare|exposed|explicit|masturbat\w*|fingering|toys?|dildo)\b"
-     r"|\btouching (?:her|him|my) ?self\b|" + _THERE),
-    (r"\bsquirt", r"squirt"),
-    (r"\banal\b|\bass ?hole\b", r"\banal\b|\banus\b"),
+     r"|\btouching (?:her|him|my) ?self\b|" + _THERE, None),
+    (r"\bsquirt", r"squirt", None),
+    (r"\banal\b|\bass ?hole\b", r"\banal\b|\banus\b", None),
     (r"\b(?:i(?:'?m| was| am)? (?:gonna |about to |almost )?cum(?:ming)?|i came|me cum(?:ming)?)\b",
-     r"\bcum(?:ming|shot)?\b|orgasm|climax|squirt"),
+     r"\bcum(?:ming|shot)?\b|orgasm|climax|squirt", None),
     (r"\b(?:riding|fucking|sucking|blowjob|bj)\b",
-     r"\briding\b|\bsex\b|penetrat|intercourse|\boral\b|\bsucking\b|blowjob|dildo"),
-    (r"\b(?:rewind|replay|press(?:ed|ing)? play|pause[ds]?)\b", r"\bvids?\b|\bvideo"),
-    (r"\bmoan\w*|\bhear(?:d|ing)? (?:me|my)\b", r"\bmoan|\baudio\b|\bvoice\b"),
+     r"\briding\b|\bsex\b|penetrat|intercourse|\boral\b|\bsucking\b|blowjob|dildo", None),
+    (r"\b(?:rewind|replay|press(?:ed|ing)? play|pause[ds]?)\b", r"\bvids?\b|\bvideo", None),
+    (r"\bmoan\w*|\bhear(?:d|ing)? (?:me|my)\b", r"\bmoan|\baudio\b|\bvoice\b", None),
 ))
 
 # One angle a line, drawn from the media, so two packs in a row do not read as one
@@ -198,8 +218,10 @@ def usable(text: str | None, *, shown: str, sent: list[str] = (),
     if (not 2 <= n <= _MAX_WORDS or len(line) > _MAX_CHARS or not voice_line_ok(line)
             or _BAN.search(line) or scan_offplatform(line)):
         return ""
-    there_is = _ABSENT.sub("", shown)
-    if any(said.search(line) and not there.search(there_is) for said, there in _ACTS):
+    there_is = _ABSENT.sub(lambda m: m[0] if m["garment"] else "", shown)
+    worn = _ABSENT.sub("", shown)
+    if any(said.search(line) and (not there.search(there_is) or (on and on.search(worn)))
+           for said, there, on in _ACTS):
         return ""
     if (_ending(line) in {_ending(x) for x in sent}
             or _opening(line) in {_opening(x) for x in sent} or _quotes_him(line, his)):
@@ -229,6 +251,18 @@ def _her_line(body: str) -> str:
     return " ".join(said[1:] or said)[:_MAX_CHARS]
 
 
+# Each line is its own send, so the cap is counted after a text is split.
+_BUBBLES = {"pack": 2, "after": 1}
+
+
+def _shaped(got, task: str) -> str:
+    """The texts the task asked for, one a line, or "" when the JSON is another shape."""
+    items = got[:_BUBBLES[task]] if task == "pack" and isinstance(got, list) else [got]
+    lines = [plain_line(x) for x in items]
+    one_each = all(lines) and not any("\n" in x.strip() for x in items)  # a newline is 2 texts
+    return "\n".join(lines) if one_each else ""
+
+
 async def _write(task: str, account_id: str, fan_id: int, media_ids: list[int],
                  claim: str = "") -> str:
     described = await content_resolver._descriptions(str(account_id), list(media_ids))
@@ -243,12 +277,14 @@ async def _write(task: str, account_id: str, fan_id: int, media_ids: list[int],
     emoji = (not him and bool(seed // 7 % 2)
              and not await load_strip_emojis(str(account_id)))
     shown = list(dict.fromkeys(text for _, text in described))
+    painful = (voice.painful_texting
+               if await load_painful_texting_flag(str(account_id)) else "")
     job, feel = _TASKS[task]
     system = (
         f"You are a {'man' if him else 'woman'} on OnlyFans texting ONE fan. {job}"
         f"This time: {shapes[seed % len(shapes)]}\n{_RULES} "
         + ("One emoji if it fits, not 🙈 or 😏.\n" if emoji else "No emoji.\n") + feel
-        + (f"HOW YOU TEXT:\n{voice.painful_texting}\n" if voice.painful_texting else "")
+        + (f"HOW YOU TEXT:\n{painful}\n" if painful else "")
         + ('Reply as JSON: {"texts": ["...", "..."]}.' if task == "pack"
            else 'Reply as JSON: {"line": "..."}.'))
     user = ((f"FIRST LINE OF THE LOCKED MESSAGE: {claim}\n" if claim else "")
@@ -266,10 +302,11 @@ async def _write(task: str, account_id: str, fan_id: int, media_ids: list[int],
             purpose=PURPOSE, account_id=str(account_id), fan_id=int(fan_id),
             response_format={"type": "json_object"}, temperature=0.9)
         said = res.parsed if isinstance(res.parsed, dict) else {}
-        texts = said.get("texts") or said.get("line") or ""
-        raw = "\n".join(map(str, texts[:2])) if isinstance(texts, list) else str(texts)
+        raw = _shaped(said.get("texts" if task == "pack" else "line"), task)
         line = usable(raw if emoji else strip_emojis(raw),
                       shown="\n".join([claim, *shown]), sent=sent, his=his)
+        if line.count("\n") >= _BUBBLES[task]:
+            line = ""
         said = filter_banned([line], banned, mode)[0]
         if line and said:
             return apply_word_restriction(said[0])

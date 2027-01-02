@@ -13,18 +13,14 @@
  */
 
 import { useEffect, useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
 
 import { Button, Input } from "@/components/ui/primitives";
+import { useOptionalChatter } from "@/contexts/ChatterContext";
 import { useActiveAccounts } from "@/hooks/useAccounts";
-import { relay, type Employee } from "@/lib/relay";
+import { useRoster } from "@/hooks/useRoster";
 import { cn } from "@/lib/utils";
 
 import type { MessageDirection, MessageType, PaidStatus } from "@/hooks/usePaidMessages";
-
-interface EmployeesResp {
-  employees: Employee[];
-}
 
 interface Props {
   accountId: string | null;
@@ -73,18 +69,9 @@ export default function MessagesFilters({
   const renderStatus = showStatus && type !== "free";
   const employeeDisabled = direction === "in";
   const accounts = useActiveAccounts();
-  // Share ["employees", "all"] with EmployeeContext / useRoster so /messages
-  // reuses the already-fetched roster instead of firing a duplicate request.
-  const empQ = useQuery<EmployeesResp>({
-    queryKey: ["employees", "all"],
-    queryFn: () => relay.get<EmployeesResp>("/admin/employees?include_disabled=true"),
-    staleTime: 5 * 60_000,
-    refetchOnWindowFocus: false,
-  });
-  const activeEmployees = useMemo(
-    () => (empQ.data?.employees ?? []).filter((e) => e.is_active),
-    [empQ.data?.employees],
-  );
+  const chatter = useOptionalChatter()?.chatter;
+  const { rows: roster } = useRoster({ includeChatterMirrors: true, chatterSession: !!chatter });
+  const activeEmployees = useMemo(() => roster.filter((e) => e.is_active), [roster]);
 
   // Local mirror so typing feels instant; we only push upstream after the
   // string has been stable for 250ms. Reset when the parent string clears.

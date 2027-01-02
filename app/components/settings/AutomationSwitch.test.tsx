@@ -140,9 +140,8 @@ describe("AutomationSwitchCard", () => {
   });
 
   it("goes inert while a NEW account's rules are still loading", async () => {
-    // The rules query keeps the previous account's rows on screen (keepPreviousData)
-    // while the next account loads. Clicking in that window used to PATCH a rule id
-    // belonging to the account the operator had just left.
+    // Clicking in that window used to PATCH a rule id belonging to the account the
+    // operator had just left.
     serve([rule({ is_enabled: true })]);
     const view = render(card(ACCT), { wrapper });
     await waitFor(() =>
@@ -155,7 +154,6 @@ describe("AutomationSwitchCard", () => {
         : new Promise((res) => { release = res; }));
     view.rerender(card("987654321"));
 
-    // Still drawing the OLD account's "on" — so it must not be clickable.
     const box = screen.getByRole("checkbox") as HTMLInputElement;
     await waitFor(() => expect(box.disabled).toBe(true));
     await userEvent.click(box);

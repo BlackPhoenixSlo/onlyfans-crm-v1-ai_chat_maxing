@@ -15,6 +15,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { relay } from "@/lib/relay";
+import { identityGuard } from "@/lib/rqPersistSync";
 
 export interface SecretKeyStatus {
   label: string;
@@ -50,6 +51,9 @@ export function useSaveSecrets() {
     // values: NAME -> new value ("" clears). Only send the keys you changed.
     mutationFn: (values: Record<string, string>) =>
       relay.put<SecretsResp>("/admin/secrets", values),
-    onSuccess: (data) => qc.setQueryData(["secrets"], data),
+    onMutate: identityGuard,
+    onSuccess: (data, _values, sameLogin) => {
+      if (sameLogin()) qc.setQueryData(["secrets"], data);
+    },
   });
 }

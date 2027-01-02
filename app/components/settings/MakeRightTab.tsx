@@ -16,12 +16,13 @@
  * creates/enables the account's 15-min `make_right` rule (the config alone is inert).
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Button, Card, Input } from "@/components/ui/primitives";
 import { SingleFolderRow, VaultFolderPicker } from "@/components/settings/VaultFolderPicker";
 import { relay } from "@/lib/relay";
 import { useEmployee } from "@/contexts/EmployeeContext";
+import { useActiveAccounts } from "@/hooks/useAccounts";
 
 interface Cfg {
   enabled?: boolean; auto_send?: boolean; lookback_days?: number;
@@ -120,11 +121,25 @@ const ACTION_LABEL: Record<string, string> = {
 };
 
 export default function MakeRightTab({ accountId }: { accountId: string | null }) {
+  if (!accountId) return <div className="text-sm text-fg-dim">Pick an account above.</div>;
+  return <MakeRightForm key={accountId} accountId={accountId} />;
+}
+
+function MakeRightForm({ accountId }: { accountId: string }) {
   const { current: employee } = useEmployee();
-  const ctx = { accountId: accountId ?? undefined, employeeId: employee?.id };
+  const accountName = useActiveAccounts().find((a) => a.id === accountId)?.nickname || accountId;
+  const ctx = { accountId, employeeId: employee?.id };
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const [form, setForm] = useState<Cfg>({});
   const [loaded, setLoaded] = useState(false);
+  const [loadOk, setLoadOk] = useState(false);
   const [preview, setPreview] = useState<PreviewResp | null>(null);
   const [busy, setBusy] = useState<"" | "save" | "preview" | "run">("");
   const [error, setError] = useState<string | null>(null);
@@ -132,12 +147,21 @@ export default function MakeRightTab({ accountId }: { accountId: string | null }
   const [pickPpvFolder, setPickPpvFolder] = useState(false);
 
   useEffect(() => {
-    if (!accountId) return;
-    setLoaded(false); setPreview(null); setError(null); setOkMsg(null);
+    let cancelled = false;
     relay.get<{ config: Cfg; defaults: Cfg }>(
       `/admin/make-right-config?account_id=${encodeURIComponent(accountId)}`, ctx)
-      .then((r) => { setForm({ ...r.defaults, ...r.config }); setLoaded(true); })
-      .catch((e) => { setError((e as Error)?.message || "Load failed"); setLoaded(true); });
+      .then((r) => {
+        if (cancelled) return;
+        setForm({ ...r.defaults, ...r.config });
+        setLoadOk(true);
+        setLoaded(true);
+      })
+      .catch((e) => {
+        if (cancelled) return;
+        setError((e as Error)?.message || "Load failed");
+        setLoaded(true);
+      });
+    return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [accountId]);
 
@@ -146,7 +170,7 @@ export default function MakeRightTab({ accountId }: { accountId: string | null }
   const cents = (d: number) => Math.round(d * 100);
 
   async function save() {
-    if (!accountId) { setError("Pick an account first."); return; }
+    if (!loadOk) return;
     setError(null); setOkMsg(null); setBusy("save");
     try {
       await relay.put("/admin/make-right-config", { account_id: accountId, config: form }, ctx);
@@ -156,7 +180,6 @@ export default function MakeRightTab({ accountId }: { accountId: string | null }
   }
 
   async function runPreview() {
-    if (!accountId) { setError("Pick an account first."); return; }
     setError(null); setOkMsg(null); setBusy("preview");
     try {
       setPreview(await relay.post<PreviewResp>(
@@ -166,7 +189,6 @@ export default function MakeRightTab({ accountId }: { accountId: string | null }
   }
 
   async function runNow() {
-    if (!accountId) { setError("Pick an account first."); return; }
     setError(null); setOkMsg(null);
     if (!form.enabled || !form.auto_send) {
       setError("Turn on BOTH Enabled and Auto-send (and Save) before a real run — otherwise nothing sends.");
@@ -176,11 +198,14 @@ export default function MakeRightTab({ accountId }: { accountId: string | null }
     let n = 0;
     try {
       const pv = await relay.post<PreviewResp>("/admin/make-right-preview", { account_id: accountId }, ctx);
+      // Switched away while the check ran: no confirm, and no real gifts, for a
+      // model that is no longer on screen.
+      if (!mountedRef.current) return;
       setPreview(pv); n = pv.would_open ?? 0;
     } catch (e) { setBusy(""); setError((e as Error)?.message || "Couldn't check incidents"); return; }
     if (n === 0) { setBusy(""); setOkMsg("No new make-rights to send right now — nothing queued."); return; }
     if (!window.confirm(
-      `Send a real apology + free gift to ${n} fan(s) who were wrongly charged?\n\n` +
+      `Send a real apology + free gift to ${n} fan(s) who were wrongly charged on ${accountName}?\n\n` +
       `This sends real DMs and free content, and flags any refunds for you to action in OF.`)) {
       setBusy(""); return;
     }
@@ -193,7 +218,6 @@ export default function MakeRightTab({ accountId }: { accountId: string | null }
     finally { setBusy(""); }
   }
 
-  if (!accountId) return <div className="text-sm text-fg-dim">Pick an account above.</div>;
   if (!loaded) return <div className="text-sm text-fg-dim">Loading…</div>;
 
   const enabled = !!form.enabled;
@@ -319,7 +343,7 @@ export default function MakeRightTab({ accountId }: { accountId: string | null }
         </fieldset>
 
         <div className="flex items-center gap-2 border-t border-border pt-3 flex-wrap md:flex-nowrap">
-          <Button className="shrink-0" size="sm" variant="secondary" disabled={busy !== ""} onClick={save}>
+          <Button className="shrink-0" size="sm" variant="secondary" disabled={busy !== "" || !loadOk} onClick={save}>
             {busy === "save" ? "Saving…" : "Save"}
           </Button>
           <Button className="shrink-0" size="sm" variant="secondary" disabled={busy !== ""} onClick={runPreview}>

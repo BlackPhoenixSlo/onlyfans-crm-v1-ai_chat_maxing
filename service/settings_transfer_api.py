@@ -37,7 +37,8 @@ from pydantic import BaseModel
 from sqlalchemy import delete as sa_delete, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
-from auth import assert_account_owned
+from auth import assert_account_owned, assert_principal
+import smart_list_service as _sls
 from automation_registry import canonical_kind, is_registered
 from automations._common import STYLE_CONSISTENCY_KEYS
 from db.engine import get_session
@@ -104,7 +105,9 @@ CONFIG_SCALAR_COLS = ("persona", "welcome_rules", "utc_offset", "timezone", "loc
                       "audience_mode", "audience_list_id", "audience_auto_add",
                       # Co-performer tag settings (media_cotag). Safe to clone:
                       # the handle is agency identity, not account-local state.
-                      "cotag_tag_videos", "cotag_username")
+                      "cotag_tag_videos", "cotag_username",
+                      # Reply ownership + epoch (clone resets to legacy/0).
+                      "reply_owner", "reply_epoch")
 CONFIG_JSON_COLS = ("persona_facts_json",
                     # TODAY's generated day. Exported so a RESTORE of the same
                     # account comes back whole, and dropped on CLONE — see
@@ -116,7 +119,7 @@ CONFIG_JSON_COLS = ("persona_facts_json",
                     "autoreply_config_json", "style_config_json", "tip_reward_config_json",
                     "ai_chatter_config_json", "ppv_library_config_json",
                     "vault_ai_config_json", "make_right_config_json",
-                    "banned_words_config_json")
+                    "banned_words_config_json", "script_chatter_config_json")
 CONFIG_COLS = CONFIG_SCALAR_COLS + CONFIG_JSON_COLS
 
 # Config blobs whose `enabled` flag is consumed by senders/dispatchers OUTSIDE
@@ -131,7 +134,8 @@ _ENABLED_FLAG_BLOBS = ("nudge_config_json", "webhook_config_json", "autoreply_co
                        # make_right APOLOGISES TO FANS and can gift content
                        # (auto_send) off its own master — never a flag a clone
                        # should inherit hot.
-                       "make_right_config_json")
+                       "make_right_config_json",
+                       "script_chatter_config_json")
 
 # ── Strip key sets (exact key-name match; booleans like with_image are NOT here).
 STRIP_KEYS_MEDIA = frozenset({
@@ -146,6 +150,7 @@ STRIP_KEYS_MEDIA = frozenset({
 STRIP_KEYS_IDENTITY = frozenset({
     "list_ids", "exclude_list_ids", "excluded_user_lists", "user_lists",
     "included_users", "excluded_users", "force_ids", "only_fan_ids",
+    "pilot_allowlist",
     "refill_ids", "nudge_fan_ids", "fan_ids", "usernames", "targets",
     "mass_run_id", "tagged_users_json",
 })
@@ -170,8 +175,12 @@ def _loads(raw: Any, fallback: Any) -> Any:
 
 # ─────────────────────────────────────────────────────────────── export ──
 
-async def _collect_export(s, account_id: str) -> dict:
+async def _collect_export(
+    s, account_id: str, *, allowed_ids: set[str] | None = None,
+) -> dict:
     """Build the full v1 settings document for an account."""
+    import subscriber_roster as _sr
+    plat = _sr.account_platform(account_id)
     acc = await s.get(Account, account_id)
     cfg = await s.get(AccountAiConfig, account_id)
     cfg_out: dict[str, Any] = {}
@@ -179,22 +188,41 @@ async def _collect_export(s, account_id: str) -> dict:
         cfg_out[col] = getattr(cfg, col) if cfg is not None else None
     for col in CONFIG_JSON_COLS:
         raw = getattr(cfg, col) if cfg is not None else None
-        cfg_out[col] = _loads(raw, raw)  # unparseable → raw string, preserved
+        val = _loads(raw, raw)  # unparseable → raw string, preserved
+        cfg_out[col] = _sls.wire_safe_json_ids(val, platform=plat) if isinstance(val, (dict, list)) else val
 
     rules = (await s.execute(
         select(AutomationRule).where(AutomationRule.account_id == account_id)
         .order_by(AutomationRule.id)
     )).scalars().all()
-    rules_out = [{
-        # Canonical on export too — a file written from an unmigrated DB
-        # should not carry a retired token forward.
-        "name": r.name, "kind": canonical_kind(r.kind),
-        "trigger_json": _loads(r.trigger_json, r.trigger_json),
-        "steps_json": _loads(r.steps_json, r.steps_json),
-        "is_enabled": bool(r.is_enabled),
-        "quiet_hours_json": _loads(r.quiet_hours_json, r.quiet_hours_json),
-        "frequency_caps_json": _loads(r.frequency_caps_json, r.frequency_caps_json),
-    } for r in rules]
+    rules_out = []
+    for r in rules:
+        kind_c = canonical_kind(r.kind)
+        if kind_c == "smart_list_sync":
+            continue
+        steps_val = _loads(r.steps_json, r.steps_json)
+        if allowed_ids is not None and kind_c == "auto_follow":
+            try:
+                await _sls.assert_automation_smart_list_access(
+                    s, account_id, kind_c, steps_val,
+                    allowed_account_ids=allowed_ids, require_live_list=False,
+                )
+            except _sls.SmartListAccessError:
+                continue
+        if isinstance(steps_val, dict) and _sls.SMART_LIST_ORG_DENIED_KEY in steps_val:
+            steps_val = {k: v for k, v in steps_val.items() if k != _sls.SMART_LIST_ORG_DENIED_KEY}
+        if isinstance(steps_val, (dict, list)):
+            steps_val = _sls.wire_safe_json_ids(steps_val, platform=plat)
+        rules_out.append({
+            # Canonical on export too — a file written from an unmigrated DB
+            # should not carry a retired token forward.
+            "name": r.name, "kind": kind_c,
+            "trigger_json": _loads(r.trigger_json, r.trigger_json),
+            "steps_json": steps_val,
+            "is_enabled": bool(r.is_enabled),
+            "quiet_hours_json": _loads(r.quiet_hours_json, r.quiet_hours_json),
+            "frequency_caps_json": _loads(r.frequency_caps_json, r.frequency_caps_json),
+        })
 
     fam_rows = (await s.execute(
         select(FunnelAccountMedia, MassMessageFunnel.name)
@@ -341,6 +369,16 @@ def _preflight(document: Any) -> dict:
     for r in sections["automation_rules"]:
         if not str(r.get("kind") or "").strip():
             raise HTTPException(422, {"error": "bad_rule", "detail": "rule missing kind"})
+        raw_steps = r.get("steps_json")
+        parsed_steps = raw_steps if isinstance(raw_steps, dict) else _loads(raw_steps, None)
+        if isinstance(parsed_steps, dict) and _sls.SMART_LIST_ORG_DENIED_KEY in parsed_steps:
+            raise HTTPException(
+                422,
+                {
+                    "error": "reserved_rule_key",
+                    "detail": f"{_sls.SMART_LIST_ORG_DENIED_KEY} is set by the relay, not by an import",
+                },
+            )
     fn = document.get("funnel_names")
     if fn is not None and not isinstance(fn, dict):
         raise HTTPException(422, {"error": "bad_document", "detail": "funnel_names must be an object"})
@@ -499,6 +537,31 @@ def _sanitize_config_clone(cfg: dict, rep: _Report) -> dict:
         if cfg.get(_k):
             rep.identity_stripped.append(_path_str(_p))
         cfg[_k] = None
+
+    # Reply ownership is per-account rollout state; clones always land quiet on legacy/0.
+    for _k, _reset in (("reply_owner", None), ("reply_epoch", 0)):
+        _p = base + (_k,)
+        rep.visited.add(_p)
+        if cfg.get(_k):
+            rep.identity_stripped.append(_path_str(_p))
+        cfg[_k] = _reset
+    sc_cfg = cfg.get("script_chatter_config_json")
+    if isinstance(sc_cfg, dict):
+        for _sk in ("pilot_allowlist", "active_series_key", "p15_bonus_folder_id",
+                    "aggressive_auto_paused_at", "aggressive_auto_pause_reason",
+                    "_parked_rules", "_parked_rule_ids", "_parked_rule_kinds", "_parked_at"):
+            if _sk in sc_cfg:
+                _pa = base + ("script_chatter_config_json", _sk)
+                rep.visited.add(_pa)
+                if sc_cfg.get(_sk):
+                    rep.identity_stripped.append(_path_str(_pa))
+                sc_cfg.pop(_sk, None)
+        # These make the bot write to a fan first, so every account opts in by itself.
+        for _sk in ("silent_fire_enabled", "outreach_enabled"):
+            if _sk in sc_cfg:
+                rep.config_flags_forced_off[f"script_chatter_config_json.{_sk}"] = sc_cfg[_sk]
+                sc_cfg[_sk] = False
+                rep.visited.add(base + ("script_chatter_config_json", _sk))
 
     # nudge: slots.*.*.image are vault ids; nudge_line_image/info_line_image are
     # BOOLEANS and stay. enabled forced off below.
@@ -680,9 +743,10 @@ def _write_backup(account_id: str, document: dict) -> str:
 
 @router.get("/admin/settings-export")
 async def get_settings_export(account_id: str = Query(...)) -> dict[str, Any]:
+    allowed_ids = assert_principal()
     assert_account_owned(account_id)
     async with get_session() as s:
-        document = await _collect_export(s, account_id)
+        document = await _collect_export(s, account_id, allowed_ids=allowed_ids)
     return {"document": document}
 
 
@@ -696,6 +760,7 @@ async def post_settings_import(body: _ImportBody = Body(...)) -> dict[str, Any]:
     target = body.account_id
     # The TARGET is the only DB resource touched; the document's account_id is
     # provenance (it may not even exist on this deployment).
+    allowed_ids = assert_principal()
     assert_account_owned(target)
     document = _preflight(body.document)
     mode = "restore" if str(document["account_id"]) == str(target) else "clone"
@@ -706,24 +771,16 @@ async def post_settings_import(body: _ImportBody = Body(...)) -> dict[str, Any]:
         if acc is None:
             raise HTTPException(404, {"error": "unknown_account", "account_id": target})
 
-        # Backup FIRST (abort-before-mutation on any failure), and prove the
-        # preimage is itself re-importable through the same preflight.
-        backup_document = await _collect_export(s, target)
-        try:
-            _preflight(backup_document)
-        except HTTPException as exc:
-            raise HTTPException(500, {"error": "backup_not_reimportable", "detail": exc.detail})
-        try:
-            backup_id = await asyncio.to_thread(_write_backup, target, backup_document)
-        except Exception as exc:  # noqa: BLE001
-            raise HTTPException(500, {"error": "backup_write_failed", "detail": str(exc)})
-
         sections = json.loads(json.dumps(document["sections"]))  # deep copy
         funnel_names: dict[str, str] = {str(k): str(v) for k, v in
                                         (document.get("funnel_names") or {}).items()}
 
         # ── sanitize (clone) ──
         cfg_in: dict = sections["account_ai_config"]
+        for col in CONFIG_JSON_COLS:
+            v = cfg_in.get(col)
+            if isinstance(v, (dict, list)):
+                cfg_in[col] = _sls.normalize_wire_fan_id_lists(v)
         if mode == "clone":
             cfg_in = _sanitize_config_clone(cfg_in, rep)
             sections["account_ai_config"] = cfg_in
@@ -737,6 +794,9 @@ async def post_settings_import(body: _ImportBody = Body(...)) -> dict[str, Any]:
                 # Derived — regenerated from ppv_library_config_json by _sync_rules.
                 rep.rule_counts["skipped_ppv_send"] += 1
                 continue
+            if kind == "smart_list_sync":
+                # System-managed by Smart Lists activation/tombstones; never imported.
+                continue
             entry = {
                 "source_ordinal": idx, "kind": kind, "name": str(r.get("name") or kind),
                 "match_method": None, "target_rule_id": None,
@@ -745,6 +805,24 @@ async def post_settings_import(body: _ImportBody = Body(...)) -> dict[str, Any]:
             }
             steps = r.get("steps_json")
             steps = steps if isinstance(steps, dict) else (_loads(steps, None) or {})
+            if isinstance(steps, dict):
+                steps = _sls.normalize_wire_fan_id_lists(steps)
+                # Tombstone unpinned legacy Smart List references BEFORE
+                # persistence on restore so a later list reusing the same
+                # numeric ID can never be auto-pinned on boot or targeted.
+                if mode == "restore" and kind == "auto_follow":
+                    t_raw = steps.get("targets")
+                    if isinstance(t_raw, dict) and "smart_list_id" in t_raw:
+                        raw_uid = t_raw.get("smart_list_uid")
+                        if not (isinstance(raw_uid, str) and raw_uid.strip()):
+                            steps = dict(steps)
+                            steps["targets"] = {
+                                **t_raw,
+                                "smart_list_uid": _sls.ORPHANED_LEGACY_SMART_LIST_UID,
+                            }
+                            entry["remediation"] = "repick_audience"
+                        elif raw_uid.strip() == _sls.ORPHANED_LEGACY_SMART_LIST_UID:
+                            entry["remediation"] = "repick_audience"
             spath = ("sections", "automation_rules", idx, "steps_json")
             if mode == "clone":
                 had_media, had_identity = _sanitize_rule_steps(kind, steps, spath, rep)
@@ -763,6 +841,46 @@ async def post_settings_import(body: _ImportBody = Body(...)) -> dict[str, Any]:
             entry["final_enabled"] = enabled
             rules_in.append({"rule": r, "steps": steps, "enabled": enabled,
                              "entry": entry, "spath": spath})
+
+        # Collect the exact backup snapshot in memory and authorize BOTH the
+        # imported rules AND the backup snapshot BEFORE writing or pruning any
+        # backup file on disk (prevents leaking a concurrently-inserted org rule
+        # in backup_document and avoids pruning backups on a rejected 403 import).
+        backup_document = await _collect_export(s, target)
+        caller_org_ok = True
+        if allowed_ids is not None:
+            caller_org_ok = await _sls.can_access_org_scope(
+                target, allowed_account_ids=allowed_ids, session=s,
+            )
+            for ri in rules_in:
+                if ri["entry"]["kind"] == "auto_follow":
+                    try:
+                        await _sls.assert_automation_smart_list_access(
+                            s, target, "auto_follow", ri["steps"],
+                            allowed_account_ids=allowed_ids, require_live_list=False,
+                        )
+                    except _sls.SmartListAccessError as e:
+                        raise HTTPException(403, str(e)) from e
+                    if not caller_org_ok and isinstance(ri["steps"], dict):
+                        ri["steps"][_sls.SMART_LIST_ORG_DENIED_KEY] = True
+            for br in backup_document["sections"]["automation_rules"]:
+                if canonical_kind(str(br.get("kind") or "")) == "auto_follow":
+                    try:
+                        await _sls.assert_automation_smart_list_access(
+                            s, target, "auto_follow", br.get("steps_json"),
+                            allowed_account_ids=allowed_ids, require_live_list=False,
+                        )
+                    except _sls.SmartListAccessError as e:
+                        raise HTTPException(403, str(e)) from e
+
+        # Backup preflight BEFORE mutation; persist backup file ONLY at the end
+        # of the transaction (after all authorization, validation, and DB
+        # reconciliation succeed) so a rejected 403/422 import never writes or
+        # prunes backups on disk, while a backup write failure still rolls back.
+        try:
+            _preflight(backup_document)
+        except HTTPException as exc:
+            raise HTTPException(500, {"error": "backup_not_reimportable", "detail": exc.detail})
 
         if mode == "clone":
             # Backstop over EVERYTHING the typed pass didn't visit (fail closed;
@@ -819,8 +937,34 @@ async def post_settings_import(body: _ImportBody = Body(...)) -> dict[str, Any]:
         if mode == "clone" and isinstance(nudge_raw, dict):
             cfg_in["nudge_config_json"] = _validate_nudge_config(nudge_raw)
 
-        # ── (b) upsert all 17 account_ai_config columns in one statement ──
+        # ── (b) upsert account_ai_config columns + atomic reply_owner validation ──
+        from sqlalchemy import text as _sa_text
+        from automations import _reply_owner
+        from db.engine import _is_sqlite
+
+        # Acquire SQLite write lock BEFORE reading existing reply_owner/reply_epoch
+        # so concurrent switch_reply_owner calls cannot share an epoch or race the drain.
+        if _is_sqlite and not s.in_transaction():
+            await s.execute(_sa_text("BEGIN IMMEDIATE"))
+        elif _is_sqlite:
+            # Force immediate write lock upgrade before reading ownership state.
+            await s.execute(
+                sqlite_insert(AccountAiConfig)
+                .values(account_id=target, utc_offset=0, updated_at=datetime.utcnow())
+                .on_conflict_do_nothing(index_elements=["account_id"])
+            )
+
         now = datetime.utcnow()
+        existing_cfg_row = await s.get(AccountAiConfig, target, populate_existing=True)
+        prev_owner = (
+            _reply_owner.norm_reply_owner(existing_cfg_row.reply_owner)
+            if existing_cfg_row is not None else None
+        )
+        prev_epoch = (
+            int(existing_cfg_row.reply_epoch or 0)
+            if existing_cfg_row is not None else 0
+        )
+
         values: dict[str, Any] = {"account_id": target, "updated_at": now}
         for col in CONFIG_SCALAR_COLS:
             values[col] = cfg_in.get(col)
@@ -830,9 +974,48 @@ async def post_settings_import(body: _ImportBody = Body(...)) -> dict[str, Any]:
             values["daily_cost_cap_cents"] = DEFAULT_CHAT_CAP_CENTS
         if values.get("describe_cost_cap_cents") is None:
             values["describe_cost_cap_cents"] = DEFAULT_DESCRIBE_CAP_CENTS
+
+        raw_ro = values.get("reply_owner")
+        target_owner = None if raw_ro in (None, "") else str(raw_ro).strip().lower()
+        if target_owner is not None and target_owner not in _reply_owner.VALID_REPLY_OWNERS:
+            raise HTTPException(422, f"invalid reply_owner in import: {raw_ro!r}")
+        values["reply_owner"] = target_owner
+        imported_epoch = int(values.get("reply_epoch") or 0)
+        owner_changing = target_owner != prev_owner
+        values["reply_epoch"] = (
+            max(prev_epoch, imported_epoch) + 1
+            if owner_changing else max(prev_epoch, imported_epoch)
+        )
+
+        # Validate imported enabled rules against POST-IMPORT target_owner in memory
+        # (config blobs like ai_chatter_config_json.enabled intentionally stay True
+        # across switch_reply_owner so export->restore roundtrips cleanly while parked
+        # rules + admission enforce exclusion).
+        for ri in rules_in:
+            if ri["enabled"]:
+                ok_owner, _ep, why_owner = _reply_owner.decide_account_allows(
+                    target_owner, values["reply_epoch"], ri["entry"]["kind"]
+                )
+                if not ok_owner:
+                    raise HTTPException(
+                        409,
+                        f"cannot import enabled rule {ri['entry']['kind']!r} under reply_owner={target_owner!r} ({why_owner})",
+                    )
+
         for col in CONFIG_JSON_COLS:
             v = cfg_in.get(col)
             values[col] = json.dumps(v) if isinstance(v, (dict, list)) else v
+
+        if owner_changing:
+            try:
+                tr = await _reply_owner.apply_owner_transition_in_session(
+                    s, target, target_owner,
+                    sync_rules=False, min_epoch=max(prev_epoch, imported_epoch), now=now,
+                )
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            values["reply_epoch"] = tr["reply_epoch"]
+
         await s.execute(
             sqlite_insert(AccountAiConfig).values(**values).on_conflict_do_update(
                 index_elements=["account_id"],
@@ -844,9 +1027,19 @@ async def post_settings_import(body: _ImportBody = Body(...)) -> dict[str, Any]:
         existing_rules = (await s.execute(
             select(AutomationRule).where(
                 AutomationRule.account_id == target,
-                AutomationRule.kind != "ppv_send",  # _sync_rules' domain
+                AutomationRule.kind.notin_(("ppv_send", "smart_list_sync")),
             ).order_by(AutomationRule.id)
         )).scalars().all()
+        if allowed_ids is not None:
+            for er in existing_rules:
+                if canonical_kind(er.kind) == "auto_follow":
+                    try:
+                        await _sls.assert_automation_smart_list_access(
+                            s, target, "auto_follow", _loads(er.steps_json, None),
+                            allowed_account_ids=allowed_ids, require_live_list=False,
+                        )
+                    except _sls.SmartListAccessError as e:
+                        raise HTTPException(403, str(e)) from e
         by_kind: dict[str, list[AutomationRule]] = {}
         for er in existing_rules:
             # Canonical key: import entries are canonicalized above, so a
@@ -894,6 +1087,9 @@ async def post_settings_import(body: _ImportBody = Body(...)) -> dict[str, Any]:
                 matched_ids.add(er.id)
                 entry["target_rule_id"] = er.id
                 rep.rule_counts["updated"] += 1
+                if entry["kind"] == "auto_follow" and allowed_ids is not None and not caller_org_ok:
+                    from automation_rules_api import _stamp_pending_rule_jobs
+                    await _stamp_pending_rule_jobs(s, target, er.id)
             else:
                 nr = AutomationRule(account_id=target, name=entry["name"], kind=entry["kind"],
                                     trigger_json=trigger, steps_json=steps,
@@ -1131,6 +1327,12 @@ async def post_settings_import(body: _ImportBody = Body(...)) -> dict[str, Any]:
         # unknown top-level sections → ignored + reported
         for extra in set(document["sections"]) - set(SECTIONS):
             rep.warnings.append(f"unknown section '{extra}' ignored")
+
+        await s.flush()
+        try:
+            backup_id = await asyncio.to_thread(_write_backup, target, backup_document)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(500, {"error": "backup_write_failed", "detail": str(exc)})
 
     log.info("settings_import account=%s mode=%s rules=%s backstop_hits=%d",
              target, mode, rep.rule_counts, len(rep.backstop_hits))

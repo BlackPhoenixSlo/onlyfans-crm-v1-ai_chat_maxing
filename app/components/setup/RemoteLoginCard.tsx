@@ -17,13 +17,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 
-import { relay, type ProxyMeta, RelayError } from "@/lib/relay";
+import { relay, RelayError } from "@/lib/relay";
 import { Button, Card, Input } from "@/components/ui/primitives";
+import type { ProxiesResp } from "@/components/setup/ProxiesTable";
 import RemoteChallengePopup, { type RemoteJobStatus } from "@/components/setup/RemoteChallengePopup";
-
-interface ProxiesResp {
-  proxies: ProxyMeta[];
-}
 
 const PASTE_NEW = "__paste_new__";
 
@@ -38,7 +35,7 @@ export default function RemoteLoginCard() {
   const [err, setErr] = useState<string | null>(null);
 
   const proxiesQ = useQuery<ProxiesResp>({
-    queryKey: ["proxies", "list"],
+    queryKey: ["proxies"],
     queryFn: () => relay.get<ProxiesResp>("/admin/proxies"),
     staleTime: 60_000,
   });

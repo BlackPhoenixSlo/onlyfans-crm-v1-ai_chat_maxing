@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 
 import { relay } from "@/lib/relay";
@@ -73,21 +73,54 @@ function topRank(name: string): number {
   return i === -1 ? TOP_LIST_NAMES.length : i;
 }
 
+/** The standing "never mass PPV" list, kept per account under this name (matched
+ *  case-insensitively). Pre-ticked as an exclude; the operator may untick it. */
+export const MASS_EXCLUDE_LIST_NAME = "MASSPPVEXCLUDE";
+
+/** `Auto_Exclude_N` are the send path's own scratch lists (service/audiences.py),
+ *  refilled for every blast: never something to pick. One that is already
+ *  selected stays visible, so it can be unticked. */
+export function pickableLists(lists: FanList[], selected: Set<string>): FanList[] {
+  return lists.filter(
+    (l) => !/^auto_exclude_\d+$/i.test(String(l.name ?? "").trim()) || selected.has(String(l.id)),
+  );
+}
+
+/** Every list of the account. OF pages at 50, so an account with more would
+ *  otherwise lose lists without a word. */
+async function fetchFanLists(accountId: string): Promise<FanList[]> {
+  const lists = new Map<string, FanList>();
+  let promised: boolean | undefined;
+  for (let offset = 0; ;) {
+    const r = await relay.get<ListsResp>(
+      `/api/of/v2/lists?limit=50&offset=${offset}`,
+      { accountId },
+    );
+    const page = Array.isArray(r) ? r : r?.list;
+    if (!Array.isArray(page)) throw new Error("OnlyFans sent an unreadable page of lists.");
+    const hasMore = Array.isArray(r) ? undefined : r?.hasMore;
+    const before = lists.size;
+    for (const l of page) lists.set(String(l.id), l);
+    if (hasMore === false) return [...lists.values()];
+    if (lists.size === before) {
+      if (hasMore ?? promised) throw new Error("OnlyFans promised more lists but sent none.");
+      return [...lists.values()];
+    }
+    promised = hasMore;
+    offset += page.length;
+  }
+}
+
 /** The account's CUSTOM lists — OF's built-ins filtered out and sorted the
  *  house way. Shared cache key, so opening the composer and the PPV tab in one
- *  session costs one OF call, not two. */
-export function useFanLists(accountId: string | null | undefined) {
+ *  session costs one OF read, not two. `fresh` reads again on every mount. */
+export function useFanLists(accountId: string | null | undefined, { fresh = false } = {}) {
   const listsQ = useQuery<FanList[]>({
     queryKey: ["fan-lists", accountId ?? ""],
     enabled: !!accountId,
-    staleTime: 5 * 60_000,
-    queryFn: async () => {
-      const r = await relay.get<ListsResp>(
-        "/api/of/v2/lists?limit=50",
-        { accountId: accountId! },
-      );
-      return Array.isArray(r) ? r : (r?.list ?? []);
-    },
+    staleTime: fresh ? 0 : 5 * 60_000,
+    refetchOnMount: fresh ? "always" : true,
+    queryFn: () => fetchFanLists(accountId!),
   });
 
   const customLists = useMemo(() => {
@@ -114,15 +147,81 @@ export function useFanLists(accountId: string | null | undefined) {
     });
   }, [listsQ.data]);
 
-  // `data`/`isFetching` ride along for callers that need the RAW list (the
-  // composer seeds its MASSPPVEXCLUDE list from it, and must not read a stale
-  // account's lists while a refetch is in flight).
+  return { customLists, isLoading: listsQ.isLoading, listsQ };
+}
+
+/**
+ * The lists of a mass send, plus the standing MASS_EXCLUDE_LIST_NAME exclude:
+ * `tick` is called with its id once per visit to an account, from a read made
+ * after the form opened (a cached copy may predate the list). `ready` gates the
+ * send: it opens when that read succeeded, or when it failed and the operator
+ * chose to continue. After that the exclude is the operator's to untick.
+ *
+ * `skip` = the excludes come from a saved rule, which already holds the
+ * operator's choice: nothing to tick, so nothing to wait for.
+ */
+export function useStandingExclude(
+  accountId: string | null | undefined,
+  tick: (listId: string) => void,
+  { skip = false } = {},
+) {
+  const { customLists, listsQ } = useFanLists(accountId, { fresh: true });
+  const [settledFor, setSettledFor] = useState<string | null>(null);
+  const ready = !!accountId && (skip || settledFor === accountId);
+  const match = listsQ.data?.find(
+    (l) => String(l.name ?? "").trim().toUpperCase() === MASS_EXCLUDE_LIST_NAME,
+  );
+  const listId = match ? String(match.id) : null;
+
+  // Leaving an account clears its excludes, so coming back must tick again.
+  useEffect(() => () => setSettledFor(null), [accountId]);
+
+  function settle() {
+    if (listId) tick(listId);
+    setSettledFor(accountId ?? null);
+  }
+  const freshRead = listsQ.isFetchedAfterMount && listsQ.isSuccess && !listsQ.isFetching;
+  useEffect(() => {
+    if (accountId && !ready && freshRead) settle();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [accountId, ready, freshRead]);
+
   return {
     customLists,
     isLoading: listsQ.isLoading,
-    isFetching: listsQ.isFetching,
-    data: listsQ.data,
+    /** The standing list's id, or null when the account has none. */
+    listId,
+    ready,
+    /** The read failed and there is nothing (yet) to show for it. */
+    failed: listsQ.isError && !listsQ.isFetching && (!ready || !listsQ.data),
+    waiting: !!accountId && !ready,
+    retry: () => { setSettledFor(null); void listsQ.refetch(); },
+    proceed: settle,
   };
+}
+
+/** Why the send is held, and the way out. Renders nothing once it is not. */
+export function StandingExcludeNote({ gate }: { gate: ReturnType<typeof useStandingExclude> }) {
+  if (!gate.failed) {
+    return gate.waiting ? <span className="text-[11px] text-fg-dim">Loading lists…</span> : null;
+  }
+  return (
+    <span role="alert" className="flex flex-wrap items-center gap-2 text-[11px] text-err">
+      {!gate.waiting
+        ? "Couldn't load lists."
+        : gate.listId
+          ? "Couldn't refresh lists, the last known ones may be out of date."
+          : `Couldn't load lists, ${MASS_EXCLUDE_LIST_NAME} is not excluded.`}
+      <button type="button" onClick={gate.retry} className="underline text-fg hover:text-accent">
+        Retry
+      </button>
+      {gate.waiting && (
+        <button type="button" onClick={gate.proceed} className="underline text-fg hover:text-accent">
+          {gate.listId ? "Use the last known lists" : "Continue without it"}
+        </button>
+      )}
+    </span>
+  );
 }
 
 /** A system-audience chip. Include-only by construction: OF ignores these
@@ -170,12 +269,13 @@ export function ListColumn({
   disabled?: boolean;
 }) {
   if (loading) return <div className="text-[11px] text-fg-dim">Loading…</div>;
-  if (lists.length === 0) {
+  const shown = pickableLists(lists, selected);
+  if (shown.length === 0) {
     return <div className="text-[11px] text-fg-dim italic">{emptyLabel}</div>;
   }
   return (
     <div className="flex flex-col gap-1 max-h-none sm:max-h-32 overflow-visible sm:overflow-y-auto pr-1">
-      {lists.map((l) => {
+      {shown.map((l) => {
         const id = String(l.id);
         const checked = selected.has(id);
         return (

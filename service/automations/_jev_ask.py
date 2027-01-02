@@ -8,7 +8,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Iterable
+from typing import Any, Iterable, NamedTuple
 
 import llm_client
 import llm_external
@@ -160,8 +160,16 @@ def prompt_hint(via: str | None) -> str:
     )
 
 
-# Cache stores raw numeric scores so threshold changes take effect immediately.
-_turn_cache: OrderedDict[tuple[str, int, str], tuple[float, dict[str, float], int]] = OrderedDict()
+class _Cached(NamedTuple):
+    """Raw numeric scores, so threshold changes take effect immediately. A malformed
+    answer is cached too (scores None, its error): it was paid for already."""
+    at: float
+    scores: dict[str, float] | None
+    ms: int = 0
+    error: str | None = None
+
+
+_turn_cache: OrderedDict[tuple[str, int, str], _Cached] = OrderedDict()
 _warn_last: OrderedDict[tuple[str, str], float] = OrderedDict()
 _backoff_until: OrderedDict[str, float] = OrderedDict()
 
@@ -293,17 +301,25 @@ def _parse_scores(data: dict[str, Any],
         raise ValueError("missing answers object")
     scores: dict[str, float] = {}
     for qid in questions:
-        raw = answers.get(qid)
-        if not isinstance(raw, dict):
-            raise ValueError(f"missing answer for {qid}")
-        val = raw.get("noul")
-        if isinstance(val, bool) or not isinstance(val, (int, float)):
-            raise ValueError(f"non-numeric noul for {qid}: {val!r}")
-        p = float(val)
-        if not math.isfinite(p) or not (0.0 <= p <= 1.0):
-            raise ValueError(f"out-of-range noul for {qid}: {p!r}")
-        scores[qid] = p
+        try:
+            scores[qid] = _noul(answers.get(qid), qid)
+        except ValueError:
+            # A bad bot-check answer is "Jev did not say"; the buying scores still stand.
+            if qid != NOT_HER:
+                raise
     return scores
+
+
+def _noul(raw: Any, qid: str) -> float:
+    if not isinstance(raw, dict):
+        raise ValueError(f"missing answer for {qid}")
+    val = raw.get("noul")
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"non-numeric noul for {qid}: {val!r}")
+    p = float(val)
+    if not math.isfinite(p) or not (0.0 <= p <= 1.0):
+        raise ValueError(f"out-of-range noul for {qid}: {p!r}")
+    return p
 
 
 async def _post_system_one(
@@ -363,11 +379,13 @@ async def check(
     now = time.monotonic()
     if use_cache:
         cached = _turn_cache.get(ckey)
-        if cached is not None and now - cached[0] < _CACHE_TTL_S:
+        if cached is not None and now - cached.at < _CACHE_TTL_S:
             _turn_cache.move_to_end(ckey)
-            scores, ms = cached[1], cached[2]
-            via = _pick_hit(scores, threshold)
-            return JevAskResult(hit=via is not None, via=via, scores=scores, ms=ms)
+            if cached.scores is None:
+                return JevAskResult(hit=False, error=cached.error)
+            via = _pick_hit(cached.scores, threshold)
+            return JevAskResult(hit=via is not None, via=via, scores=cached.scores,
+                                ms=cached.ms)
 
     until = _backoff_until.get(aid)
     if until is not None and now < until:
@@ -390,14 +408,18 @@ async def check(
         return JevAskResult(hit=False, error=str(e)[:200])
     except ValueError as e:
         _warn_throttled(aid, "malformed", "jev_ask malformed response account=%s fan=%s: %s", aid, fid, e)
-        return JevAskResult(hit=False, error=f"malformed:{e}"[:200])
+        err = f"malformed:{e}"[:200]
+        # Paid for already: a second caller on this same turn must not pay again.
+        if use_cache:
+            _bounded_set(_turn_cache, ckey, _Cached(now, None, error=err), _CACHE_MAX)
+        return JevAskResult(hit=False, error=err)
     except Exception as e:
         _warn_throttled(aid, "err", "jev_ask error account=%s fan=%s: %s", aid, fid, e)
         _set_backoff(aid)
         return JevAskResult(hit=False, error=f"{type(e).__name__}: {e}"[:200])
 
     if use_cache:
-        _bounded_set(_turn_cache, ckey, (now, scores, ms), _CACHE_MAX)
+        _bounded_set(_turn_cache, ckey, _Cached(now, scores, ms), _CACHE_MAX)
 
     via = _pick_hit(scores, threshold)
     res = JevAskResult(hit=via is not None, via=via, scores=scores, ms=ms)

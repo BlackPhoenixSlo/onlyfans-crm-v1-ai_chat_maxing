@@ -24,16 +24,13 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 
-import { relay, type BootstrapResponse, type ProxyMeta, RelayError } from "@/lib/relay";
+import { relay, type BootstrapResponse, RelayError } from "@/lib/relay";
 import { Badge, Button, Card, Input, Textarea } from "@/components/ui/primitives";
+import type { ProxiesResp } from "@/components/setup/ProxiesTable";
 
 const EXTENSION_ID = "anjjmiahkfondbhahocpkehjjabkommc";
 const EXTENSION_URL = `https://chromewebstore.google.com/detail/chatterly-login-capture/${EXTENSION_ID}`;
 const EXTENSION_PROBE_URL = `chrome-extension://${EXTENSION_ID}/icons/icon16.png`;
-
-interface ProxiesResp {
-  proxies: ProxyMeta[];
-}
 
 interface BootstrapBody {
   mode: "paste-curl";
@@ -76,7 +73,7 @@ export default function PasteCurlCard() {
   }, []);
 
   const proxiesQ = useQuery<ProxiesResp>({
-    queryKey: ["proxies", "list"],
+    queryKey: ["proxies"],
     queryFn: () => relay.get<ProxiesResp>("/admin/proxies"),
     staleTime: 60_000,
   });

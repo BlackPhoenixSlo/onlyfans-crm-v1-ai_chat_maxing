@@ -18,6 +18,7 @@ import { Paperclip } from "lucide-react";
 
 import { Badge } from "@/components/ui/primitives";
 import FanAvatar from "@/components/messages/FanAvatar";
+import { MassSummaryRow } from "@/components/messages/MessageRowGeneric";
 import { fmtCents, stripHtml } from "@/lib/messageFormat";
 import { fmtRelTime } from "@/lib/utils";
 
@@ -45,6 +46,7 @@ function fmtUnlockDelta(sentIso: string | null, purchasedIso: string | null): st
 }
 
 export default function MessageRow({ row }: Props) {
+  if (row.is_mass_summary) return <MassSummaryRow row={row} />;
   const previewBody = stripHtml(row.body);
   const isPaid = row.is_paid;
   const justPaid = isPaid && !row.purchased_at;

@@ -40,11 +40,11 @@ from sqlalchemy import select
 
 from db.engine import get_session
 from db.models import (
-    AccountAiConfig, Fan, FunnelState, MassRun, Message, ResolutionLog, ScheduledJob,
-    SkipList,
+    AccountAiConfig, Fan, FunnelState, MassRun, Message, RhythmState,
+    ScheduledJob, SkipList,
 )
 import automation_executor as ax
-from automation_registry import kind_family
+from automation_registry import OWNED_CHAT_KINDS, canonical_kind, kind_family
 from of_shapes import giphy_dm_id, has_video
 # The widest pause `picture_back_target` can draw, and therefore the image_reply
 # dedup window: it must SPAN that pause, or a replay arriving while the first job
@@ -60,6 +60,15 @@ from of_shapes import giphy_dm_id, has_video
 from automations.pacing import PICBACK_CEIL_S as _PICBACK_DEDUP_WINDOW_S
 from automations import _instant_hours
 from automations._common import message_created_at
+
+# Picture-before-words floor must span tip_reward._LEASE_RETRY_S (150s) as well
+# as the initial PICBACK_CEIL_S (90s) pause so a retried freebie is never overtaken
+# by incoming words.
+_PICBACK_FLOOR_WINDOW_S = max(_PICBACK_DEDUP_WINDOW_S, 180)
+# Special-mode ai_chatter / script_chatter jobs that are NOT inbound-reply turns and
+# must never dedup away a live W7 on_inbound_message enqueue.
+_NON_REPLY_PAYLOAD_KEYS = ("post_buy", "post_buy_tx", "aftercare", "nudge_fan_ids",
+                           "timer", "_reconcile_issuer")
 
 log = logging.getLogger("of-relay.webhook_dispatch")
 
@@ -338,17 +347,8 @@ async def _fan_in_resolution(account_id: str, fan_id: int) -> bool:
     """True iff this fan has an IN-PROGRESS make_right resolution — the multi-turn
     apology→free→…→PPV exchange owns his replies until it closes, so the normal
     chatter must not interleave it (same one-voice rule as a funnel)."""
-    async with get_session() as s:
-        row = (
-            await s.execute(
-                select(ResolutionLog.id).where(
-                    ResolutionLog.account_id == str(account_id),
-                    ResolutionLog.fan_id == int(fan_id),
-                    ResolutionLog.status == "in_progress",
-                ).limit(1)
-            )
-        ).first()
-    return row is not None
+    from automations._common import load_in_resolution_fan_ids
+    return int(fan_id) in await load_in_resolution_fan_ids(account_id)
 
 
 async def _fan_mid_funnel(account_id: str, fan_id: int) -> bool:
@@ -396,6 +396,15 @@ async def _classify_kind(account_id: str, fan_id: int) -> str | None:
     if await _fan_mid_funnel(account_id, fan_id):
         return "reply_mass_funnel"
 
+    from automations import _reply_owner
+    bucket, _ep = await _reply_owner.owner_for_fan(
+        account_id, fan_id, fresh=True, assign=True
+    )
+    if bucket == "none":
+        return None
+    if bucket == "script":
+        return "script_chatter"
+
     # PPVscriptAI: when ai_chatter is enabled it owns every fan under its spend
     # gate (it replaces welcome_chatter_for_info for them — one bot voice per fan); a fan
     # at/over the gate is a whale → human territory, no automation reply.
@@ -407,7 +416,17 @@ async def _classify_kind(account_id: str, fan_id: int) -> str | None:
         ai_gate = None
     if ai_gate is not None:
         spend = await _fan_lifetime_spend_cents(account_id, fan_id)
-        return "ai_chatter" if spend < ai_gate else None
+        if spend >= ai_gate:
+            return None
+        try:
+            from automations.ai_chatter import engaged_subset as _ai_engaged_subset
+            from automations.welcome_turn import rule_enabled as _rule_enabled
+            if int(fan_id) in await _ai_engaged_subset(account_id, {int(fan_id)}):
+                return "ai_chatter"
+            if not await _rule_enabled(account_id, "welcome_chatter_for_info"):
+                return "ai_chatter"
+        except Exception:
+            return "ai_chatter"
 
     async with get_session() as s:
         skip = (
@@ -441,9 +460,25 @@ async def _fan_paused_until(account_id: str, fan_id: int) -> datetime | None:
     return until
 
 
+async def _resume_is_stale(account_id: str, fan_id: int, payload: dict) -> bool:
+    """A rhythm resume that ai_chatter's selection stands down, so it answers nobody.
+    With rhythm off the selection never looks, and the job does answer him."""
+    token = ax._parse_iso(payload.get("rhythm_wake_at"))
+    if not payload.get("rhythm_resume") or token is None:
+        return False
+    async with get_session() as s:
+        row = await s.get(RhythmState, (str(account_id), int(fan_id)))
+    from automations import rhythm
+    from automations.ai_chatter import _load_config as _ai_cfg
+    if rhythm.resume_is_current(row.wake_at if row is not None else None, token):
+        return False
+    return bool((await _ai_cfg(account_id)).get("rhythm_enabled"))
+
+
 async def imminent_pending_job(
     account_id: str, kind: str, fan_id: int, within_s: float,
-    *, instant_only: bool = False
+    *, instant_only: bool = False, reply_only: bool = False,
+    include_running: bool = False, finishing_trigger: int | None = None,
 ) -> tuple[datetime, dict] | None:
     """The pending (account, kind) job already targeting THIS fan and due within
     `within_s` seconds — `(run_at, payload)` — or None if there is none.
@@ -457,29 +492,52 @@ async def imminent_pending_job(
     it schedules must land behind every picture that is already queued, not just
     behind one of them. Most callers only want the boolean and take
     `_has_imminent_pending_job` below."""
-    soon = datetime.utcnow() + timedelta(seconds=within_s)
+    now = datetime.utcnow()
+    soon = now + timedelta(seconds=within_s)
+    statuses = ("pending", "running") if include_running else ("pending",)
     async with get_session() as s:
         rows = (
             await s.execute(
-                select(ScheduledJob.run_at, ScheduledJob.payload_json).where(
+                select(ScheduledJob.run_at, ScheduledJob.payload_json, ScheduledJob.status).where(
                     ScheduledJob.account_id == str(account_id),
                     # kind_family: a pre-rename pending job must still dedup —
                     # this guard is what stands between a fan and a double send.
                     ScheduledJob.kind.in_(kind_family(kind)),
-                    ScheduledJob.status == "pending",
+                    ScheduledJob.status.in_(statuses),
                     ScheduledJob.run_at <= soon,
                 )
             )
         ).all()
     fid = int(fan_id)
+    canon = canonical_kind(kind)
+    cur_epoch: int | None = None
+    if canon in OWNED_CHAT_KINDS:
+        from automations import _reply_owner
+        owner_st = await _reply_owner.load_owner_state(account_id, fresh=True)
+        if owner_st.epoch >= 0:
+            cur_epoch = owner_st.epoch
+
     best: tuple[datetime, dict] | None = None
-    for run_at, pj in rows:
+    for run_at, pj, st in rows:
         try:
             p = json.loads(pj or "{}")
         except Exception:
             continue
         if instant_only and not p.get("instant"):
             continue
+        if (st == "running" and finishing_trigger is not None
+                and p.get("trigger_message_id") == finishing_trigger):
+            continue
+        if reply_only and any(p.get(k) is not None for k in _NON_REPLY_PAYLOAD_KEYS):
+            continue
+        # Stale-epoch pending owned-chat jobs are guaranteed to cancel on run;
+        # never let them suppress a fresh inbound dispatch via dedup.
+        if cur_epoch is not None and p.get("_reply_epoch") is not None:
+            try:
+                if int(p["_reply_epoch"]) != cur_epoch:
+                    continue
+            except (TypeError, ValueError):
+                continue
         # Three shapes because three producers name the fan differently: the chat
         # engines take a LIST (`only_fan_ids`), the funnel takes `test_fan`, and
         # the reaction lanes (image_reply / tip_reward) are single-fan jobs that
@@ -490,22 +548,39 @@ async def imminent_pending_job(
                 or p.get("test_fan") == fid
                 or p.get("fan_id") == fid):
             continue
-        at = run_at or datetime.utcnow()
+        if reply_only and await _resume_is_stale(account_id, fid, p):
+            continue
+        at = run_at or now
+        if st == "running":
+            at = max(at, now + timedelta(seconds=15))
         if best is None or at > best[0]:
             best = (at, p)
     return best
 
 
+async def picture_floor(account_id: str, fan_id: int, *,
+                        finishing_trigger: int | None = None) -> datetime | None:
+    """The moment his queued picture (or its 150s lease retry) is out: no words
+    before it. None when no picture is coming."""
+    pic = await imminent_pending_job(
+        account_id, "image_reply", fan_id, within_s=_PICBACK_FLOOR_WINDOW_S,
+        include_running=True, finishing_trigger=finishing_trigger)
+    if pic is None:
+        return None
+    return pic[0] + timedelta(seconds=15 if pic[1].get("lease_retry") else 0)
+
+
 async def _has_imminent_pending_job(
     account_id: str, kind: str, fan_id: int, within_s: float,
-    *, instant_only: bool = False
+    *, instant_only: bool = False, reply_only: bool = False,
 ) -> bool:
     """Is a reaction already queued for this fan? → skip a second enqueue.
 
     The predicate form of `imminent_pending_job`, for the callers that only ask
     the yes/no question."""
     return await imminent_pending_job(account_id, kind, fan_id, within_s,
-                                      instant_only=instant_only) is not None
+                                      instant_only=instant_only,
+                                      reply_only=reply_only) is not None
 
 
 async def _blasted_recently(account_id: str) -> bool:
@@ -679,16 +754,28 @@ async def on_inbound_message(account_id: str, fan_id: int, message_id: int, *,
             run_at = paused_until + timedelta(seconds=delay)
         else:
             run_at = now + timedelta(seconds=delay)
+        # When a reactive reservation (tip reward / make_right repair / image vision)
+        # is in flight on a script-owned thread, defer words briefly behind it so
+        # reward/repair/describe finishes first rather than racing.
+        if kind == "script_chatter":
+            from automations import _effect_reservations as _er
+            if await _er.has_active_reservation(
+                account_id, fan_id, actions=("tip_reward", "repair", "image_pipeline"),
+                within_s=120.0,
+            ):
+                res_floor = now + timedelta(seconds=15)
+                if not_before is None or res_floor > not_before:
+                    not_before = res_floor
+
         # THE PICTURE FLOOR (plans/image-reply §D2, words after picture): a
         # picture already queued for this fan — his photo's freebie, drawn 30-90s
         # out — lands before ANY words do, whether these words answer that photo
         # (the pic lane's hand-off) or a TEXT he sent while it was pending (the
         # transcoder's own call). Read here, on every caller, so no exit path can
         # put words in front of it.
-        pending_pic = await imminent_pending_job(
-            account_id, "image_reply", fan_id, within_s=_PICBACK_DEDUP_WINDOW_S)
-        if pending_pic is not None and (not_before is None or pending_pic[0] > not_before):
-            not_before = pending_pic[0]
+        floor = await picture_floor(account_id, fan_id, finishing_trigger=int(message_id))
+        if floor is not None:
+            not_before = max(not_before or floor, floor)
         if not_before is not None and run_at < not_before:
             # Never EARLIER than the floor; the cooldown deferral above may
             # already have pushed us past it, in which case it does nothing.
@@ -701,7 +788,7 @@ async def on_inbound_message(account_id: str, fan_id: int, message_id: int, *,
         # behind a sweep that is minutes long.
         if await _has_imminent_pending_job(account_id, kind, fan_id,
                                            wait_s + _DEDUP_WINDOW_S,
-                                           instant_only=instant):
+                                           instant_only=instant, reply_only=True):
             log.debug("w7_skip_dedup account=%s kind=%s fan=%s", account_id, kind, fan_id)
             ax.wake_supervisor()  # still wake so the already-pending job drains
             return
@@ -709,11 +796,21 @@ async def on_inbound_message(account_id: str, fan_id: int, message_id: int, *,
         # Fan-scope the run so it reacts to ONLY this fan (no full-account sweep):
         # reply_mass_funnel takes `test_fan`; the chat engines take
         # `only_fan_ids` (gates still apply — see each automation's run()).
-        payload = (
-            {"test_fan": int(fan_id)} if kind == "reply_mass_funnel"
-            else {"only_fan_ids": [int(fan_id)], **(extra_payload or {}),
-                  **({"instant": True} if instant else {})}
-        )
+        if kind == "reply_mass_funnel":
+            payload = {"test_fan": int(fan_id)}
+        elif kind == "script_chatter":
+            payload = {
+                "only_fan_ids": [int(fan_id)],
+                "source_inbound_id": int(message_id),
+                **(extra_payload or {}),
+                **({"instant": True} if instant else {}),
+            }
+        else:
+            payload = {
+                "only_fan_ids": [int(fan_id)],
+                **(extra_payload or {}),
+                **({"instant": True} if instant else {}),
+            }
         await ax.enqueue_job(account_id, kind, payload=payload, run_at=run_at)
         # Wake now if due immediately; otherwise wake once the (possibly deferred)
         # job is due so it doesn't wait for the next fallback tick.
@@ -799,8 +896,17 @@ async def on_inbound_tip(account_id: str, fan_id: int, message_id: int,
         try:
             from automations.ai_chatter import has_open_tip_offer
             if await has_open_tip_offer(account_id, fan_id):
-                await ax.enqueue_job(account_id, "ai_chatter",
-                                     payload={"only_fan_ids": [int(fan_id)]})
+                from automations import _reply_owner
+                ai_ok = await _reply_owner.kind_allowed_for_fan(
+                    account_id, "ai_chatter", int(fan_id), fresh=True
+                )
+                claim_pl: dict = {"only_fan_ids": [int(fan_id)]}
+                if not ai_ok:
+                    # Fan moved off ai_chatter (script/draining/off or split treatment
+                    # arm) while a legacy tip offer stayed open: route through
+                    # issuer-only reconciliation so the unlock still delivers.
+                    claim_pl["_reconcile_issuer"] = "ai_chatter"
+                await ax.enqueue_job(account_id, "ai_chatter", payload=claim_pl)
                 ax.wake_supervisor()
                 log.info("ai_chatter_tip_claim account=%s fan=%s msg=%s cents=%s%s",
                          account_id, fan_id, message_id, tip_cents,
@@ -813,11 +919,24 @@ async def on_inbound_tip(account_id: str, fan_id: int, message_id: int,
 
         if not enabled:
             return
-        await ax.enqueue_job(
-            account_id, "tip_reward",
-            payload={"fan_id": int(fan_id), "tip_message_id": int(message_id),
-                     "tip_cents": int(tip_cents)},
+        from automations import _effect_reservations as _er
+        won, rid = await _er.reserve_effect(
+            account_id, int(fan_id), f"tip:{int(message_id)}", "tip_reward",
+            engine="tip_reward", price_cents=int(tip_cents),
         )
+        if not won:
+            log.info("tip_reward_dedup account=%s fan=%s msg=%s",
+                     account_id, fan_id, message_id)
+            return
+        try:
+            await ax.enqueue_job(
+                account_id, "tip_reward",
+                payload={"fan_id": int(fan_id), "tip_message_id": int(message_id),
+                         "tip_cents": int(tip_cents)},
+            )
+        except Exception:
+            await _er.complete_effect(rid, status="failed")
+            raise
         ax.wake_supervisor()
         log.info("tip_reward_dispatch account=%s fan=%s msg=%s cents=%s",
                  account_id, fan_id, message_id, tip_cents)
@@ -898,15 +1017,20 @@ async def on_inbound_image(account_id: str, fan_id: int, message_id: int,
                 # A media-less DM IS the gif case, already established above.
                 is_gif=not has_media)
 
-        # `intent_fan_ids` only means something to ai_chatter, and only when it is
-        # the engine that answers him. Resolve it BEFORE any hand-off so every exit
-        # path below carries the same payload.
+        # Gate closer by active reply owner (script_chatter OR ai_chatter).
         if run_closer:
-            from automations.ai_chatter import is_enabled as _ai_enabled
-            if not await _ai_enabled(account_id):
-                run_closer = False  # closer flag on but ai_chatter off → inert
-                log.debug("image_closer inert (ai_chatter disabled) account=%s fan=%s",
-                          account_id, fan_id)
+            from automations import _reply_owner
+            bucket, _ep = await _reply_owner.owner_for_fan(
+                account_id, fan_id, fresh=True, assign=True
+            )
+            if bucket == "none":
+                run_closer = False
+            elif bucket == "legacy":
+                from automations.ai_chatter import is_enabled as _ai_enabled
+                if not await _ai_enabled(account_id):
+                    run_closer = False  # closer flag on but ai_chatter off → inert
+                    log.debug("image_closer inert (ai_chatter disabled) account=%s fan=%s",
+                              account_id, fan_id)
         extra = {"intent_fan_ids": [int(fan_id)]} if run_closer else None
 
         if not (send_img or run_closer or describe_on):
@@ -932,8 +1056,26 @@ async def on_inbound_image(account_id: str, fan_id: int, message_id: int,
         # picture instead of a later one. Never raises; a describe miss just leaves
         # image_desc NULL and the reply proceeds photo-blind (prior behavior).
         if describe_on:
+            from automations import _effect_reservations as _er
             from inbound_describe import describe_inbound_message  # lazy: avoid cycle
-            await describe_inbound_message(account_id, int(message_id), describe_seed)
+            _img_won, _img_rid = await _er.reserve_effect(
+                account_id, int(fan_id), f"img_desc:{int(message_id)}", "image_pipeline",
+                engine="webhook_dispatch", reclaim_after_s=120.0,
+            )
+            if not _img_won:
+                # Another concurrent webhook for this exact photo won the reservation
+                # and owns both the vision describe and the downstream words handoff.
+                log.info("image_describe_dedup account=%s fan=%s msg=%s",
+                         account_id, fan_id, message_id)
+                return
+            _desc_status = "failed"
+            try:
+                desc_out = await describe_inbound_message(
+                    account_id, int(message_id), describe_seed
+                )
+                _desc_status = "confirmed" if desc_out is not None else "cancelled"
+            finally:
+                await asyncio.shield(_er.complete_effect(_img_rid, status=_desc_status))
 
         if send_img:
             # The pic lane runs, so IT owns the hand-off — its `finally` calls

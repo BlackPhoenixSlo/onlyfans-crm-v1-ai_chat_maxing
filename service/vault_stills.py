@@ -42,8 +42,11 @@ send lane down with it.
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+import io
 import logging
 import os
+import threading
 import weakref
 from datetime import datetime
 from pathlib import Path
@@ -51,6 +54,7 @@ from typing import Any, Callable, NamedTuple
 
 from fastapi import HTTPException
 from fastapi.responses import FileResponse, Response
+from PIL import Image, ImageOps
 
 import automation_executor as ax  # _make_client seam (same one automations use)
 import vault_mirror  # the OF-media → mirror-row mapping, shared with the sweep
@@ -180,26 +184,24 @@ def fetch_bytes_sync(client: Any, url: str) -> bytes | None:
     return None
 
 
-def write(p: Path, data: bytes) -> None:
+def write(p: Path, data: bytes) -> bool:
     """Persist a fetched still. Best-effort — a full disk must not break the
     response we already have in hand.
 
-    Written to a sibling temp file and RENAMED into place, because a disk hit
-    short-circuits every validation below: a partial file (full disk, killed
-    container, two writers racing the same media) would otherwise be cached as
-    that media's picture permanently, and the bytes it truncated are the only
-    copy that outlives OF's signature. `os.replace` is atomic within a
-    filesystem, so a reader sees the whole file or no file."""
-    tmp = p.with_name(f".{p.name}.{os.getpid()}.part")
+    Written to a sibling temp file (pid + tid so concurrent threads never race)
+    and RENAMED into place atomically."""
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.{threading.get_ident()}.part")
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_bytes(data)
         os.replace(tmp, p)
+        return True
     except Exception:  # noqa: BLE001
         try:
             tmp.unlink(missing_ok=True)
         except Exception:  # noqa: BLE001
             pass
+        return False
 
 
 class _Resolved(NamedTuple):
@@ -402,12 +404,157 @@ async def bytes_for(account_id: str, media_id: int, path: Path, pick: Pick) -> S
         return Still(data, "ok")
 
 
-async def serve(account_id: str, media_id: int, path: Path, pick: Pick) -> Response:
+_THUMB_BUCKETS = (72, 128, 192, 256, 320, 384, 512, 640, 768, 1024, 1536)
+_RESIZE_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="img-resize")
+_RESIZED_CACHE_MAX_FILES = int(os.environ.get("THUMB_CACHE_MAX_FILES", "2000"))
+_ALPHA_BG = (18, 18, 20, 255)
+
+
+def snap_width(w: int) -> int:
+    for b in _THUMB_BUCKETS:
+        if w <= b:
+            return b
+    return _THUMB_BUCKETS[-1]
+
+
+def touch_file(p: Path) -> None:
+    try:
+        os.utime(p, None)
+    except OSError:
+        pass
+
+
+def evict_resized_thumbs(directory: Path, max_files: int = _RESIZED_CACHE_MAX_FILES) -> int:
+    """Evict oldest _w* resized thumbnails when directory exceeds max_files."""
+    try:
+        entries = [
+            (f, f.stat().st_mtime)
+            for f in directory.iterdir()
+            if f.is_file() and "_w" in f.stem
+        ]
+    except OSError:
+        return 0
+    if len(entries) <= max_files:
+        return 0
+    entries.sort(key=lambda item: item[1])
+    evicted = 0
+    for f, _ in entries[: len(entries) - max_files]:
+        try:
+            f.unlink(missing_ok=True)
+            evicted += 1
+        except OSError:
+            pass
+    return evicted
+
+
+def resize_jpeg_bytes(data: bytes, target_dim: int, *, fit: str = "contain") -> bytes:
+    """Resize an image without upscaling or breaking animated GIFs.
+
+    fit="contain": bounds max(w, h) <= target_dim (object-contain boxes).
+    fit="cover": bounds min(w, h) == target_dim (object-cover square tiles)
+    with a 2x cap on the long side so extreme panoramas stay bounded.
+    """
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            if getattr(im, "is_animated", False):
+                return data
+            im.draft("RGB", (target_dim * 2, target_dim * 2))
+            if im.width * im.height > 16_000_000:
+                return data
+            im = ImageOps.exif_transpose(im)
+            w, h = im.width, im.height
+            if fit == "cover":
+                short = min(w, h)
+                if short <= target_dim:
+                    return data
+                scale = target_dim / short
+                nw = max(1, round(w * scale))
+                nh = max(1, round(h * scale))
+                max_long = target_dim * 2
+                if max(nw, nh) > max_long:
+                    clamp = max_long / max(nw, nh)
+                    nw = max(1, round(nw * clamp))
+                    nh = max(1, round(nh * clamp))
+                resized = im.resize((nw, nh), Image.Resampling.LANCZOS)
+            else:
+                if max(w, h) <= target_dim:
+                    return data
+                resized = im.copy()
+                resized.thumbnail((target_dim, target_dim), Image.Resampling.LANCZOS)
+
+            if resized.mode in ("RGBA", "LA") or (
+                resized.mode == "P" and "transparency" in resized.info
+            ):
+                rgba = resized.convert("RGBA")
+                bg = Image.new("RGBA", rgba.size, _ALPHA_BG)
+                resized = Image.alpha_composite(bg, rgba).convert("RGB")
+            elif resized.mode != "RGB":
+                resized = resized.convert("RGB")
+
+            buf = io.BytesIO()
+            resized.save(buf, format="JPEG", quality=84, optimize=True)
+            return buf.getvalue()
+    except Exception:
+        return data
+
+
+def _resize_and_cache(
+    src_path: Path, dst_path: Path, target_dim: int, fit: str
+) -> tuple[Path | None, bytes | None]:
+    if dst_path.is_file():
+        touch_file(dst_path)
+        return dst_path, None
+    raw = src_path.read_bytes()
+    out = resize_jpeg_bytes(raw, target_dim, fit=fit)
+    if out is raw:
+        return src_path, None
+    if write(dst_path, out):
+        evict_resized_thumbs(dst_path.parent)
+        return dst_path, None
+    return None, out
+
+
+async def serve(
+    account_id: str,
+    media_id: int,
+    path: Path,
+    pick: Pick,
+    *,
+    max_dim: int | None = None,
+    fit: str = "contain",
+) -> Response:
     """The HTTP adapter over `bytes_for` — every render endpoint's whole body.
 
     Raises 404 for a media we can't render: `media_gone` (OF has deleted it —
     cheap and permanent after the first time), `no_variant` (OF offers nothing
     this store can show) or `fetch_failed` (transient; retrying is fine)."""
+    if max_dim is not None:
+        bucket = snap_width(max_dim)
+        fit_tag = "_c" if fit == "cover" else ""
+        resized_path = path.with_name(f"{path.stem}_w{bucket}{fit_tag}{path.suffix}")
+        if resized_path.is_file():
+            touch_file(resized_path)
+            return FileResponse(resized_path, media_type="image/jpeg", headers=_HEADERS)
+        if not path.is_file():
+            still = await bytes_for(account_id, media_id, path, pick)
+            if still.data is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail="media_gone" if still.reason == "gone" else still.reason)
+            if not path.is_file():
+                loop = asyncio.get_running_loop()
+                out = await loop.run_in_executor(
+                    _RESIZE_POOL, lambda: resize_jpeg_bytes(still.data, bucket, fit=fit)
+                )
+                return Response(content=out, media_type="image/jpeg", headers=_HEADERS)
+        loop = asyncio.get_running_loop()
+        served_path, mem_bytes = await loop.run_in_executor(
+            _RESIZE_POOL, _resize_and_cache, path, resized_path, bucket, fit
+        )
+        if served_path is not None:
+            return FileResponse(served_path, media_type="image/jpeg", headers=_HEADERS)
+        return Response(content=mem_bytes or b"", media_type="image/jpeg", headers=_HEADERS)
+
     # Ahead of `bytes_for`'s own disk read so a warm tile streams from disk
     # instead of being loaded into memory — a folder pane paints 500 of these.
     if path.is_file():
@@ -427,7 +574,7 @@ def dir_stats(d: Path) -> dict[str, int]:
     total = 0
     try:
         for f in d.iterdir():
-            if f.is_file():
+            if f.is_file() and "_w" not in f.stem:
                 n += 1
                 try:
                     total += f.stat().st_size

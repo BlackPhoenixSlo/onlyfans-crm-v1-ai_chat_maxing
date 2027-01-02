@@ -215,6 +215,7 @@ class FanslyClient:
         json_body: Any = None,
         signed: bool = True,
         base: str | None = None,
+        allow_redirects: bool | None = None,
     ) -> Any:
         url = f"{base or API_BASE}{path}"
         api_path = f"/api/v1{path}"          # what the digest is computed over
@@ -225,14 +226,38 @@ class FanslyClient:
                 print(f"[dry-run] body: {json.dumps(json_body)}")
             return None
 
-        response = self.http.request(
-            method,
-            url,
-            params={**NGSW_PARAMS, **(params or {})},
-            json=json_body,
-            headers=self._headers(api_path, signed=signed, body=json_body is not None),
-            timeout=self.timeout,
-        )
+        try:
+            headers = self._headers(api_path, signed=signed, body=json_body is not None)
+        except Exception as exc:
+            try:
+                setattr(exc, "_of_pre_dispatch", True)
+            except Exception:
+                pass
+            raise
+
+        req_kwargs: dict[str, Any] = {
+            "params": {**NGSW_PARAMS, **(params or {})},
+            "json": json_body,
+            "headers": headers,
+            "timeout": self.timeout,
+        }
+        if allow_redirects is not None:
+            req_kwargs["allow_redirects"] = allow_redirects
+
+        try:
+            response = self.http.request(method, url, **req_kwargs)
+        except Exception as exc:
+            try:
+                import requests as _req
+                if (
+                    isinstance(exc, (_req.exceptions.ProxyError, _req.exceptions.ConnectTimeout))
+                    and getattr(exc, "response", None) is None
+                    and allow_redirects is False
+                ):
+                    setattr(exc, "_of_pre_dispatch", True)
+            except Exception:
+                pass
+            raise
 
         try:
             payload = response.json()
@@ -243,11 +268,22 @@ class FanslyClient:
                 response,
             ) from None
 
-        if not payload.get("success"):
-            error = payload.get("error") or {}
+        if not isinstance(payload, dict):
             raise FanslyAPIError(
-                f"{method} {path} -> {response.status_code} "
-                f"code={error.get('code')} {error.get('details')!r}",
+                f"{method} {path} -> {response.status_code}, unexpected JSON body: "
+                f"{response.text[:200]}",
+                response,
+            )
+
+        status_code = getattr(response, "status_code", 200)
+        if (isinstance(status_code, int) and not (200 <= status_code < 300)) or not payload.get("success"):
+            raw_err = payload.get("error")
+            if isinstance(raw_err, dict):
+                detail = f"code={raw_err.get('code')} {raw_err.get('details')!r}"
+            else:
+                detail = repr(raw_err)
+            raise FanslyAPIError(
+                f"{method} {path} -> {status_code} {detail}",
                 response,
             )
 
@@ -408,7 +444,7 @@ class FanslyClient:
         # broadcast group's message to plain /message is the silent-wrong-path
         # failure to avoid, so the caller states the lane explicitly.
         path = "/message/broadcast" if broadcast else "/message"
-        return self._request("POST", path, json_body=body)
+        return self._request("POST", path, json_body=body, allow_redirects=False)
 
     def message_account(self, account_id: str, text: str) -> dict:
         """The whole browser sequence: find-or-create the thread, signal

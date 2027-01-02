@@ -20,13 +20,14 @@
  * same behaviour as the picker. Photos just render.
  */
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { isDrmOnlyVideo, progressiveVideoSrc } from "@/components/chat/VaultPicker";
 import ImageLightbox from "@/components/vault/ImageLightbox";
+import { useAutoPauseVideo } from "@/hooks/useAutoPauseVideo";
 import { useStillLadder } from "@/hooks/useStillLadder";
 import { mirrorFullSrc } from "@/hooks/useVaultCache";
-import { proxyImage } from "@/lib/mediaUrl";
+import { buildThumbSrcSet, proxyImage } from "@/lib/mediaUrl";
 import { type VaultMedia } from "@/lib/relay";
 
 /** A voice note in the details drawer: the player, and nothing else.
@@ -60,10 +61,12 @@ export default function VaultPreviewMedia({
   media: m,
   accountId,
   onExpand,
+  occluded = false,
 }: {
   media: VaultMedia;
   accountId: string;
   onExpand: () => void;
+  occluded?: boolean;
 }) {
   const isVideo = m.type === "video";
   const rawSrc = isVideo ? progressiveVideoSrc(m) : null;
@@ -71,6 +74,8 @@ export default function VaultPreviewMedia({
   const playable = isVideo && !!rawSrc && !drmOnly;
   const idNum = Number(m.id);
   const [zoom, setZoom] = useState(false);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  useAutoPauseVideo(videoRef, { occluded });
 
   // A PHOTO shows the FULL FRAME from the permanent cache — not `_thumb`, which
   // is a 300x300 centre-crop that lops the top and bottom off a 3:4 portrait and
@@ -109,10 +114,12 @@ export default function VaultPreviewMedia({
     <div className="relative w-full rounded-lg overflow-hidden bg-black">
       {playable ? (
         <video
+          ref={videoRef}
           src={proxyImage(rawSrc, accountId)}
           // `still.src` and not the first rung: a poster url that has already
           // 404'd is a dead attribute the browser retries on every render.
           poster={still.src || undefined}
+          preload="metadata"
           controls
           loop
           playsInline
@@ -124,6 +131,8 @@ export default function VaultPreviewMedia({
             // eslint-disable-next-line @next/next/no-img-element
             <img
               src={still.src}
+              srcSet={!isVideo ? buildThumbSrcSet(still.src, [384, 512, 768, 1024, 1536], "contain") : undefined}
+              sizes={!isVideo ? "(min-width: 768px) 430px, 100vw" : undefined}
               alt=""
               aria-hidden={isVideo}
               onError={still.onError}

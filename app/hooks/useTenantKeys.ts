@@ -16,6 +16,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { relay } from "@/lib/relay";
+import { identityGuard } from "@/lib/rqPersistSync";
 
 export interface TenantKeyStatus {
   set: boolean;
@@ -58,6 +59,9 @@ export function useSaveTenantKeys() {
   return useMutation({
     mutationFn: (values: Record<string, string>) =>
       relay.put<TenantKeysResp>("/admin/my-llm-keys", values),
-    onSuccess: (data) => qc.setQueryData(["my-llm-keys"], data),
+    onMutate: identityGuard,
+    onSuccess: (data, _values, sameLogin) => {
+      if (sameLogin()) qc.setQueryData(["my-llm-keys"], data);
+    },
   });
 }

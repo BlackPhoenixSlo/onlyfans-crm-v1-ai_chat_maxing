@@ -25,16 +25,21 @@ import logging
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, or_, select, text
 
 from db.engine import get_session
 from db.models import Employee, Fan, Message, Transaction
-from stats import _parse_date
+from stats import _TRACKED_STATUSES, _parse_date
 from auth import assert_employee_filter_owned, clamp_account_filter
 
 
 log = logging.getLogger("of-relay.transactions")
 router = APIRouter()
+
+# Literal SQL predicate matching partial index `ix_tx_tips_status_occurred`
+# (`WHERE kind IN ('tip', 'tip_post', 'tip_stream')`): SQLite cannot match a
+# partial index against bound `?` IN-list parameters.
+_TIP_KINDS_PRED = text("transactions.kind IN ('tip', 'tip_post', 'tip_stream')")
 
 
 # ── /admin/tips-list ────────────────────────────────────────────────
@@ -115,8 +120,8 @@ async def tips_list(
                     Fan.fan_id == Transaction.fan_id,
                 ),
             )
-            .where(Transaction.kind.in_(("tip", "tip_post", "tip_stream")))
-            .where(Transaction.status == "cleared")
+            .where(_TIP_KINDS_PRED)
+            .where(Transaction.status.in_(_TRACKED_STATUSES))
         )
         if start:
             q = q.where(Transaction.occurred_at >= start)
@@ -240,8 +245,8 @@ async def top_tippers(
                 func.count().label("tip_count"),
                 func.max(Transaction.occurred_at).label("last_tip_at"),
             )
-            .where(Transaction.kind.in_(("tip", "tip_post", "tip_stream")))
-            .where(Transaction.status == "cleared")
+            .where(_TIP_KINDS_PRED)
+            .where(Transaction.status.in_(_TRACKED_STATUSES))
             .where(Transaction.fan_id.is_not(None))
         )
         if start:

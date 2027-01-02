@@ -43,8 +43,26 @@ const LABELS: Record<string, string> = {
   // sell turns separately from the chat turns.
   ai_chatter: "AI Chatter",
   ai_upseller: "AI Upseller",
+  script_writer: "Script Chatter: writing replies",
+  script_jev_turn: "Script Chatter: reading messages",
+  script_jev_photo: "Script Chatter: checking fan photos",
+  script_jev_outbound: "Script Chatter: checking replies",
+  jev_ask: "AI Chatter: reading messages",
+  ai_chatter_post_purchase: "AI Chatter: after a purchase",
+  sale_line: "Sale message text",
+  ppv_caption_1to1: "Paid message text",
+  pins_judge: "AI Chatter: choosing what to remember",
+  gather_close_answer: "Content search: answering the fan",
+  content_resolver_contract: "Content search: understanding the request",
+  content_resolver_match: "Content search: finding a match",
+  content_resolver_nearest: "Content search: finding the closest match",
+  content_resolver_verify: "Content search: checking the match",
+  content_resolver_hook: "Content search: reading the chat",
+  content_resolver_action: "Content search: describing the content",
 };
-const label = (k: string): string => LABELS[k] ?? k;
+const TEST_FAN = "sandbox:"; // spend of the owner's test chat, mirrored by the relay
+const label = (k: string): string =>
+  k.startsWith(TEST_FAN) ? `Test fan: ${label(k.slice(TEST_FAN.length))}` : (LABELS[k] ?? k);
 
 type SortKey = "automation" | "messages_sent" | "revenue_cents" | "llm_calls" | "cost_millicents";
 type SortDir = "asc" | "desc";

@@ -66,6 +66,7 @@ FAIL_NOTE = (
 # happened" gets answered.
 _CONFIG_FLAGS: tuple[tuple[str, str], ...] = (
     ("ai_chatter", "ai_chatter_config_json"),
+    ("script_chatter", "script_chatter_config_json"),
     ("auto_convo", "autoreply_config_json"),
     ("reply_instant", "webhook_config_json"),
     ("vault_ai", "vault_ai_config_json"),
@@ -169,8 +170,10 @@ async def _fetch_state(account_id: str) -> list[tuple[str, str]]:
     documented footgun). Rule rows reuse `automation_rules_api._serialize`
     verbatim — same dict the rules editor renders, no new SQL.
     """
+    import auth  # deferred: read current request principal if any
     import automation_rules_api  # deferred: pulls the automation plugin loader
 
+    allowed_ids = auth._actor_account_ids()
     async with get_session() as s:
         health = await s.get(AccountHealth, account_id)
         # The kinds that are actually FAILING, which no other line here carries:
@@ -193,7 +196,14 @@ async def _fetch_state(account_id: str) -> list[tuple[str, str]]:
             .where(AutomationRule.account_id == account_id)
             .order_by(AutomationRule.kind, AutomationRule.id)
         )).scalars().all()
-        rows = [await automation_rules_api._serialize(s, r) for r in rules]
+        visible_rules = [
+            r for r in rules
+            if await automation_rules_api._rule_visible_to_caller(s, r, allowed_ids)
+        ]
+        rows = [
+            await automation_rules_api._serialize(s, r, allowed_ids=allowed_ids)
+            for r in visible_rules
+        ]
         cfg = await s.get(AccountAiConfig, account_id)
 
     if health is not None and health.session_dead_at is not None:
@@ -266,6 +276,12 @@ async def _fetch_state(account_id: str) -> list[tuple[str, str]]:
             enabled = False
         line = f"{label} (config): enabled={'true' if enabled else 'false'}"
         body.append((line, line))
+    if cfg is not None and getattr(cfg, "reply_owner", None):
+        owner_line = (
+            f"reply_owner: {cfg.reply_owner} "
+            f"(epoch={int(getattr(cfg, 'reply_epoch', 0) or 0)})"
+        )
+        body.append((owner_line, owner_line))
     return [(paused, paused)] + body
 
 

@@ -31,8 +31,10 @@ import {
 import { useScope } from "@/contexts/ScopeContext";
 import { relay, type OFChatItem, type OFChatsResp, type OFUserMini } from "@/lib/relay";
 import { compareFanIds, fanIdFromParam, type FanId } from "@/lib/fanId";
+import { capAccountRows, type ChatsPage } from "@/lib/chatPages";
+import { identityGuard } from "@/lib/rqPersistSync";
 import { perfDelivered, perfError, perfLog, perfOpId, perfPaintPending } from "@/lib/perfLog";
-import { isSlimOFUser } from "./useOFUser";
+import { mergeSlimOFUser } from "./useOFUser";
 import { useActiveAccounts } from "./useAccounts";
 import { useAllModelsInclude } from "./useAllModelsInclude";
 
@@ -95,6 +97,7 @@ async function enrichWithUsers(
   chats: OFChatItem[],
   accountId: string,
   qc: QueryClient,
+  sameLogin: () => boolean,
 ): Promise<OFChatItem[]> {
   if (chats.length === 0) return chats;
   const ids = Array.from(new Set(chats.map((c) => c.withUser.id))).filter(Boolean);
@@ -125,6 +128,7 @@ async function enrichWithUsers(
         customNickname: string | null;
       }>;
     }>(`/admin/fans/${accountId}/by-ids?${qs.toString()}`);
+    if (!sameLogin()) return chats;
     for (const [k, f] of Object.entries(local.fans || {})) {
       // The KEY as sent, not `Number(k)`. Truncating it here keyed the map by
       // a rounded snowflake while `byId.has(...)` below looks it up with the
@@ -143,20 +147,9 @@ async function enrichWithUsers(
         customNickname: f.customNickname ?? null,
       };
       byId.set(nid, profile);
-      qc.setQueryData<Record<string, unknown> | undefined>(
+      qc.setQueryData<OFUserMini>(
         ["of-user", accountId, nid],
-        (prev) => ({
-          ...(prev ?? {}),
-          id: nid,
-          name: profile.name,
-          username: profile.username,
-          avatar: profile.avatar,
-          customNickname:
-            profile.customNickname
-            ?? (prev as { customNickname?: string | null } | undefined)?.customNickname
-            ?? null,
-          ...(prev && !isSlimOFUser(prev) ? {} : { _slim: true }),
-        }),
+        (prev) => mergeSlimOFUser(prev, profile),
       );
     }
   } catch (err) {
@@ -179,6 +172,7 @@ async function enrichWithUsers(
           `/api/of/v2/users/list?${qs.toString()}`,
           { accountId, priority: "background" },
         );
+        if (!sameLogin()) return;
         for (const [k, u] of Object.entries(resp || {})) {
           const nid = fanIdFromParam(k);
           if (nid == null) continue;
@@ -194,21 +188,16 @@ async function enrichWithUsers(
             notice: u.notice ?? null,
           };
           byId.set(nid, profile);
-          qc.setQueryData<Record<string, unknown> | undefined>(
+          qc.setQueryData<OFUserMini>(
             ["of-user", accountId, nid],
-            (prev) => ({
-              ...(prev ?? {}),
+            (prev) => mergeSlimOFUser(prev, {
               id: nid,
               name: u.name,
               username: u.username,
               avatar: profile.avatar,
-              customNickname:
-                profile.customNickname
-                ?? (prev as { customNickname?: string | null } | undefined)?.customNickname
-                ?? null,
+              customNickname: profile.customNickname,
               displayName: profile.displayName,
               notice: profile.notice,
-              ...(prev && !isSlimOFUser(prev) ? {} : { _slim: true }),
             }),
           );
         }
@@ -222,7 +211,7 @@ async function enrichWithUsers(
     // the rest awaited sequentially so we never pile more than one
     // background /users/list onto the relay's per-account lane at a time.
     await fetchChunk(chunks[0]);
-    for (let i = 1; i < chunks.length; i++) {
+    for (let i = 1; i < chunks.length && sameLogin(); i++) {
       // eslint-disable-next-line no-await-in-loop
       await fetchChunk(chunks[i]);
     }
@@ -249,9 +238,10 @@ function compareChats(a: OFChatItem, b: OFChatItem): number {
   return compareFanIds(b.withUser?.id, a.withUser?.id);
 }
 
-interface ChatsPage {
-  rows: OFChatItem[];
-  hasMore: boolean;
+interface FetchedPage {
+  page: ChatsPage;
+  /** Unified fan-out accounts whose fetch failed (their rows are missing). */
+  failedAccountIds: string[];
 }
 
 /** Paint-attribution key for one list view. Exported so ChatList and
@@ -290,7 +280,7 @@ async function fetchPage(
     refresh?: boolean;
     priority?: "user" | "background";
   } = {},
-): Promise<ChatsPage> {
+): Promise<FetchedPage> {
   const qs = new URLSearchParams();
   qs.set("limit", String(limit));
   qs.set("offset", String(offset));
@@ -319,6 +309,7 @@ async function fetchPage(
     perfPaintPending(listPaintKey(scope, filter, listId, query), opId);
   }
 
+  const sameLogin = identityGuard();
   if (scope.kind === "model") {
     try {
       const resp = await relay.get<OFChatsResp>(
@@ -330,8 +321,8 @@ async function fetchPage(
       // Enrichment writes per-fan profiles to the ["of-user", aid, fid] cache;
       // the row component observes that cache and picks up names + nicknames
       // as soon as /users/list lands. Don't await — that would slow cold paint.
-      void enrichWithUsers(raw, scope.accountId, qc).catch(() => {});
-      return { rows: raw.sort(compareChats), hasMore: !!resp.hasMore };
+      void enrichWithUsers(raw, scope.accountId, qc, sameLogin).catch(() => {});
+      return { page: { rows: raw.sort(compareChats), hasMore: !!resp.hasMore }, failedAccountIds: [] };
     } catch (err) {
       perfError(opId, "chat.list", { message: (err as Error)?.message });
       throw err;
@@ -348,25 +339,30 @@ async function fetchPage(
         path, { accountId: acc.id, priority }, undefined, { refresh },
       );
       const raw = normalizeChats(r, acc.id);
-      void enrichWithUsers(raw, acc.id, qc).catch(() => {});
+      void enrichWithUsers(raw, acc.id, qc, sameLogin).catch(() => {});
       return { raw, hasMore: !!r.hasMore };
     }),
   );
   const merged: OFChatItem[] = [];
   let anyMore = false;
-  let failed = 0;
-  for (const r of results) {
+  const failedAccountIds: string[] = [];
+  results.forEach((r, i) => {
     if (r.status === "fulfilled") {
       merged.push(...r.value.raw);
       if (r.value.hasMore) anyMore = true;
     } else {
-      failed += 1;
+      failedAccountIds.push(String(accounts[i].id));
     }
-  }
+  });
+  const failed = failedAccountIds.length;
   perfDelivered(opId, "chat.list", {
     count: merged.length, hasMore: anyMore, accountCount: accounts.length, failed,
   });
-  return { rows: merged.sort(compareChats), hasMore: anyMore };
+  // Every account failing is an outage, not an empty inbox.
+  if (failed > 0 && failed === accounts.length) {
+    throw (results[0] as PromiseRejectedResult).reason;
+  }
+  return { page: { rows: merged.sort(compareChats), hasMore: anyMore }, failedAccountIds };
 }
 
 /**
@@ -388,11 +384,11 @@ export function prefetchModelChatList(
   return qc.prefetchInfiniteQuery({
     queryKey: ["chats", "model", accountId, null, null, null, limit] as const,
     initialPageParam: 0,
-    queryFn: ({ pageParam }) =>
-      fetchPage(
+    queryFn: async ({ pageParam }) =>
+      (await fetchPage(
         scope, [], (pageParam as number) ?? 0, null, null, null, limit, qc,
         { priority: "background" },
-      ),
+      )).page,
     // MUST mirror useChatList's infinite-query config: this prefetch shares the
     // SAME query key as the live list, so an options mismatch (a missing
     // getNextPageParam) corrupts that query and the list fails to load with
@@ -430,10 +426,10 @@ export function prefetchModelChatList(
  *     it still rewrites all pages from SSE, so deep rows keep moving without
  *     this poll.
  *
- * **Known, bounded gap.** A row displaced OFF the fresh head page (something
- * below it got a new message) now sits at an offset the stale page 1 predates,
- * so it is invisible until the next `loadMore`, SSE bump, or Refresh. That is
- * precisely why `refresh()` stays a FULL re-walk: it is the user's recovery path.
+ * **Rows displaced OFF the fresh head page** (something below them got a new
+ * message) sit at an offset the stale page 1 predates, so on an unfiltered list
+ * with deeper pages they are carried over, under the realtime rows' cap. A chat
+ * hidden elsewhere can linger that way until `refresh()`, a FULL re-walk.
  *
  * **The poll is silent.** Splicing via `setQueryData` never flips the query's
  * `fetchStatus`, and ChatList drives the Refresh button's spinner + disabled
@@ -455,7 +451,7 @@ export function triggerChatHeadCatchUp(): void {
 function useHeadPagePoll(args: {
   enabled: boolean;
   queryKey: QueryKey;
-  fetchHead: () => Promise<ChatsPage>;
+  fetchHead: () => Promise<FetchedPage>;
 }) {
   const qc = useQueryClient();
   const latest = useRef(args);
@@ -471,6 +467,7 @@ function useHeadPagePoll(args: {
     if (!enabled) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let cancelled = false;
+    let latestTick = 0;
 
     const tick = async () => {
       const { queryKey: key, fetchHead } = latest.current;
@@ -487,15 +484,44 @@ function useHeadPagePoll(args: {
         void qc.refetchQueries({ queryKey: key, exact: true });
         return;
       }
+      const seq = ++latestTick;
+      const sameLogin = identityGuard();
       try {
-        const head = await fetchHead();
-        if (cancelled) return;
+        const { page: head, failedAccountIds } = await fetchHead();
+        // A newer tick (catch-up vs scheduled) started meanwhile: its head wins.
+        if (cancelled || seq !== latestTick || !sameLogin()) return;
         qc.setQueryData<InfiniteData<ChatsPage>>(key, (prev) => {
           // `prev` is whatever the cache holds NOW, which is not necessarily
           // what we checked before the await: the entry can have been reset or
           // collected meanwhile, and one page is not a list to splice into.
           if (!prev?.pages?.length) return prev;
-          return { ...prev, pages: [head, ...prev.pages.slice(1)] };
+          const failed = new Set(failedAccountIds);
+          const deeper = prev.pages.slice(1);
+          // With deeper pages loaded, a row pushed off the head sits at an offset
+          // nobody asks for again, so it stays. A filtered list cannot tell that
+          // from a row that left the filter; one page simply loads more.
+          const [, , , filter, listId, query, limit] = key;
+          const keepPushedOff = deeper.length > 0 && filter == null && listId == null && query == null;
+          const rowKey = (r: OFChatItem) => `${r.__accountId ?? ""}:${String(r.withUser.id)}`;
+          const shown = new Set(
+            keepPushedOff ? [head, ...deeper].flatMap((p) => p.rows.map(rowKey)) : [],
+          );
+          const kept = prev.pages[0].rows.filter((r) =>
+            failed.has(String(r.__accountId ?? "")) || (keepPushedOff && !shown.has(rowKey(r))));
+          if (kept.length === 0) return { ...prev, pages: [head, ...deeper] };
+          let pages: ChatsPage[] = [
+            {
+              rows: [...head.rows, ...kept].sort(compareChats),
+              hasMore: head.hasMore || prev.pages[0].hasMore,
+            },
+            ...deeper,
+          ];
+          if (keepPushedOff) {
+            for (const aid of new Set(kept.map((r) => String(r.__accountId ?? "")))) {
+              pages = capAccountRows(pages, aid, Number(limit));
+            }
+          }
+          return { ...prev, pages };
         });
       } catch {
         // A poll the user never asked for must not paint the list red: the
@@ -581,7 +607,7 @@ export function useChatList(params: ChatListParams = {}) {
     initialPageParam: 0,
     getNextPageParam: (lastPage, allPages) =>
       lastPage.hasMore ? allPages.length * limit : undefined,
-    queryFn: ({ pageParam }) => {
+    queryFn: async ({ pageParam }) => {
       // Bypass is scoped to PAGE 0 of the refetch triggered by refresh() (the
       // flag lives until the refetch settles; queryFn no longer clears it on
       // first consumption). Page 0 forced-fresh rewarms the shared server
@@ -593,10 +619,10 @@ export function useChatList(params: ChatListParams = {}) {
       // assemble turned one deep-scrolled unified Refresh into an OF storm.
       const offset = (pageParam as number) ?? 0;
       const bypass = refreshOnceRef.current && offset === 0;
-      return fetchPage(
+      return (await fetchPage(
         scope, accounts, offset, filter, listId, query, limit, qc,
         { refresh: bypass },
-      );
+      )).page;
     },
     staleTime: 30_000,
     // NO refetchInterval — it would re-walk every loaded page. The background

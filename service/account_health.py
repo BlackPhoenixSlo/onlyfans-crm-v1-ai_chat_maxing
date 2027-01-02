@@ -24,10 +24,13 @@ import it without a circular import (same reasoning as automation_registry.py).
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from sqlalchemy import select, update
+from sqlalchemy import case, func, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from db.engine import get_session
 from db.models import AccountHealth
@@ -49,8 +52,19 @@ def is_session_dead_error(exc: BaseException) -> str | None:
     they already have retry paths of their own."""
     from of_client import OFAPIError  # lazy — keep this module import-light
 
-    if isinstance(exc, OFAPIError) and "Wrong user" in str(exc):
-        return "wrong_user"
+    if isinstance(exc, OFAPIError):
+        if getattr(exc, "_of_pre_dispatch", False):
+            return None
+        resp = getattr(exc, "response", None)
+        status = getattr(resp, "status_code", None)
+        if status is None:
+            m = re.match(r"^\s*(?:HTTP\s+)?(\d{3})\b", str(exc), re.I)
+            if m:
+                status = int(m.group(1))
+        if status == 401 and "Wrong user" in str(exc):
+            return "unauthorized_401"
+        if status == 400 and "Wrong user" in str(exc):
+            return "wrong_user"
     if isinstance(exc, FileNotFoundError) and "no captured session" in str(exc):
         return "no_session"
     return None
@@ -66,28 +80,118 @@ async def is_session_dead(account_id: str) -> bool:
     return dead_at is not None
 
 
-async def mark_session_dead(account_id: str, reason: str) -> bool:
+async def mark_session_dead(
+    account_id: str, reason: str, *, session=None,
+) -> bool:
     """Flag the account's session as dead. Returns True only when this call
     NEWLY flagged it (was healthy before) so callers can log the transition
-    once instead of on every subsequent failure."""
+    once instead of on every subsequent failure. When `session` is given,
+    participates in the caller's open transaction without committing.
+
+    Uses atomic `INSERT ... ON CONFLICT DO NOTHING` followed by conditional
+    `UPDATE ... WHERE session_dead_at IS NULL` so concurrent first-time
+    failures never collide on the PK and strictly one caller observes `True`."""
     now = datetime.utcnow()
-    async with get_session() as s:
-        row = (await s.execute(
-            select(AccountHealth).where(AccountHealth.account_id == account_id)
-        )).scalar_one_or_none()
-        if row is None:
-            s.add(AccountHealth(
+
+    async def _apply(s) -> bool:
+        bind = s.get_bind()
+        is_pg = bind is not None and bind.dialect.name == "postgresql"
+        ins = pg_insert if is_pg else sqlite_insert
+        for _ in range(2):
+            ins_res = await s.execute(
+                ins(AccountHealth)
+                .values(
+                    account_id=account_id,
+                    session_dead_at=now,
+                    session_dead_reason=reason,
+                    last_probe_at=None,
+                )
+                .on_conflict_do_nothing(index_elements=[AccountHealth.account_id])
+            )
+            if (ins_res.rowcount or 0) > 0:
+                return True
+            flip_res = await s.execute(
+                update(AccountHealth)
+                .where(
+                    AccountHealth.account_id == account_id,
+                    AccountHealth.session_dead_at.is_(None),
+                )
+                .values(
+                    session_dead_at=now,
+                    session_dead_reason=reason,
+                    last_probe_at=None,
+                )
+            )
+            if (flip_res.rowcount or 0) > 0:
+                return True
+            upd_res = await s.execute(
+                update(AccountHealth)
+                .where(
+                    AccountHealth.account_id == account_id,
+                    AccountHealth.session_dead_at.isnot(None),
+                    AccountHealth.session_dead_reason.is_distinct_from(reason),
+                )
+                .values(session_dead_reason=reason)
+            )
+            if (upd_res.rowcount or 0) > 0:
+                return False
+            exists_dead = (await s.execute(
+                select(AccountHealth.session_dead_at)
+                .where(AccountHealth.account_id == account_id)
+            )).scalar_one_or_none()
+            if exists_dead is not None:
+                return False
+        # Defensive fallback if a concurrent clear+delete happened twice
+        await s.execute(
+            ins(AccountHealth)
+            .values(
                 account_id=account_id,
                 session_dead_at=now,
                 session_dead_reason=reason,
-            ))
-            return True
-        newly = row.session_dead_at is None
-        if newly:
-            row.session_dead_at = now
-            row.last_probe_at = None
-        row.session_dead_reason = reason
-    return newly
+                last_probe_at=None,
+            )
+            .on_conflict_do_update(
+                index_elements=[AccountHealth.account_id],
+                set_={
+                    "session_dead_at": func.coalesce(AccountHealth.session_dead_at, now),
+                    "last_probe_at": case(
+                        (AccountHealth.session_dead_at.is_(None), None),
+                        else_=AccountHealth.last_probe_at,
+                    ),
+                    "session_dead_reason": reason,
+                },
+            )
+        )
+        return False
+
+    if session is not None:
+        return await _apply(session)
+    # Read-only fast path in its own session so an already-dead account takes
+    # no write lock, and the write path below starts directly with a write stmt.
+    async with get_session() as s:
+        existing = (await s.execute(
+            select(AccountHealth.session_dead_at, AccountHealth.session_dead_reason)
+            .where(AccountHealth.account_id == account_id)
+        )).first()
+    if existing is not None and existing[0] is not None and existing[1] == reason:
+        return False
+    async with get_session() as s:
+        return await _apply(s)
+
+
+_REAL_MARK_SESSION_DEAD = mark_session_dead
+
+
+async def _mark_dead_in_tx(s, account_id: str, reason: str) -> bool:
+    """Persist dead-session state inside an existing transaction `s` while
+    remaining compatible with 2-arg test monkeypatches on `mark_session_dead`."""
+    fn = mark_session_dead
+    if fn is _REAL_MARK_SESSION_DEAD:
+        return await fn(account_id, reason, session=s)
+    try:
+        return await fn(account_id, reason, session=s)
+    except TypeError:
+        return await fn(account_id, reason)
 
 
 async def clear_session_dead(account_id: str) -> bool:

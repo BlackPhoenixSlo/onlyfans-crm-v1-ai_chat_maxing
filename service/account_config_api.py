@@ -30,6 +30,7 @@ from pydantic import BaseModel
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 import audience_include
+import of_list_ownership as _ownership
 import llm_client
 import media_cotag
 from auth import assert_account_owned
@@ -389,13 +390,13 @@ class _ConfigBody(BaseModel):
 
 
 class _AudiencePut(NamedTuple):
-    """The PUT's resolved audience branches: which keys were SENT (absent ==
-    unchanged, exactly like `voice`), the validated values, and the resulting
-    effective state used for the enable-flow decision."""
+    """The PUT's validated audience inputs before committing the mirror row
+    atomically alongside `AccountAiConfig`."""
     mode_sent: bool
     mode: str | None           # validated, only meaningful when mode_sent
     list_sent: bool
-    list_id: int | None        # FINAL local lists.id (prev when not sent)
+    of_list_id: int | None     # requested OF list id (None == clear)
+    list_name: str | None      # validated folder name when of_list_id is set
     auto_sent: bool
     auto: bool | None
     prev_mode: str
@@ -404,11 +405,9 @@ class _AudiencePut(NamedTuple):
 
 
 async def _audience_put_branches(cfg: dict, account_id: str) -> _AudiencePut:
-    """Validate the include-only audience keys of a brain PUT and find-or-create
-    the local mirror row. The picker sends the OF folder id; the server owns the
-    mirror (kind='automation_include'), and the stored column is the LOCAL
-    lists.id. Shadow is mandatory before enforce; direct-to-enforce takes an
-    explicit, logged override (the legal-fence case) — never a plain click."""
+    """Validate the include-only audience keys of a brain PUT without writing
+    any DB rows yet (mirror creation happens atomically inside the final
+    `put_account_config` transaction after all other fields pass validation)."""
     mode_raw = cfg.get("audience_mode")
     mode_sent = "audience_mode" in cfg and mode_raw not in (None, "")
     mode: str | None = None
@@ -419,11 +418,14 @@ async def _audience_put_branches(cfg: dict, account_id: str) -> _AudiencePut:
                 422, f"audience_mode {mode_raw!r} is not one of off/shadow/enforce")
     list_sent = "audience_of_list_id" in cfg
     of_list_id: int | None = None
-    if list_sent and cfg.get("audience_of_list_id") not in (None, "", 0):
-        try:
-            of_list_id = int(cfg.get("audience_of_list_id"))
-        except (TypeError, ValueError):
-            raise HTTPException(422, "audience_of_list_id must be an OF list id")
+    if list_sent:
+        raw_lid = cfg.get("audience_of_list_id")
+        if raw_lid is None or raw_lid == "" or (not isinstance(raw_lid, bool) and raw_lid == 0):
+            of_list_id = None
+        else:
+            of_list_id = _ownership._valid_pos_list_id(raw_lid)
+            if of_list_id is None:
+                raise HTTPException(422, "audience_of_list_id must be a positive OF list id")
     auto_sent = "audience_auto_add" in cfg
     auto = bool(cfg.get("audience_auto_add")) if auto_sent else None
 
@@ -442,37 +444,22 @@ async def _audience_put_branches(cfg: dict, account_id: str) -> _AudiencePut:
         log.warning("audience DIRECT-TO-ENFORCE override account=%s (no shadow week)",
                     account_id)
 
-    list_id = prev_list
-    if list_sent:
-        if of_list_id is None:
-            list_id = None
-        else:
-            name = _clean_text(cfg.get("audience_list_name"),
-                               "audience_list_name") or f"OF list {of_list_id}"
-            async with get_session() as s:
-                mirror = (await s.execute(
-                    select(ListModel).where(
-                        ListModel.account_id == str(account_id),
-                        ListModel.kind == audience_include.AUDIENCE_INCLUDE_KIND,
-                        ListModel.of_list_id == of_list_id,
-                    )
-                )).scalars().first()
-                if mirror is None:
-                    mirror = ListModel(
-                        account_id=str(account_id), of_list_id=of_list_id,
-                        name=name, kind=audience_include.AUDIENCE_INCLUDE_KIND,
-                        is_system=True)
-                    s.add(mirror)
-                    await s.flush()
-                elif name and mirror.name != name:
-                    mirror.name = name
-                list_id = int(mirror.id)
-    if final_mode != "off" and list_id is None:
+    list_name: str | None = None
+    if list_sent and of_list_id is not None:
+        raw_name_unstripped = cfg.get("audience_list_name")
+        if isinstance(raw_name_unstripped, str):
+            sys_name_err = _ownership.reserved_system_list_name_reason(raw_name_unstripped)
+            if sys_name_err is not None:
+                raise HTTPException(422, sys_name_err)
+        raw_list_name = _clean_text(raw_name_unstripped, "audience_list_name")
+        list_name = raw_list_name or f"OF list {of_list_id}"
+    has_final_list = (of_list_id is not None) if list_sent else (prev_list is not None)
+    if final_mode != "off" and not has_final_list:
         raise HTTPException(
             422, "audience_mode needs a folder — pick one (audience_of_list_id) "
                  "before leaving off")
-    return _AudiencePut(mode_sent, mode, list_sent, list_id, auto_sent, auto,
-                        prev_mode, prev_list, final_mode)
+    return _AudiencePut(mode_sent, mode, list_sent, of_list_id, list_name,
+                        auto_sent, auto, prev_mode, prev_list, final_mode)
 
 
 @router.put("/admin/account-config")
@@ -668,8 +655,6 @@ async def put_account_config(body: _ConfigBody = Body(...)) -> dict[str, Any]:
     # unchanged — see the branches above). NULL == off keeps the columns sparse.
     if aud.mode_sent:
         vals["audience_mode"] = None if aud.mode == "off" else aud.mode
-    if aud.list_sent:
-        vals["audience_list_id"] = aud.list_id
     if aud.auto_sent:
         vals["audience_auto_add"] = True if aud.auto else None
     # Cotag columns, same sent-only rule. NULL ≡ OFF keeps the checkbox column
@@ -679,8 +664,83 @@ async def put_account_config(body: _ConfigBody = Body(...)) -> dict[str, Any]:
     if cotag_user_sent:
         vals["cotag_username"] = cotag_username
     # nudge_config_json is intentionally absent → preserved on existing rows.
-    set_ = {k: v for k, v in vals.items() if k != "account_id"}
+    final_list_id = aud.prev_list
     async with get_session() as s:
+        if aud.list_sent:
+            if aud.of_list_id is None:
+                final_list_id = None
+            else:
+                await _ownership.lock_account_of_lists(s, str(body.account_id))
+                mirror = (await s.execute(
+                    select(ListModel).where(
+                        ListModel.account_id == str(body.account_id),
+                        ListModel.kind == audience_include.AUDIENCE_INCLUDE_KIND,
+                        ListModel.of_list_id == aud.of_list_id,
+                    ).order_by(ListModel.id).limit(1)
+                )).scalars().first()
+                conflict = await _ownership.of_list_ownership_conflict(
+                    s,
+                    str(body.account_id),
+                    aud.of_list_id,
+                    caller_kind=audience_include.AUDIENCE_INCLUDE_KIND,
+                    exclude_list_row_id=(int(mirror.id) if mirror is not None else None),
+                )
+                if conflict is not None:
+                    raise HTTPException(
+                        409, f"audience_of_list_id conflict: {conflict}",
+                    )
+                if aud.list_name:
+                    sl_name_err = await _ownership.smart_list_name_conflict(
+                        s, str(body.account_id), aud.list_name,
+                    )
+                    if sl_name_err is not None:
+                        raise HTTPException(
+                            409, f"audience_list_name conflict: {sl_name_err}",
+                        )
+                if mirror is None:
+                    mirror = ListModel(
+                        account_id=str(body.account_id),
+                        of_list_id=aud.of_list_id,
+                        name=aud.list_name or f"OF list {aud.of_list_id}",
+                        kind=audience_include.AUDIENCE_INCLUDE_KIND,
+                        is_system=True,
+                    )
+                    s.add(mirror)
+                    await s.flush()
+                    # Post-flush recheck (SQLite write lock held) catches races
+                    # with Smart List / Auto_Exclude / duplicate mirror creates.
+                    post_conflict = await _ownership.of_list_ownership_conflict(
+                        s,
+                        str(body.account_id),
+                        aud.of_list_id,
+                        caller_kind=audience_include.AUDIENCE_INCLUDE_KIND,
+                        exclude_list_row_id=int(mirror.id),
+                    )
+                    if post_conflict is not None:
+                        raise HTTPException(
+                            409, f"audience_of_list_id conflict: {post_conflict}",
+                        )
+                    if aud.list_name:
+                        post_name_err = await _ownership.smart_list_name_conflict(
+                            s, str(body.account_id), aud.list_name,
+                        )
+                        if post_name_err is not None:
+                            raise HTTPException(
+                                409, f"audience_list_name conflict: {post_name_err}",
+                            )
+                elif aud.list_name and mirror.name != aud.list_name:
+                    mirror.name = aud.list_name
+                    await s.flush()
+                    post_name_err = await _ownership.smart_list_name_conflict(
+                        s, str(body.account_id), aud.list_name,
+                    )
+                    if post_name_err is not None:
+                        raise HTTPException(
+                            409, f"audience_list_name conflict: {post_name_err}",
+                        )
+                final_list_id = int(mirror.id)
+            vals["audience_list_id"] = final_list_id
+        set_ = {k: v for k, v in vals.items() if k != "account_id"}
         await s.execute(
             sqlite_insert(AccountAiConfig)
             .values(**vals)
@@ -699,9 +759,9 @@ async def put_account_config(body: _ConfigBody = Body(...)) -> dict[str, Any]:
     # Enable flow: turning the audience on (or repointing the folder) find-or-
     # creates the audience_sync rule and enqueues an IMMEDIATE first sync — the
     # resolver keeps enforce sitting in shadow until that sync lands.
-    if aud.final_mode != "off" and aud.list_id is not None and (
+    if aud.final_mode != "off" and final_list_id is not None and (
             aud.prev_mode == "off"
-            or (aud.list_sent and aud.list_id != aud.prev_list)):
+            or (aud.list_sent and final_list_id != aud.prev_list)):
         await _ensure_audience_sync_rule(body.account_id)
 
     log.info("account_config_saved account=%s model=%s slots=%d imgs=%d",
@@ -814,8 +874,22 @@ async def audience_admit(body: _AudienceAdmitBody = Body(...)) -> dict[str, Any]
         cfg = await s.get(AccountAiConfig, body.account_id)
         list_id = getattr(cfg, "audience_list_id", None) if cfg else None
         row = await s.get(ListModel, int(list_id)) if list_id is not None else None
-    if row is None or row.account_id != str(body.account_id) or not row.of_list_id:
-        raise HTTPException(404, "no audience folder configured for this account")
+        if row is None or row.account_id != str(body.account_id) or not row.of_list_id:
+            raise HTTPException(404, "no audience folder configured for this account")
+        if row.kind != audience_include.AUDIENCE_INCLUDE_KIND:
+            raise HTTPException(
+                409,
+                f"audience folder conflict: configured row #{row.id} has kind {row.kind!r}",
+            )
+        conflict = await _ownership.of_list_ownership_conflict(
+            s,
+            str(body.account_id),
+            int(row.of_list_id),
+            caller_kind=audience_include.AUDIENCE_INCLUDE_KIND,
+            exclude_list_row_id=int(row.id),
+        )
+        if conflict is not None:
+            raise HTTPException(409, f"audience folder conflict: {conflict}")
     import asyncio as _asyncio
 
     import automation_executor as ax

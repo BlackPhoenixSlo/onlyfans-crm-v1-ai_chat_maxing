@@ -64,6 +64,7 @@ export function EditRuleJsonButton({
       </button>
       {open && rule && accountId && (
         <EditRuleJsonModal
+          key={rule.id}
           rule={rule}
           accountId={accountId}
           extraCount={rules.length - 1}

@@ -7,73 +7,15 @@
  * (max-h ~48 / max-w ~260).
  * On: previews are smaller (max-h ~32 / max-w ~160) so long chats with
  * lots of attached media stay scannable without all the scrolling.
- *
- * Same custom-event + storage-event pattern as useBlurMode so multiple
- * mounted bubbles re-render in sync after a flip.
  */
 
-import { useEffect, useState } from "react";
+import { boolPref } from "@/lib/cachedStorage";
+import { useBoolPref } from "./useBoolPref";
 
-const STORAGE_KEY = "chatterly:compact-media";
-const EVENT = "chatterly-compact-media-change";
+const pref = boolPref("chatterly:compact-media");
 
-let cachedCompact: boolean | undefined;
-let compactStorageListenerBound = false;
-
-function ensureCompactStorageListener(): void {
-  if (compactStorageListenerBound || typeof window === "undefined") return;
-  compactStorageListenerBound = true;
-  window.addEventListener("storage", (e) => {
-    if (e.key === null || e.key === STORAGE_KEY) {
-      cachedCompact = undefined;
-    }
-  });
-}
-
-export function resetCompactMediaCache(): void {
-  cachedCompact = undefined;
-}
-
-export function readCompactMedia(): boolean {
-  if (typeof window === "undefined") return true;
-  ensureCompactStorageListener();
-  if (cachedCompact !== undefined) return cachedCompact;
-  try {
-    cachedCompact = window.localStorage.getItem(STORAGE_KEY) !== "0";
-  } catch {
-    cachedCompact = true;
-  }
-  return cachedCompact;
-}
+export const readCompactMedia = pref.read;
 
 export function useCompactMedia(): [boolean, (next: boolean) => void] {
-  const [val, setVal] = useState<boolean>(() => readCompactMedia());
-
-  useEffect(() => {
-    const onChange = () => setVal(readCompactMedia());
-    const onStorage = (e: StorageEvent) => {
-      if (e.key === null || e.key === STORAGE_KEY) {
-        cachedCompact = undefined;
-        setVal(readCompactMedia());
-      }
-    };
-    window.addEventListener(EVENT, onChange);
-    window.addEventListener("storage", onStorage);
-    return () => {
-      window.removeEventListener(EVENT, onChange);
-      window.removeEventListener("storage", onStorage);
-    };
-  }, []);
-
-  function update(next: boolean) {
-    cachedCompact = next;
-    setVal(next);
-    try {
-      if (next) window.localStorage.removeItem(STORAGE_KEY);
-      else window.localStorage.setItem(STORAGE_KEY, "0");
-      window.dispatchEvent(new Event(EVENT));
-    } catch { /* quota — silent */ }
-  }
-
-  return [val, update];
+  return useBoolPref(pref);
 }

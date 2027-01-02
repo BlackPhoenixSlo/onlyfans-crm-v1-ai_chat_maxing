@@ -17,7 +17,7 @@ import { useMutation, useQueryClient, type InfiniteData } from "@tanstack/react-
 import { Button } from "@/components/ui/primitives";
 import { PostCard } from "@/components/messages/PostCard";
 import { useActiveAccounts } from "@/hooks/useAccounts";
-import { myFeedQueryKey, useMyFeed, type FeedMediaType, type OFPost } from "@/hooks/usePosts";
+import { useMyFeed, type FeedMediaType, type OFPost } from "@/hooks/usePosts";
 import { createLazyOverlay } from "@/lib/lazyOverlay";
 import { relay } from "@/lib/relay";
 import { cn } from "@/lib/utils";
@@ -78,7 +78,6 @@ export default function MyFeedTab() {
   );
 
   const qc = useQueryClient();
-  const ctx = { accountId: accountId ?? undefined };
 
   // Helper: rewrite the matching post across every cached page of every type
   // filter for the account, so a later edit never starts from a stale price.
@@ -95,10 +94,12 @@ export default function MyFeedTab() {
     });
 
   const del = useMutation({
-    mutationFn: (postId: number) => relay.delete(`/api/of/v2/posts/${postId}`, ctx),
-    // Optimistically drop the row from every cached page; no refetch needed.
-    onSuccess: (_data, postId) => {
-      qc.setQueryData<InfiniteData<FeedPage>>(myFeedQueryKey(accountId, type), (old) => {
+    mutationFn: ({ postId, accountId: feedAccountId }: { postId: number; accountId: string }) =>
+      relay.delete(`/api/of/v2/posts/${postId}`, { accountId: feedAccountId }),
+    // Optimistically drop the row from every cached page across all type
+    // filters of the post's own account; no refetch needed.
+    onSuccess: (_data, { postId, accountId: feedAccountId }) => {
+      qc.setQueriesData<InfiniteData<FeedPage>>({ queryKey: ["my-feed", feedAccountId] }, (old) => {
         if (!old) return old;
         return {
           ...old,
@@ -112,11 +113,13 @@ export default function MyFeedTab() {
   });
 
   const pin = useMutation({
-    mutationFn: (post: OFPost) => {
+    mutationFn: ({ post, accountId: feedAccountId }: { post: OFPost; accountId: string }) => {
       const path = `/api/of/v2/posts/${post.id}/pin`;
-      return post.isPinned ? relay.delete(path, ctx) : relay.post(path, undefined, ctx);
+      const pinCtx = { accountId: feedAccountId };
+      return post.isPinned ? relay.delete(path, pinCtx) : relay.post(path, undefined, pinCtx);
     },
-    onSuccess: (_data, post) => patchCache(accountId, post.id, (p) => ({ ...p, isPinned: !post.isPinned })),
+    onSuccess: (_data, { post, accountId: feedAccountId }) =>
+      patchCache(feedAccountId, post.id, (p) => ({ ...p, isPinned: !post.isPinned })),
   });
 
   const sentinelRef = useRef<HTMLDivElement | null>(null);
@@ -225,11 +228,11 @@ export default function MyFeedTab() {
               key={p.id}
               post={p}
               accountId={accountId}
-              onDelete={(id) => del.mutate(id)}
-              deleting={del.isPending && del.variables === p.id}
+              onDelete={(id) => del.mutate({ postId: id, accountId })}
+              deleting={del.isPending && del.variables?.postId === p.id && del.variables?.accountId === accountId}
               onEdit={(post) => setEditing({ post, accountId })}
-              onTogglePin={(post) => pin.mutate(post)}
-              pinning={pin.isPending && pin.variables?.id === p.id}
+              onTogglePin={(post) => pin.mutate({ post, accountId })}
+              pinning={pin.isPending && pin.variables?.post.id === p.id && pin.variables?.accountId === accountId}
             />
           ))}
 

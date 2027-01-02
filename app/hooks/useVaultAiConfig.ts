@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { relay, type RelayContext } from "@/lib/relay";
+import { identityGuard } from "@/lib/rqPersistSync";
 
 const KEY = "vault-ai-config";
 const BG_CTX: RelayContext = { priority: "background" };
@@ -112,10 +113,13 @@ export function useVaultAiConfig(accountId: string | null) {
  *  The response is the full new effective blob. */
 export function useSaveVaultAiConfig(accountId: string | null) {
   const qc = useQueryClient();
-  return useMutation<VaultAiConfigResponse, Error, Partial<VaultAiConfig>>({
+  return useMutation<VaultAiConfigResponse, Error, Partial<VaultAiConfig>, () => boolean>({
     mutationFn: (patch) =>
       relay.patch(`/admin/account-ai-config/vault-ai`, { account_id: accountId, config: patch }),
-    onSuccess: (data) => qc.setQueryData([KEY, accountId], data),
+    onMutate: identityGuard,
+    onSuccess: (data, _patch, sameLogin) => {
+      if (sameLogin()) qc.setQueryData([KEY, accountId], data);
+    },
   });
 }
 

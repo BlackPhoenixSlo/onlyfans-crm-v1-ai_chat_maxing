@@ -149,7 +149,7 @@ async def rule_enabled(account_id: str, kind: str) -> bool:
     return row is not None
 
 
-async def handoff_engine(account_id: str) -> str | None:
+async def handoff_engine(account_id: str, fan_id: int | None = None) -> str | None:
     """Which chat engine should answer the reply our welcome talked over — or
     None when this account runs no chat engine at all.
 
@@ -157,6 +157,8 @@ async def handoff_engine(account_id: str) -> str | None:
     payer floor hands every fan who has never bought CONTENT to it, and a
     brand-new sub has bought nothing (a subscription is not a purchase). So:
 
+      0. `reply_owner` in ('draining','off') → None; 'script' (or 'split' script
+         arm) → `script_chatter`.
       1. ai_chatter is enabled AND owns the whole account → it replaces the
          gatherer entirely, so it is the only voice there is.
       2. else an enabled welcome_chatter_for_info rule → the gatherer.
@@ -164,13 +166,28 @@ async def handoff_engine(account_id: str) -> str | None:
          floor. Better the seller's voice once than silence.
       4. else → nobody. Nothing would have answered him today either.
 
-    Exactly ONE job is ever enqueued, so a subset-mode account (both engines live)
+    Exactly ONE job is ever enqueued, so a subset-mode or split-mode account
     cannot produce two voices: the new sub is not in `engaged_subset`, rule 2
     picks the gatherer, and rule 1 already declined."""
+    from . import _reply_owner
+
+    state = await _reply_owner.load_owner_state(account_id, fresh=True)
+    if state.epoch < 0 or state.mode in ("draining", "off"):
+        return None
+    if state.mode == "script":
+        return "script_chatter"
+    if state.mode == "split" and fan_id is not None:
+        bucket, _ep = await _reply_owner.owner_for_fan(account_id, fan_id, fresh=True, assign=True)
+        if bucket == "none":
+            return None
+        if bucket == "script":
+            return "script_chatter"
+
     from .ai_chatter import is_enabled as _ai_enabled
     from .ai_chatter import owns_whole_account as _ai_owns_all
-    ai_on = await _ai_enabled(account_id)
-    if ai_on and await _ai_owns_all(account_id):
+    # fresh: the handoff fires mid-burst, minutes after the run's config memo.
+    ai_on = await _ai_enabled(account_id, fresh=True)
+    if ai_on and await _ai_owns_all(account_id, fresh=True):
         return "ai_chatter"
     if await rule_enabled(account_id, "welcome_chatter_for_info"):
         return "welcome_chatter_for_info"
@@ -189,7 +206,8 @@ async def enqueue_turn_handoff(account_id: str, fan_id: int) -> str | None:
     The payload carries three keys and they do three different jobs:
       `only_fan_ids`     scope the run to him (no full-account sweep),
       `force_ids`        skip the discretionary gates (mid-funnel, promo-spam,
-                         the payer floor, the content-payer skiplist),
+                         the payer floor, the content-payer skiplist; omitted for
+                         `script_chatter` so ownership/safety gates still bind),
       `turn_handoff_ids` the ONE new seam — the turn gate itself, which no
                          existing force bypasses in either engine. It is
                          self-verifying on the engine side: if a human or another
@@ -201,13 +219,18 @@ async def enqueue_turn_handoff(account_id: str, fan_id: int) -> str | None:
     `run_at` clears our own 150s rest (both engines check `fan_on_cooldown` in
     their send loops); the executor's 30s tick then picks it up within half a
     minute, so he is answered about three minutes after he wrote."""
-    kind = await handoff_engine(account_id)
+    kind = await handoff_engine(account_id, fan_id=fan_id)
     if kind is None:
         return None
+    payload = (
+        {"only_fan_ids": [int(fan_id)], "turn_handoff_ids": [int(fan_id)]}
+        if kind == "script_chatter"
+        else {"only_fan_ids": [int(fan_id)], "force_ids": [int(fan_id)],
+              "turn_handoff_ids": [int(fan_id)]}
+    )
     await ax.enqueue_job(
         account_id, kind,
-        payload={"only_fan_ids": [int(fan_id)], "force_ids": [int(fan_id)],
-                 "turn_handoff_ids": [int(fan_id)]},
+        payload=payload,
         run_at=datetime.utcnow() + timedelta(
             seconds=WELCOME_REST_S + HANDOFF_DELAY_PAD_S))
     return kind

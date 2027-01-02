@@ -65,9 +65,10 @@ interface Form {
   enabled: boolean;
   withImage: boolean;
   everyMinutes: number;
-  excludeRepliedHours: number | "";
-  excludeInboundHours: number | "";
-  unsendAfterHours: number | "";
+  /** All three: 0 = off, and stored as 0 (an absent key is the engine's default). */
+  excludeRepliedHours: number;
+  excludeInboundHours: number;
+  unsendAfterHours: number;
 }
 
 function ruleToForm(rule: AutomationRule | null): Form {
@@ -82,7 +83,7 @@ function ruleToForm(rule: AutomationRule | null): Form {
     everyMinutes: every,
     excludeRepliedHours: typeof p.exclude_replied_hours === "number" ? p.exclude_replied_hours : 12,
     excludeInboundHours: typeof p.exclude_inbound_hours === "number" ? p.exclude_inbound_hours : 12,
-    unsendAfterHours: typeof p.unsend_after_hours === "number" ? p.unsend_after_hours : "",
+    unsendAfterHours: typeof p.unsend_after_hours === "number" ? p.unsend_after_hours : 0,
   };
 }
 
@@ -93,6 +94,55 @@ export default function MassNudgeTab() {
     if (!accountId && accounts.length > 0) setAccountId(accounts[0].id);
   }, [accounts, accountId]);
 
+  // Roll-out checklist.
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const initRef = useRef(false);
+  useEffect(() => {
+    if (!initRef.current && accounts.length > 0) {
+      setSelected(new Set(accounts.map((a) => a.id)));
+      initRef.current = true;
+    }
+  }, [accounts]);
+
+  return (
+    <div className="space-y-5 max-w-2xl">
+      <header className="flex items-start gap-2">
+        <Megaphone className="size-5 text-accent" />
+        <div>
+          <h2 className="text-lg font-semibold">Mass Nudge</h2>
+          <p className="text-sm text-fg-dim">
+            Broadcast ONE time-of-day message + image to everyone online right now —
+            no names, no per-fan delay. For accounts with lots of fans coming online,
+            where a personalized per-fan nudge would be too many sends.
+          </p>
+        </div>
+        <div className="ml-auto shrink-0">
+          <EditRuleJsonButton accountId={accountId} kind="mass_nudge" />
+        </div>
+      </header>
+
+      {accounts.length > 1 && (
+        <Field label="Account">
+          <select className={SELECT_CLS} value={accountId ?? ""} onChange={(e) => setAccountId(e.target.value)}>
+            {accounts.map((a) => <option key={a.id} value={a.id}>{a.nickname || a.id}</option>)}
+          </select>
+        </Field>
+      )}
+
+      <MassNudgeBody key={accountId ?? "none"} accounts={accounts} accountId={accountId}
+        selected={selected} setSelected={setSelected} />
+    </div>
+  );
+}
+
+function MassNudgeBody({
+  accounts, accountId, selected, setSelected,
+}: {
+  accounts: ReturnType<typeof useActiveAccounts>;
+  accountId: string | null;
+  selected: Set<string>;
+  setSelected: React.Dispatch<React.SetStateAction<Set<string>>>;
+}) {
   const rulesQ = useAutomationRules(accountId);
   const rule = useMemo(
     () => (rulesQ.data ?? []).find((r) => r.kind === "mass_nudge") ?? null,
@@ -126,11 +176,8 @@ export default function MassNudgeTab() {
    *  take both Save controls away from an operator three screens into an edit,
    *  with nothing on screen to explain it, until a later poll happened to
    *  succeed. `data` is undefined only before the first list arrives, which is
-   *  exactly the window that is dangerous. `isPlaceholderData` is the account-
-   *  switch case: the query keeps the PREVIOUS account's rules while the new
-   *  ones load, and saving against those would edit another account's rule. */
-  const canSave =
-    !!accountId && rulesQ.data !== undefined && !rulesQ.isPlaceholderData;
+   *  exactly the window that is dangerous. */
+  const canSave = !!accountId && rulesQ.data !== undefined;
   const saveDisabled = busy || !canSave;
   /** …and THE label, hoisted for the same reason the gate is: it is a statement
    *  about which branch save() will take, and the two controls must not answer
@@ -174,16 +221,7 @@ export default function MassNudgeTab() {
   const [pickerSlot, setPickerSlot] = useState<string | null>(null);
   const [mediaCache, setMediaCache] = useState<Record<number, VaultMedia>>({});
 
-  // Roll-out checklist.
-  const [selected, setSelected] = useState<Set<string>>(new Set());
   const [bulkMsg, setBulkMsg] = useState<string | null>(null);
-  const initRef = useRef(false);
-  useEffect(() => {
-    if (!initRef.current && accounts.length > 0) {
-      setSelected(new Set(accounts.map((a) => a.id)));
-      initRef.current = true;
-    }
-  }, [accounts]);
   const toggleModel = (id: string) =>
     setSelected((prev) => {
       const n = new Set(prev);
@@ -234,9 +272,9 @@ export default function MassNudgeTab() {
     return {
       with_image: form.withImage,
       online_only: true,
-      exclude_replied_hours: form.excludeRepliedHours === "" ? null : Number(form.excludeRepliedHours),
-      exclude_inbound_hours: form.excludeInboundHours === "" ? null : Number(form.excludeInboundHours),
-      unsend_after_hours: form.unsendAfterHours === "" ? null : Number(form.unsendAfterHours),
+      exclude_replied_hours: form.excludeRepliedHours,
+      exclude_inbound_hours: form.excludeInboundHours,
+      unsend_after_hours: form.unsendAfterHours,
       slots,
     };
   }
@@ -251,12 +289,14 @@ export default function MassNudgeTab() {
     const payload = buildPayload() as unknown as Record<string, unknown>;
     try {
       if (rule) {
-        await updateM.mutateAsync({ id: rule.id, every_seconds, payload, is_enabled: form.enabled });
+        const saved = await updateM.mutateAsync({ id: rule.id, every_seconds, payload, is_enabled: form.enabled });
+        if (saved) setForm((f) => (f === form ? ruleToForm(saved) : f));
       } else {
-        await createM.mutateAsync({
+        const saved = await createM.mutateAsync({
           account_id: accountId, kind: "mass_nudge", name: "Mass Nudge",
           every_seconds, payload, is_enabled: form.enabled,
         });
+        if (saved) setForm((f) => (f === form ? ruleToForm(saved) : f));
       }
       setMsg("✓ Saved.");
       setSaveOk(true);
@@ -291,8 +331,23 @@ export default function MassNudgeTab() {
     }
   }
 
+  const savedForm = useMemo(() => ruleToForm(rule), [rule]);
+  const savedSlots = useMemo(
+    () => ((rule?.payload as MassNudgeConfig | undefined)?.slots ?? DEFAULT_SLOTS) as NudgeSlots,
+    [rule],
+  );
+  const dirty = useMemo(() => {
+    if (!canSave) return false;
+    return (
+      JSON.stringify(form) !== JSON.stringify(savedForm) ||
+      JSON.stringify(slots) !== JSON.stringify(savedSlots)
+    );
+  }, [canSave, form, savedForm, slots, savedSlots]);
+
   async function applyToModels() {
     setBulkMsg(null);
+    if (!rule) return;
+    if (dirty) { setBulkMsg("Save your changes first, then roll out."); return; }
     const ids = [...selected];
     if (ids.length === 0) { setBulkMsg("Pick at least one model."); return; }
     const every_seconds = Math.max(60, Math.round(form.everyMinutes) * 60);
@@ -307,31 +362,9 @@ export default function MassNudgeTab() {
   const last = rule?.last_run;
 
   return (
-    <div className="space-y-5 max-w-2xl">
-      <header className="flex items-start gap-2">
-        <Megaphone className="size-5 text-accent" />
-        <div>
-          <h2 className="text-lg font-semibold">Mass Nudge</h2>
-          <p className="text-sm text-fg-dim">
-            Broadcast ONE time-of-day message + image to everyone online right now —
-            no names, no per-fan delay. For accounts with lots of fans coming online,
-            where a personalized per-fan nudge would be too many sends.
-          </p>
-        </div>
-        <div className="ml-auto shrink-0">
-          <EditRuleJsonButton accountId={accountId} kind="mass_nudge" />
-        </div>
-      </header>
-
-      {accounts.length > 1 && (
-        <Field label="Account">
-          <select className={SELECT_CLS} value={accountId ?? ""} onChange={(e) => setAccountId(e.target.value)}>
-            {accounts.map((a) => <option key={a.id} value={a.id}>{a.nickname || a.id}</option>)}
-          </select>
-        </Field>
-      )}
-
-      <Card className="p-4 space-y-5">
+    <>
+      <Card className="p-4">
+        <fieldset disabled={busy} className="space-y-5 min-w-0">
         <div className="space-y-2">
           <div className="flex flex-wrap gap-4">
             <label className="flex items-center gap-2 text-sm cursor-pointer">
@@ -348,12 +381,12 @@ export default function MassNudgeTab() {
 
         <div className="grid grid-cols-2 gap-3 md:grid-cols-4 md:gap-4">
           <NumField label="Send every (min)" value={form.everyMinutes} onChange={(v) => set("everyMinutes", v)} min={5} />
-          <NumField label="Re-nudge cooldown (hrs)" value={form.excludeRepliedHours === "" ? 0 : form.excludeRepliedHours}
-            onChange={(v) => set("excludeRepliedHours", v > 0 ? v : "")} min={0} />
-          <NumField label="Skip repliers within (hrs)" value={form.excludeInboundHours === "" ? 0 : form.excludeInboundHours}
-            onChange={(v) => set("excludeInboundHours", v > 0 ? v : "")} min={0} />
-          <NumField label="Auto-unsend after (hrs)" value={form.unsendAfterHours === "" ? 0 : form.unsendAfterHours}
-            onChange={(v) => set("unsendAfterHours", v > 0 ? v : "")} min={0} />
+          <NumField label="Re-nudge cooldown (hrs)" value={form.excludeRepliedHours}
+            onChange={(v) => set("excludeRepliedHours", Math.max(0, v))} min={0} />
+          <NumField label="Skip repliers within (hrs)" value={form.excludeInboundHours}
+            onChange={(v) => set("excludeInboundHours", Math.max(0, v))} min={0} />
+          <NumField label="Auto-unsend after (hrs)" value={form.unsendAfterHours}
+            onChange={(v) => set("unsendAfterHours", Math.max(0, v))} min={0} />
         </div>
         <Hint>
           <b>Send every</b>: how often to broadcast. <b>Re-nudge cooldown</b>: don’t nudge (or blast) a fan
@@ -469,6 +502,7 @@ export default function MassNudgeTab() {
             {last.error_text && <span className="text-err"> · {last.error_text}</span>}
           </div>
         )}
+        </fieldset>
       </Card>
 
       {/* Roll out to models */}
@@ -494,10 +528,21 @@ export default function MassNudgeTab() {
               </label>
             ))}
           </div>
-          <Button onClick={applyToModels} disabled={bulkM.isPending || selected.size === 0}>
-            <Rocket className="size-4" />
-            {bulkM.isPending ? "Applying…" : `Apply to ${selected.size} model${selected.size === 1 ? "" : "s"}`}
-          </Button>
+          <div className="flex items-center gap-2 flex-wrap">
+            <Button
+              onClick={applyToModels}
+              disabled={bulkM.isPending || selected.size === 0 || !rule || dirty}
+              title={!canSave ? "Wait for rules to load" : !rule ? "Create this automation first" : dirty ? "Save your changes first" : undefined}
+            >
+              <Rocket className="size-4" />
+              {bulkM.isPending ? "Applying…" : `Apply to ${selected.size} model${selected.size === 1 ? "" : "s"}`}
+            </Button>
+            {canSave && (!rule || dirty) && (
+              <span className="text-xs text-muted">
+                {rule ? "save your changes first to roll out" : "create this automation first to roll out"}
+              </span>
+            )}
+          </div>
           {bulkMsg && <div className="text-sm text-accent border-t border-border pt-3">{bulkMsg}</div>}
         </Card>
       )}
@@ -566,7 +611,7 @@ export default function MassNudgeTab() {
         error={saveErr}
         gateNote={gateNote}
       />
-    </div>
+    </>
   );
 }
 

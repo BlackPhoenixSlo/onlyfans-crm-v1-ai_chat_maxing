@@ -12,7 +12,7 @@
  */
 
 import { useIsRestoring, useQuery, useQueryClient } from "@tanstack/react-query";
-import { use, useEffect, useMemo, useRef, useState } from "react";
+import { memo, use, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 
 import { ChatSurface } from "@/components/chat/ChatSurface";
@@ -21,7 +21,7 @@ import { useDocumentTitle } from "@/hooks/useDocumentTitle";
 import { useInboxRealtime } from "@/hooks/useInboxRealtime";
 import { useOFUser } from "@/hooks/useOFUser";
 import { type OFChatItem, type OFMessage } from "@/lib/relay";
-import { fanIdFromParam, sameUserId, type FanId } from "@/lib/fanId";
+import { compareFanIds, fanIdFromParam, isValidFanId, sameUserId, type FanId } from "@/lib/fanId";
 
 export default function ChatPopoutPage({
   params,
@@ -49,64 +49,6 @@ export default function ChatPopoutPage({
   // on the same ["of-user", accountId, fanId] key — avoids poisoning FanDrawer
   // with a slim stub and eliminates a duplicate OF request on popout open.
   const userQ = useOFUser(accountId, fanId);
-
-  // Observe-only subscription to the messages cache. ChatSurface's
-  // useChatMessages drives the actual fetch; we just want to react to
-  // new entries landing (via SSE patches in useInboxRealtime) so we can
-  // bump the tab-title unread count. queryFn is a no-op because
-  // `enabled: false` prevents it from running, but React Query still
-  // requires the function to be defined.
-  const messagesQ = useQuery<OFMessage[]>({
-    queryKey: ["messages", accountId, fanId],
-    queryFn: () => Promise.reject(new Error("observe-only")),
-    enabled: false,
-  });
-
-  // Track tab visibility. Document is unavailable during SSR — start
-  // assuming visible so the first paint doesn't briefly mark hidden.
-  const [hidden, setHidden] = useState(false);
-  useEffect(() => {
-    const apply = () => setHidden(document.visibilityState !== "visible");
-    apply();
-    document.addEventListener("visibilitychange", apply);
-    return () => document.removeEventListener("visibilitychange", apply);
-  }, []);
-
-  // Count new from-fan messages that arrived while the tab was hidden.
-  // Resets to zero when the tab becomes visible again (the user has seen
-  // the chat).
-  const lastMaxIdRef = useRef<number>(0);
-  const [unreadHidden, setUnreadHidden] = useState(0);
-  useEffect(() => {
-    const msgs = messagesQ.data ?? [];
-    if (msgs.length === 0) return;
-    let maxId = 0;
-    for (const m of msgs) {
-      const id = Number(m.id);
-      if (Number.isFinite(id) && id > maxId) maxId = id;
-    }
-    const prev = lastMaxIdRef.current;
-    if (prev === 0) {
-      // First snapshot — record baseline, don't bump for already-loaded history.
-      lastMaxIdRef.current = maxId;
-      return;
-    }
-    if (maxId <= prev) return;
-    // accountId IS the creator's own id — a fromUser.id that is NOT it means
-    // the message came from the fan. Compared through sameUserId because the
-    // Fansly path sends string snowflakes where OF sends numbers.
-    let bump = 0;
-    for (const m of msgs) {
-      const id = Number(m.id);
-      if (!Number.isFinite(id) || id <= prev) continue;
-      if (m.fromUser?.id != null && !sameUserId(m.fromUser.id, accountId)) bump++;
-    }
-    lastMaxIdRef.current = maxId;
-    if (bump > 0 && hidden) setUnreadHidden((n) => n + bump);
-  }, [messagesQ.data, hidden, accountId]);
-  useEffect(() => {
-    if (!hidden) setUnreadHidden(0);
-  }, [hidden]);
 
   // One-shot `?refresh=media`: tip/purchase toasts and Buys & tips rail rows
   // append it because the fan just moved money, so this tab's
@@ -169,10 +111,6 @@ export default function ChatPopoutPage({
     || userQ.data?.name
     || (userQ.data?.username ? `@${userQ.data.username}` : null)
     || `fan ${fanId}`;
-  const tabTitle = unreadHidden > 0
-    ? `(${unreadHidden}) ${label} · Fastt`
-    : `${label} · Fastt`;
-  useDocumentTitle(tabTitle);
 
   // Guard AFTER every hook: an early return above any hook makes the hook
   // count differ between renders (React #310) if fanId turns valid in place.
@@ -186,6 +124,7 @@ export default function ChatPopoutPage({
 
   return (
     <div className="h-chat flex flex-col">
+        <PopoutUnreadTitle accountId={accountId} fanId={fanId} label={label} />
         <div className="border-b border-border px-3 py-1 text-[11px] text-fg-dim flex items-center gap-3 bg-bg-elev-1/40">
           <Link href="/inbox" className="hover:text-fg underline underline-offset-2">
             ← Back to inbox
@@ -204,3 +143,67 @@ export default function ChatPopoutPage({
       </div>
   );
 }
+
+/** Isolated leaf that observes ["messages", accountId, fanId] solely to update
+ *  document.title with hidden-tab unread counts, so incoming SSE messages do
+ *  not re-render ChatPopoutPage or cascade into ChatSurface. */
+const PopoutUnreadTitle = memo(function PopoutUnreadTitle({
+  accountId,
+  fanId,
+  label,
+}: {
+  accountId: string;
+  fanId: FanId;
+  label: string;
+}) {
+  const messagesQ = useQuery<OFMessage[]>({
+    queryKey: ["messages", accountId, fanId],
+    enabled: false,
+  });
+
+  const [hidden, setHidden] = useState(false);
+  useEffect(() => {
+    const apply = () => setHidden(document.visibilityState !== "visible");
+    apply();
+    document.addEventListener("visibilitychange", apply);
+    return () => document.removeEventListener("visibilitychange", apply);
+  }, []);
+
+  const lastMaxIdRef = useRef<FanId | null>(null);
+  const [unreadHidden, setUnreadHidden] = useState(0);
+  useEffect(() => {
+    const msgs = messagesQ.data ?? [];
+    if (msgs.length === 0) return;
+    let maxId: FanId | null = null;
+    for (const m of msgs) {
+      if (isValidFanId(m.id) && (maxId == null || compareFanIds(m.id, maxId) > 0)) {
+        maxId = m.id;
+      }
+    }
+    if (maxId == null) return;
+    const prev = lastMaxIdRef.current;
+    if (prev == null) {
+      lastMaxIdRef.current = maxId;
+      return;
+    }
+    if (compareFanIds(maxId, prev) <= 0) return;
+    let bump = 0;
+    for (const m of msgs) {
+      if (!isValidFanId(m.id) || compareFanIds(m.id, prev) <= 0) continue;
+      if (m.fromUser?.id != null && !sameUserId(m.fromUser.id, accountId)) bump++;
+    }
+    lastMaxIdRef.current = maxId;
+    if (bump > 0 && hidden) setUnreadHidden((n) => n + bump);
+  }, [messagesQ.data, hidden, accountId]);
+
+  useEffect(() => {
+    if (!hidden) setUnreadHidden(0);
+  }, [hidden]);
+
+  const tabTitle = unreadHidden > 0
+    ? `(${unreadHidden}) ${label} · Fastt`
+    : `${label} · Fastt`;
+  useDocumentTitle(tabTitle);
+
+  return null;
+});

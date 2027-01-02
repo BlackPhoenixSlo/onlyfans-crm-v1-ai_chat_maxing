@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { isPhoneViewport } from "@/lib/isPhone";
@@ -159,7 +159,7 @@ export function TagCreatorsPicker({
   );
 }
 
-export function TaggedCreatorChips({
+export const TaggedCreatorChips = memo(function TaggedCreatorChips({
   selected, onChange,
 }: { selected: TaggedCreatorChoice[]; onChange: (next: TaggedCreatorChoice[]) => void }) {
   if (selected.length === 0) return null;
@@ -185,4 +185,4 @@ export function TaggedCreatorChips({
       ))}
     </div>
   );
-}
+});

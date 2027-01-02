@@ -218,21 +218,45 @@ def _initialise_account_from_sessions(account_id: str) -> None:
 
 # ─── Meta CRUD ──────────────────────────────────────────────────
 
+# Stat-keyed cache for meta.json keyed by resolved path string. Same stat-clock
+# pattern as `_IDS_CACHE` below: avoids opening/parsing meta.json 3x per send.
+_META_CACHE: dict[str, tuple[tuple[int, int, int, int, int], dict[str, Any]]] = {}
+
+
 def load_meta(account_id: str) -> dict[str, Any] | None:
     p = _account_path(account_id, "meta.json")
-    if p is None or not p.exists():
+    if p is None:
         return None
+    cache_key = str(p)
     try:
-        return json.loads(p.read_text())
-    except Exception:
+        st = p.stat()
+    except FileNotFoundError:
+        _META_CACHE.pop(cache_key, None)
         return None
+    except OSError:
+        return None
+    stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    cached = _META_CACHE.get(cache_key)
+    if cached is not None and cached[0] == stamp:
+        return dict(cached[1])
+    try:
+        parsed = json.loads(p.read_text())
+    except Exception:
+        _META_CACHE.pop(cache_key, None)
+        return None
+    if isinstance(parsed, dict):
+        _META_CACHE[cache_key] = (stamp, dict(parsed))
+        return dict(parsed)
+    return parsed
 
 
 def save_meta(account_id: str, meta: dict[str, Any]) -> None:
     with _lock:
         adir = account_dir(account_id)
         adir.mkdir(parents=True, exist_ok=True)
-        (adir / "meta.json").write_text(json.dumps(meta, indent=2))
+        meta_path = adir / "meta.json"
+        meta_path.write_text(json.dumps(meta, indent=2))
+        _META_CACHE.pop(str(meta_path), None)
 
 
 def list_accounts() -> list[dict[str, Any]]:
@@ -396,6 +420,7 @@ def delete_account(account_id: str) -> bool:
         if not adir.is_dir():
             return False
         shutil.rmtree(adir)
+        _META_CACHE.pop(str(adir / "meta.json"), None)
         active = _read_active_unlocked()
         if active == account_id:
             ACTIVE_FILE.write_text(json.dumps({"active_account_id": None}, indent=2))
@@ -487,4 +512,6 @@ def record_session(account_id: str, session_path: Path) -> None:
             "created_at": _utc_now(),
         }
         meta["last_used_at"] = _utc_now()
-        (adir / "meta.json").write_text(json.dumps(meta, indent=2))
+        meta_path = adir / "meta.json"
+        meta_path.write_text(json.dumps(meta, indent=2))
+        _META_CACHE.pop(str(meta_path), None)

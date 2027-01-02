@@ -12,20 +12,21 @@
  * ["messages", accountId, fanId] cache so the heart appears instantly.
  */
 
-import { useCallback } from "react";
+import { useCallback, useMemo } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
 import { relay, type OFMessage } from "@/lib/relay";
 import { type FanId } from "@/lib/fanId";
+import { identityGuard } from "@/lib/rqPersistSync";
 
 export function useLikeMessage(accountId: string | null, fanId: FanId | null) {
   const qc = useQueryClient();
-  const queryKey = ["messages", accountId, fanId] as const;
+  const queryKey = useMemo(() => ["messages", accountId, fanId] as const, [accountId, fanId]);
 
   const patchLocal = useCallback(
     (messageId: string, isLiked: boolean) => {
-      qc.setQueryData<OFMessage[]>(queryKey, (prev = []) =>
-        prev.map((m) => (String(m.id) === messageId ? { ...m, isLiked } : m)),
+      qc.setQueryData<OFMessage[]>(queryKey, (prev) =>
+        prev?.map((m) => (String(m.id) === messageId ? { ...m, isLiked } : m)),
       );
     },
     [qc, queryKey],
@@ -39,6 +40,7 @@ export function useLikeMessage(accountId: string | null, fanId: FanId | null) {
       const id = String(msg.id ?? "");
       if (!/^\d+$/.test(id) || /^0+$/.test(id)) return; // optimistic / pseudo bubbles
       const next = !msg.isLiked;
+      const sameLogin = identityGuard();
       patchLocal(id, next);
       try {
         if (next) {
@@ -48,11 +50,11 @@ export function useLikeMessage(accountId: string | null, fanId: FanId | null) {
         }
       } catch (err) {
         console.warn("[like] failed — reverting", err);
-        patchLocal(id, !next);
+        if (sameLogin()) patchLocal(id, !next);
       }
     },
     [accountId, fanId, patchLocal],
   );
 
-  return { toggle };
+  return useMemo(() => ({ toggle }), [toggle]);
 }

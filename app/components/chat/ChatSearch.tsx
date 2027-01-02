@@ -14,7 +14,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { relay, type OFMessage } from "@/lib/relay";
-import { type FanId } from "@/lib/fanId";
+import { sameUserId, type FanId } from "@/lib/fanId";
 import { stripHtmlPreview } from "@/lib/htmlPreview";
 import { isPhoneViewport } from "@/lib/isPhone";
 
@@ -22,10 +22,10 @@ export interface ChatSearchProps {
   accountId: string;
   fanId: FanId;
   messages: OFMessage[];
-  ownerUserId: number | null;
+  ownerUserId: FanId | null;
   hasOlder: boolean;
   loadingOlder: boolean;
-  onLoadOlder: () => Promise<{ added: number; hasMore: boolean }> | void;
+  onLoadOlder: () => Promise<{ added: number; hasMore: boolean; ids?: number[] }> | void;
   onPick: (messageId: number) => void;
   onClose: () => void;
 }
@@ -121,6 +121,8 @@ export function ChatSearch(props: ChatSearchProps) {
     }
     return m;
   }, [messages]);
+  const byIdRef = useRef(byId);
+  byIdRef.current = byId;
 
   // Auto-fill the top hits' previews by paging older messages in until
   // the first AUTO_FILL_COUNT ids are present. Keyed on (query, top-ids)
@@ -131,9 +133,9 @@ export function ChatSearch(props: ChatSearchProps) {
     const top = ids.slice(0, AUTO_FILL_COUNT);
     const key = `${debounced}|${top.join(",")}`;
     if (autoFillKeyRef.current === key) return;
-    // If everything is already on screen, mark this set as done without
+    // If everything is already loaded, mark this set as done without
     // running the loop — cheap path for re-searches over already-loaded history.
-    if (top.every((id) => byId.has(id))) {
+    if (top.every((id) => byIdRef.current.has(id))) {
       autoFillKeyRef.current = key;
       return;
     }
@@ -141,29 +143,28 @@ export function ChatSearch(props: ChatSearchProps) {
     let cancelled = false;
     setAutoFilling(true);
     (async () => {
+      const loadedIds = new Set(byIdRef.current.keys());
       for (let i = 0; i < MAX_PAGES_TO_LOAD && !cancelled; i++) {
-        // We can't rely on `byId` here — closure has a stale snapshot. Read
-        // the DOM (Bubble stamps `data-msg-id` on each bubble) so we can
-        // bail out the moment every target id is rendered.
-        const allLoaded = top.every((id) =>
-          document.querySelector(`[data-msg-id="${CSS.escape(String(id))}"]`),
-        );
-        if (allLoaded) break;
+        // Check loaded message ids (not DOM nodes — MessageList windows offscreen rows).
+        if (top.every((id) => loadedIds.has(id) || byIdRef.current.has(id))) break;
         const res = await onLoadOlder();
         const ok = res && typeof res === "object" && "added" in res ? res : null;
+        if (ok?.ids) {
+          for (const lid of ok.ids) loadedIds.add(lid);
+        }
         if (!ok || ok.added === 0 || !ok.hasMore) break;
       }
       if (!cancelled) setAutoFilling(false);
     })();
     return () => { cancelled = true; };
-    // We intentionally don't depend on byId — the DOM check inside the
-    // loop handles "did the previous page bring our targets in?" itself.
+    // We intentionally don't depend on byId — loadedIds + byIdRef handle
+    // checking whether the previous page brought our targets in.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [debounced, ids, hasOlder]);
 
   async function handlePick(id: number) {
-    // If the bubble's already on screen, just jump.
-    if (byId.has(id)) {
+    // If the message is already loaded (even if unmounted offscreen), just jump.
+    if (byIdRef.current.has(id)) {
       onPick(id);
       return;
     }
@@ -174,22 +175,17 @@ export function ChatSearch(props: ChatSearchProps) {
     }
     setJumpingId(id);
     try {
+      const loadedIds = new Set(byIdRef.current.keys());
       for (let i = 0; i < MAX_PAGES_TO_LOAD; i++) {
         const res = await onLoadOlder();
         const ok = res && typeof res === "object" && "added" in res ? res : null;
-        // `byId` is recomputed each render — read it via the latest message
-        // snapshot we got back. We can't see updated state in this loop
-        // closure, so check via the DOM hook: just look at the current
-        // messages prop on next tick. Simplest reliable approach: peek the
-        // result counts and break if either we got nothing back or we
-        // exhausted history.
         if (!ok) break;
+        if (ok.ids) {
+          for (const lid of ok.ids) loadedIds.add(lid);
+        }
+        if (loadedIds.has(id) || byIdRef.current.has(id)) break;
         if (ok.added === 0) break;
         if (!ok.hasMore) break;
-        // Quick exit — if the new page contained the id we're after, jump.
-        // We check via document because state hasn't propagated to us yet.
-        const el = document.querySelector(`[data-msg-id="${CSS.escape(String(id))}"]`);
-        if (el) break;
       }
       onPick(id);
     } finally {
@@ -242,7 +238,7 @@ export function ChatSearch(props: ChatSearchProps) {
         <div className="max-h-64 overflow-y-auto rounded-md border border-border bg-bg divide-y divide-border">
           {ids.map((id) => {
             const msg = byId.get(id);
-            const outgoing = msg && ownerUserId != null && msg.fromUser?.id === ownerUserId;
+            const outgoing = msg && sameUserId(msg.fromUser?.id, ownerUserId);
             const preview = msg
               ? stripHtmlPreview(msg.text || (msg.mediaCount ? `(${msg.mediaCount} media)` : "(message)"), 160)
               : null;

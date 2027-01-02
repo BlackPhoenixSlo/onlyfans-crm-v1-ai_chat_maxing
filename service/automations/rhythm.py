@@ -831,7 +831,7 @@ def _fit(core: float, floor: float, ceiling: float, rng: Random) -> float:
 # like 85% under two minutes.
 #
 # ⚠️ OPT-IN, AND THAT IS THE WHOLE DESIGN. Six live accounts run rhythm today
-# (523982374, 25166249, 267492960, 571598796, 515679424, 506355167) on a curve
+# on a curve
 # measured from their OWN archive. Making this the default would re-pace all of
 # them overnight to a distribution nobody fitted to their data — the standing
 # rule is that the accounts already earning do not move. `RhythmCtx.pace_buckets`
@@ -1079,6 +1079,13 @@ def decide(ctx: RhythmCtx, utc_now: datetime, rng: Random) -> Decision:
                         wake_at=utc_now + timedelta(seconds=delay), cover_line=cover)
 
     return Decision(delay_s=delay, context=context, cover_line=cover)
+
+
+def resume_is_current(wake_at: datetime | None, token: datetime | None) -> bool:
+    """Is `wake_at` still the pause a resume job was booked for? If not, the pause was
+    broken or replaced and that job answers nobody."""
+    return (wake_at is not None and token is not None
+            and abs((wake_at - token).total_seconds()) <= 2.0)
 
 
 def ppv_drop_delay(rng: Random, *, stalled: bool = False) -> float:

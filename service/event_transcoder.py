@@ -36,15 +36,20 @@ from collections import deque
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from db.engine import get_session
 from db.models import Chat, Fan, Message, Transaction, is_paid_ratchet
 from of_shapes import giphy_dm_id, has_video   # shared OF payload-shape readers
 from automations._common import source_self_heal_set
+
+# Matches attribution._MASS_PLACEHOLDER_BASE: synthetic mass-blast ids live at
+# 5e15+, far above real OF message ids.
+_MASS_PLACEHOLDER_BASE = 5_000_000_000_000_000
 from automations import _reaction
 import relay_cache
+import subscriber_roster
 from jsonsafe import dump_capped
 
 _REACTION_BURST_GRACE = timedelta(minutes=2)
@@ -88,14 +93,8 @@ _seen_unknown: set[tuple[str, tuple[str, ...]]] = set()
 # ── Helpers ──────────────────────────────────────────────────────────
 
 def _parse_iso(s: str | None) -> datetime | None:
-    """OF returns ISO 8601 with `+00:00` suffix. fromisoformat handles it
-    on 3.11+; we strip a trailing `Z` for the older variant just in case."""
-    if not s:
-        return None
-    try:
-        return datetime.fromisoformat(s.replace("Z", "+00:00")).replace(tzinfo=None)
-    except Exception:
-        return None
+    """OF returns ISO 8601 with `+00:00` suffix. Normalizes aware timestamps to naive UTC."""
+    return subscriber_roster.parse_iso_utc(s)
 
 
 def _to_cents(price: Any) -> int:
@@ -144,7 +143,10 @@ async def transcode(event: dict) -> None:
 
     try:
         if event_type == "api2_chat_message" and isinstance(payload, dict):
-            await _transcode_chat_message(account_id, payload)
+            await _transcode_chat_message(
+                account_id, payload,
+                answered_backfill=bool(event.get("__backfill_answered")),
+            )
         elif event_type == "chat_message_reaction" and isinstance(payload, dict):
             await _transcode_message_reaction(account_id, payload)
         elif event_type in ("paidMessage", "messageUnlock", "purchase") and isinstance(payload, dict):
@@ -164,10 +166,8 @@ async def transcode(event: dict) -> None:
             _record_queue_frame(account_id, event_type, payload)
         else:
             # Online/typing/stories/etc. don't get full transcodes yet,
-            # but they often carry up-to-date avatar + display name. Touch
-            # the Fan row so the inbox cold-start renders from DB without
-            # waiting on OF.
-            await _touch_fan_from_event(account_id, payload)
+            # but they often carry up-to-date avatar + display name + presence.
+            await _touch_fan_from_event(account_id, payload, event_type=event_type)
             _log_unknown(event_type, payload)
     except Exception:
         log.exception("transcode failed (account=%s type=%s)", account_id, event_type)
@@ -245,77 +245,118 @@ async def _transcode_toast(account_id: Any, payload: Any) -> None:
     frames dwarfing all others, so busting there would keep the money feeds
     permanently cold.
     """
-    await _touch_fan_from_event(account_id, payload)
+    await _touch_fan_from_event(account_id, payload, event_type="toasts")
     if account_id:
         relay_cache.invalidate_money_feeds(str(account_id))
     _log_unknown("toasts", payload)
 
 
-async def _touch_fan_from_event(account_id: Any, payload: Any) -> None:
-    """Opportunistic avatar/display-name refresh for non-message events.
+async def _touch_fan_from_event(
+    account_id: Any, payload: Any, *, event_type: str = "",
+) -> None:
+    """Opportunistic avatar/display-name and verified online-presence touch.
 
-    OF embeds a creator-side user blob under a few different keys (toasts
-    use `data.relatedUser`, online events use `user`, …). We sniff the
-    common shapes and update Fan(avatar_url, of_username, of_display_name)
-    if we got an id + at least one field worth writing. This is a touch,
-    not a transcode — it never creates a new Fan row, only updates ones
-    that already exist (the chat-message path creates).
-
-    Avatar shape varies: messages give `avatar` (string URL), toasts give
-    `avatarThumbs` (dict of size→URL). We prefer c144, fall back to c50.
+    UPDATE-only (no insert) — never mints a Fan row for someone the creator has
+    never interacted with, and never issues OF API calls (no chat-read effects).
     """
     if not account_id or not isinstance(payload, dict):
         return
+    aid = str(account_id)
+    et = str(event_type or "").strip().lower()
+    is_presence_event = et in ("online", "user_online", "typing", "chat_typing")
     user = None
+    is_user_blob = False
     if isinstance(payload.get("fromUser"), dict):
         user = payload["fromUser"]
+        is_user_blob = True
     elif isinstance(payload.get("user"), dict):
         user = payload["user"]
+        is_user_blob = True
     elif isinstance(payload.get("data"), dict):
         d = payload["data"]
         if isinstance(d.get("relatedUser"), dict):
             user = d["relatedUser"]
+            is_user_blob = True
         elif isinstance(d.get("user"), dict):
             user = d["user"]
-    if not user:
-        return
-    fan_id = user.get("id")
-    if not isinstance(fan_id, int):
-        return
-    avatar = user.get("avatar")
-    if not avatar:
-        thumbs = user.get("avatarThumbs")
-        if isinstance(thumbs, dict):
-            avatar = thumbs.get("c144") or thumbs.get("c50") or next(
-                (v for v in thumbs.values() if isinstance(v, str)), None,
-            )
-    name = user.get("name")
-    uname = user.get("username")
-    if not (avatar or name or uname):
+            is_user_blob = True
+        elif is_presence_event:
+            user = d
+    elif is_presence_event:
+        user = payload
+    if not isinstance(user, dict):
         return
 
-    # UPDATE-only (no insert) — we don't want a stray toast to mint a Fan
-    # row for someone the model has never actually messaged.
-    updates: dict[str, Any] = {"updated_at": datetime.utcnow()}
+    if is_user_blob:
+        raw_fid = user.get("id")
+    else:
+        raw_fid = user.get("userId")
+        if raw_fid is None:
+            raw_fid = user.get("user_id")
+        if raw_fid is None:
+            raw_fid = user.get("id")
+    fan_id = subscriber_roster.valid_fan_id(raw_fid)
+    if fan_id is None or str(fan_id) == aid:
+        return
+
+    avatar: str | None = None
+    name: str | None = None
+    uname: str | None = None
+    if is_user_blob:
+        avatar = user.get("avatar") if isinstance(user.get("avatar"), str) and user.get("avatar") else None
+        if not avatar:
+            thumbs = user.get("avatarThumbs")
+            if isinstance(thumbs, dict):
+                avatar = thumbs.get("c144") or thumbs.get("c50") or next(
+                    (v for v in thumbs.values() if isinstance(v, str) and v), None,
+                )
+        name = user.get("name") if isinstance(user.get("name"), str) and user.get("name") else None
+        uname = (
+            user.get("username")
+            if isinstance(user.get("username"), str) and user.get("username")
+            else None
+        )
+
+    now = datetime.utcnow()
+    online_at = subscriber_roster.verified_online_timestamp(
+        aid, user, event_type=event_type, payload=payload, now=now,
+    )
+    if not (avatar or name or uname or online_at):
+        return
+
+    if not (avatar or name or uname):
+        await subscriber_roster.record_fan_online_observations(
+            aid, {fan_id: online_at}, now=now,
+        )
+        return
+
+    updates: dict[str, Any] = {"updated_at": now}
     if avatar:
         updates["avatar_url"] = avatar
     if name:
         updates["of_display_name"] = name
     if uname:
         updates["of_username"] = uname
+    if online_at is not None:
+        updates["last_online_at"] = case(
+            (or_(Fan.last_online_at.is_(None), Fan.last_online_at < online_at), online_at),
+            else_=Fan.last_online_at,
+        )
 
     async with get_session() as s:
-        existing = await s.get(Fan, (str(account_id), int(fan_id)))
-        if existing is None:
-            return
-        for k, v in updates.items():
-            setattr(existing, k, v)
+        await s.execute(
+            update(Fan)
+            .where(Fan.account_id == aid, Fan.fan_id == fan_id)
+            .values(**updates)
+        )
         await s.commit()
 
 
 # ── api2_chat_message ─────────────────────────────────────────────
 
-async def _transcode_chat_message(account_id: str | None, m: dict) -> None:
+async def _transcode_chat_message(
+    account_id: str | None, m: dict, *, answered_backfill: bool = False,
+) -> None:
     """Upsert messages + fans + chats rows for one OF chat_message event.
 
     `m` is the payload after key-strip — i.e. the contents of
@@ -341,9 +382,9 @@ async def _transcode_chat_message(account_id: str | None, m: dict) -> None:
 
     OF sometimes omits fields; everything below copes with None.
     """
-    message_id = m.get("id")
+    message_id = subscriber_roster.valid_fan_id(m.get("id"))
     from_user = m.get("fromUser") or {}
-    fan_id = from_user.get("id")
+    fan_id = subscriber_roster.valid_fan_id(from_user.get("id") if isinstance(from_user, dict) else None)
     if not message_id or not fan_id or not account_id:
         # Without all three we can't form a primary key — log + bail.
         log.debug("chat_message missing message_id/fan_id/account_id: %s",
@@ -389,7 +430,12 @@ async def _transcode_chat_message(account_id: str | None, m: dict) -> None:
         return
 
     # Build the fields we need.
-    created_at = _parse_iso(m.get("createdAt")) or datetime.utcnow()
+    now = datetime.utcnow()
+    created_at = _parse_iso(m.get("createdAt")) or now
+    online_at = subscriber_roster.verified_online_timestamp(
+        str(account_id), from_user, event_type="api2_chat_message",
+        payload=m, message_at=created_at, now=now,
+    )
     price_cents = _to_cents(m.get("price"))
     # A tip's $ value rides in top-level `tipAmount` (DOLLARS), NOT `price` — OF
     # sends a tip as a chat_message with isTip=true and price=0 (the note the fan
@@ -451,13 +497,14 @@ async def _transcode_chat_message(account_id: str | None, m: dict) -> None:
         # New fan: insert with the fields OF gave us. Existing fan: bump
         # last_message_received_at and refresh display info, leaving
         # AI-extracted facts (his_age, hobbies, ...) untouched.
-        fan_stmt = sqlite_insert(Fan).values(
+        fan_stmt = subscriber_roster.upsert_insert(s, Fan).values(
             account_id=str(account_id),
             fan_id=int(fan_id),
             of_username=from_user.get("username"),
             of_display_name=from_user.get("name"),
             avatar_url=from_user.get("avatar"),
             last_message_received_at=created_at,
+            last_online_at=online_at,
             # Distinguish "real fan of our creator" vs "creator we follow."
             # `subscribedOn=True` would mean this person is subscribed to us
             # (= a real fan). `subscribedBy=True` means our account is
@@ -474,9 +521,23 @@ async def _transcode_chat_message(account_id: str | None, m: dict) -> None:
         # null out names captured earlier by a toast/online event — the root cause of
         # ~80% of fans showing no name. Only refresh these when OF actually gives them.
         on_conflict = {
-            "last_message_received_at": created_at,
-            "updated_at": datetime.utcnow(),
+            "last_message_received_at": case(
+                (
+                    or_(
+                        Fan.last_message_received_at.is_(None),
+                        Fan.last_message_received_at < created_at,
+                    ),
+                    created_at,
+                ),
+                else_=Fan.last_message_received_at,
+            ),
+            "updated_at": now,
         }
+        if online_at is not None:
+            on_conflict["last_online_at"] = case(
+                (or_(Fan.last_online_at.is_(None), Fan.last_online_at < online_at), online_at),
+                else_=Fan.last_online_at,
+            )
         if from_user.get("username"):
             on_conflict["of_username"] = from_user["username"]
         if from_user.get("name"):
@@ -495,25 +556,37 @@ async def _transcode_chat_message(account_id: str | None, m: dict) -> None:
         await s.execute(fan_stmt)
 
         # ── chats upsert ────────────────────────────────────────
-        # The "preview" we show in the inbox is the first ~120 chars of body,
-        # HTML-stripped just enough that it doesn't read raw <p> tags.
+        # Forward-only by last_message_id so an older backfilled message never
+        # rewinds a newer chat preview; synthetic mass-blast placeholder ids
+        # (>= _MASS_PLACEHOLDER_BASE) yield to any real message whose timestamp
+        # is >= last_message_at; equal real ids still update (edited text).
         preview = _strip_html(body)[:120]
+        mid_int = int(message_id)
+        is_newer = or_(
+            Chat.last_message_id.is_(None),
+            and_(Chat.last_message_id < _MASS_PLACEHOLDER_BASE, Chat.last_message_id <= mid_int),
+            and_(
+                Chat.last_message_id >= _MASS_PLACEHOLDER_BASE,
+                or_(Chat.last_message_at.is_(None), Chat.last_message_at <= created_at),
+            ),
+        )
         chat_stmt = sqlite_insert(Chat).values(
             account_id=str(account_id),
             fan_id=int(fan_id),
-            last_message_id=int(message_id),
+            last_message_id=mid_int,
             last_message_at=created_at,
             last_message_preview=preview,
-            unread_count=1 if direction == "in" else 0,
+            unread_count=1 if (direction == "in" and not answered_backfill) else 0,
         ).on_conflict_do_update(
             index_elements=["account_id", "fan_id"],
             set_={
-                "last_message_id": int(message_id),
-                "last_message_at": created_at,
-                "last_message_preview": preview,
-                # Increment unread only for inbound; don't reset to 1.
+                "last_message_id": case((is_newer, mid_int), else_=Chat.last_message_id),
+                "last_message_at": case((is_newer, created_at), else_=Chat.last_message_at),
+                "last_message_preview": case((is_newer, preview), else_=Chat.last_message_preview),
                 "unread_count": (
-                    Chat.unread_count + 1 if direction == "in" else Chat.unread_count
+                    Chat.unread_count + 1
+                    if (direction == "in" and not answered_backfill)
+                    else Chat.unread_count
                 ),
             },
         )
@@ -576,7 +649,36 @@ async def _transcode_chat_message(account_id: str | None, m: dict) -> None:
     # lane runs, tip_reward hands off after the picture). See
     # webhook_dispatch.on_inbound_image and plans/image-reply/PLAN.md §D2.
     is_media_dm = bool(media_ids or giphy_dm_id(m)) and not is_tip
-    if not is_media_dm:
+    if is_tip and tip_cents > 0:
+        # Reserve/dispatch tip handling BEFORE the words hook runs so
+        # on_inbound_message always observes the active tip_reward reservation
+        # and never double-texts mid-reward. ALWAYS fires for a recovered tip, even on
+        # answered_backfill; only the words are dropped there.
+        async def _dispatch_tip_then_words(
+            _aid: str = aid_s,
+            _fid: int = int(fan_id),
+            _mid: int = int(message_id),
+            _cents: int = int(tip_cents),
+            _words: bool = not answered_backfill,
+        ) -> None:
+            try:
+                from webhook_dispatch import on_inbound_tip
+                await on_inbound_tip(_aid, _fid, _mid, _cents)
+            except Exception:
+                log.debug("tip_reward dispatch hook failed", exc_info=True)
+            if not _words:
+                return
+            try:
+                from webhook_dispatch import on_inbound_message
+                await on_inbound_message(_aid, _fid, _mid)
+            except Exception:
+                log.debug("webhook_dispatch hook failed", exc_info=True)
+
+        try:
+            asyncio.create_task(_dispatch_tip_then_words())
+        except Exception:
+            log.debug("tip_then_words task schedule failed", exc_info=True)
+    elif not answered_backfill and not is_media_dm:
         try:
             from webhook_dispatch import on_inbound_message
             asyncio.create_task(
@@ -585,18 +687,8 @@ async def _transcode_chat_message(account_id: str | None, m: dict) -> None:
         except Exception:
             log.debug("webhook_dispatch hook failed", exc_info=True)
 
-    # tip_reward: a fan tip rides on this inbound message (isTip; $ in tipAmount,
-    # captured as tip_cents — price is 0 for a tip). Kick the (gated) image-reward
-    # automation in real time. Separate hook from on_inbound_message so it fires
-    # even on a terminal-stage fan.
-    if is_tip and tip_cents > 0:
-        try:
-            from webhook_dispatch import on_inbound_tip
-            asyncio.create_task(
-                on_inbound_tip(aid_s, int(fan_id), int(message_id), int(tip_cents))
-            )
-        except Exception:
-            log.debug("tip_reward dispatch hook failed", exc_info=True)
+    if answered_backfill:
+        return
     # Inbound IMAGE (a fan-sent photo, NOT a tip) = a buying signal. Kick the
     # (gated, default-OFF) image-reply / closer hook in real time. Separate from
     # the tip hook above: a tip-with-media is the tip path's; a bare media DM is
@@ -752,8 +844,10 @@ async def _transcode_ppv_unlock(
         )
         return
     raw = dump_capped(payload)
+    import _ppv_reconcile
     async with get_session() as s:
-        await _record_inbound_payment(
+        await _ppv_reconcile.begin_immediate(s)
+        revenue_valid = await _record_inbound_payment(
             s,
             account_id=str(account_id),
             fan_id=int(fan_id),
@@ -764,10 +858,30 @@ async def _transcode_ppv_unlock(
             raw=raw,
         )
 
-    # Post-commit cache invalidation. See `_transcode_chat_message` for the
-    # ordering rationale.
+    # Post-commit ownership stamp & cache invalidation.
     aid_s = str(account_id)
+    if revenue_valid:
+        try:
+            import ownership
+            await ownership.try_stamp_message(
+                aid_s, int(fan_id), int(message_id),
+                price_cents=amount_cents, context="ws_unlock",
+            )
+        except Exception:
+            log.debug("ws_unlock ownership stamp failed account=%s fan=%s msg=%s",
+                      aid_s, fan_id, message_id, exc_info=True)
+        try:
+            from automations import _reply_owner
+            await _reply_owner.maybe_enqueue_script_offer_reconcile(
+                aid_s, int(fan_id), int(message_id),
+            )
+        except Exception:
+            log.debug("ws_unlock script reconcile trigger failed account=%s fan=%s msg=%s",
+                      aid_s, fan_id, message_id, exc_info=True)
     relay_cache.invalidate_money_feeds(aid_s, fan_id)
+
+    if not revenue_valid:
+        return
 
     # Tell the browser a sale landed — same event the ledger ingest emits, so
     # the fan drawer's revenue caches refresh on the spot instead of waiting
@@ -797,22 +911,84 @@ async def _record_inbound_payment(
     amount_cents: int,
     occurred_at: datetime,
     raw: str,
-) -> None:
+) -> bool:
     """Insert a Transaction + bump fans.lifetime_spend_cents — idempotent
-    on (account_id, fan_id, message_id, kind). No unique index exists yet
-    (would need a migration), so we SELECT-then-INSERT inside the caller's
-    session. Safe because the WS pump processes events serially per
-    account."""
-    existing = await s.execute(
-        select(Transaction.id).where(
-            Transaction.account_id == account_id,
-            Transaction.fan_id == fan_id,
-            Transaction.message_id == message_id,
-            Transaction.kind == kind,
-        ).limit(1)
-    )
-    if existing.scalar() is not None:
-        return  # already recorded — don't double-count
+    on (account_id, fan_id, message_id) and merged with ledger `ppv_message` and `tip` rows
+    so WS and ledger never double-count or link a second same-price message.
+
+    Returns True if the payment is revenue-bearing (safe to stamp ownership),
+    False when matched to an already-reversed/non-revenue ledger row."""
+    if kind == "ppv":
+        import _ppv_reconcile
+        await _ppv_reconcile.begin_immediate(s)
+
+        existing = (await s.execute(
+            select(Transaction).where(
+                Transaction.account_id == account_id,
+                Transaction.fan_id == fan_id,
+                Transaction.message_id == message_id,
+                Transaction.kind.in_(("ppv", "ppv_message")),
+            ).limit(1)
+        )).scalar_one_or_none()
+        if existing is not None:
+            is_rev = existing.status in _ppv_reconcile.PPV_REVENUE_STATUSES
+            if is_rev:
+                msg_obj = await s.get(Message, (account_id, fan_id, message_id))
+                if msg_obj is not None:
+                    msg_obj.is_paid = True
+                    if msg_obj.purchased_at is None:
+                        msg_obj.purchased_at = occurred_at
+            return is_rev
+
+        # If ledger ingested first and left message_id=NULL (ambiguous among two+
+        # same-price PPVs, or reversed/refund_pending), bind this exact WS
+        # message_id to the matching unlinked ledger row instead of creating a
+        # duplicate Transaction or crediting a charged-back payment.
+        ledger_row = await _ppv_reconcile.find_unlinked_ledger_for_ws(
+            s, account_id, fan_id, amount_cents, occurred_at, message_id=message_id
+        )
+        if ledger_row is not None:
+            ledger_row.message_id = message_id
+            is_rev = ledger_row.status in _ppv_reconcile.PPV_REVENUE_STATUSES
+            if is_rev:
+                msg_obj = await s.get(Message, (account_id, fan_id, message_id))
+                if msg_obj is not None:
+                    msg_obj.is_paid = True
+                    if msg_obj.purchased_at is None:
+                        msg_obj.purchased_at = ledger_row.occurred_at or occurred_at
+            log.info(
+                "ppv_ws_bound_unlinked_ledger account=%s fan=%s msg=%s tx_id=%s status=%s",
+                account_id, fan_id, message_id, ledger_row.id, ledger_row.status,
+            )
+            return is_rev
+    else:
+        existing = await s.execute(
+            select(Transaction.id).where(
+                Transaction.account_id == account_id,
+                Transaction.fan_id == fan_id,
+                Transaction.message_id == message_id,
+                Transaction.kind == kind,
+            ).limit(1)
+        )
+        if existing.scalar() is not None:
+            return True  # already recorded — don't double-count
+        if kind == "tip":
+            import _ppv_reconcile
+            ledger_row = await _ppv_reconcile.find_unlinked_ledger_for_ws(
+                s, account_id, fan_id, amount_cents, occurred_at,
+                kind="tip", window_s=_ppv_reconcile.TIP_MERGE_WINDOW_S,
+            )
+            if ledger_row is not None:
+                # The ledger insert already credited the fan and drew a stand-in bubble.
+                # Each message claims one row, so a second real tip keeps its own.
+                from transaction_ingest import drop_synthetic_tip_message
+                ledger_row.message_id = message_id
+                await drop_synthetic_tip_message(s, ledger_row)
+                log.info(
+                    "tip_ws_bound_unlinked_ledger account=%s fan=%s msg=%s tx_id=%s status=%s",
+                    account_id, fan_id, message_id, ledger_row.id, ledger_row.status,
+                )
+                return ledger_row.status in _ppv_reconcile.PPV_REVENUE_STATUSES
 
     s.add(Transaction(
         account_id=account_id,
@@ -823,19 +999,26 @@ async def _record_inbound_payment(
         currency="USD",
         occurred_at=occurred_at,
         raw_json=raw,
+        source="ws",
     ))
+
+    if kind == "ppv":
+        msg_obj = await s.get(Message, (account_id, fan_id, message_id))
+        if msg_obj is not None:
+            msg_obj.is_paid = True
+            if msg_obj.purchased_at is None:
+                msg_obj.purchased_at = occurred_at
 
     # Bump the denormalized rollup so the FanDrawer's lifetime-spend
     # stat is one indexed read instead of a SUM(amount_cents) every open.
-    fan = await s.get(Fan, (account_id, fan_id))
-    if fan is not None:
-        fan.lifetime_spend_cents = (fan.lifetime_spend_cents or 0) + amount_cents
-        fan.updated_at = datetime.utcnow()
+    from transaction_ingest import _bump_lifetime
+    await _bump_lifetime(s, account_id, fan_id, amount_cents)
 
     log.info(
         "transaction persisted: account=%s fan=%s kind=%s amount=%s",
         account_id, fan_id, kind, amount_cents,
     )
+    return True
 
 
 def _strip_html(s: str) -> str:

@@ -41,10 +41,13 @@ export function ErrorBadge() {
   const clear = useMutation({
     mutationFn: () => relay.delete<{ ok: boolean; deleted: number }>("/admin/errors?since_hours=24"),
     onSuccess: () => {
+      qc.setQueryData<ErrorListResp>(["app-errors", "count"], (prev) =>
+        prev ? { ...prev, count: 0, list: [] } : prev,
+      );
       qc.setQueryData<ErrorListResp>(["app-errors", "recent"], (prev) =>
         prev ? { ...prev, count: 0, list: [] } : prev,
       );
-      qc.invalidateQueries({ queryKey: ["app-errors", "recent"] });
+      qc.invalidateQueries({ queryKey: ["app-errors"] });
       setOpen(false);
     },
   });
@@ -52,15 +55,23 @@ export function ErrorBadge() {
   // Defer the first /admin/errors fetch by ~1s so it doesn't compete
   // with the chat-list fetch for relay threads on cold load. Also skip
   // polling entirely below lg (1024px) where this badge is CSS-hidden
-  // (`hidden lg:block`), so phones don't download 50 stack-traced error
-  // rows they can never render.
+  // (`hidden lg:block`), so phones don't download error rows they can
+  // never render. Poll count-only while closed; load full stack traces
+  // only when the user opens the popover.
   const ready = useDeferredMount(1000);
   const isDesktop = useMinWidth(1024);
-  const q = useQuery<ErrorListResp>({
-    queryKey: ["app-errors", "recent"],
-    queryFn: () => relay.get<ErrorListResp>("/admin/errors?since_hours=24&limit=50"),
+  const countQ = useQuery<ErrorListResp>({
+    queryKey: ["app-errors", "count"],
+    queryFn: () => relay.get<ErrorListResp>("/admin/errors?since_hours=24&limit=50&include_details=false"),
     enabled: ready && isDesktop,
     refetchInterval: 5 * 60_000,
+    refetchOnWindowFocus: false,
+    staleTime: 30_000,
+  });
+  const listQ = useQuery<ErrorListResp>({
+    queryKey: ["app-errors", "recent"],
+    queryFn: () => relay.get<ErrorListResp>("/admin/errors?since_hours=24&limit=50"),
+    enabled: ready && isDesktop && open,
     refetchOnWindowFocus: false,
     staleTime: 30_000,
   });
@@ -79,7 +90,7 @@ export function ErrorBadge() {
     };
   }, [open]);
 
-  const count = q.data?.count ?? 0;
+  const count = (open && listQ.data ? listQ.data.count : countQ.data?.count) ?? 0;
   if (count === 0 && !open) return null;
 
   return (
@@ -105,7 +116,7 @@ export function ErrorBadge() {
             <div className="text-sm font-semibold">Recent errors</div>
             <div className="flex items-center gap-2">
               <span className="text-[11px] text-fg-dim">
-                {count} in {q.data?.since_hours ?? 24}h
+                {count} in {listQ.data?.since_hours ?? countQ.data?.since_hours ?? 24}h
               </span>
               {count > 0 && (
                 <button
@@ -121,13 +132,13 @@ export function ErrorBadge() {
             </div>
           </header>
           <div className="flex-1 overflow-y-auto">
-            {q.isLoading && (
+            {listQ.isLoading && (
               <div className="p-3 text-xs text-fg-dim">Loading…</div>
             )}
-            {!q.isLoading && count === 0 && (
+            {!listQ.isLoading && count === 0 && (
               <div className="p-3 text-xs text-fg-dim">No errors. 🎉</div>
             )}
-            {q.data?.list.map((row) => (
+            {listQ.data?.list.map((row) => (
               <ErrorEntry key={row.id} row={row} />
             ))}
           </div>

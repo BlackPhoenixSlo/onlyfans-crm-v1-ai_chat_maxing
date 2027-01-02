@@ -45,14 +45,14 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import Any, Literal
 
-from sqlalchemy import select, text
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 import accounts as account_registry
 from attribution_backfill import attribute_orphans
 from cadence import boot_grace
 import client_pool
-from db.engine import engine, get_session
+from db.engine import get_session
 import fansly_backend
 import fansly_revenue
 from db.models import (
@@ -288,8 +288,9 @@ async def _fingerprint_lookup(s, account_id: str, parsed: dict) -> Transaction |
         return None
     tol = max(10, amount // 100)
     lo, hi = amount - tol, amount + tol
-    t_lo = parsed["occurred_at"] - timedelta(seconds=300)
-    t_hi = parsed["occurred_at"] + timedelta(seconds=300)
+    from _ppv_reconcile import TIP_MERGE_WINDOW_S
+    t_lo = parsed["occurred_at"] - timedelta(seconds=TIP_MERGE_WINDOW_S)
+    t_hi = parsed["occurred_at"] + timedelta(seconds=TIP_MERGE_WINDOW_S)
     res = await s.execute(
         select(Transaction).where(
             Transaction.account_id == account_id,
@@ -410,7 +411,14 @@ async def _select_ppv_link_candidate(
     if not candidates or len(candidates) >= _PPV_LINK_CANDIDATE_CAP:
         return (None, "no_candidate" if not candidates else "ambiguous")
     if len(candidates) == 1:
-        return (candidates[0], "ok")
+        only = candidates[0]
+        if not only.is_paid:
+            import _ppv_reconcile
+            if await _ppv_reconcile.has_unpromoted_ws_ppv(
+                s, account_id, fan_id, amount_cents, occurred_at
+            ):
+                return (None, "ambiguous")
+        return (only, "ok")
     paid = [m for m in candidates if m.is_paid]
     if len(paid) != 1:
         return (None, "ambiguous")  # leave for the manual panel
@@ -509,6 +517,17 @@ async def _synthesize_tip_message(
     await s.execute(stmt)
     log.info("ingest_tx_synth_tip_msg account=%s fan=%s tx=%s msg=%s cents=%d",
              account_id, fan_id, tx.id, synth_id, amount_cents or 0)
+
+
+async def drop_synthetic_tip_message(s, tx: Transaction) -> None:
+    """The real chat message of `tx` arrived: remove the row `_synthesize_tip_message` wrote."""
+    await s.execute(delete(Message).where(
+        Message.account_id == tx.account_id,
+        Message.fan_id == tx.fan_id,
+        Message.message_id == _TIP_MSG_ID_BASE + int(tx.id),
+        Message.direction == "in",
+        Message.is_tip.is_(True),
+    ))
 
 
 async def relink_orphan_ppvs(
@@ -622,10 +641,19 @@ async def relink_orphan_ppvs(
                         {"tx_id": int(tx_id), "message_id": int(msg.message_id)}
                     )
                     continue  # read-only: no mutation, session commits nothing
+                # A live unlock can bind this payment to its real message after the reads above.
+                claimed = await s.execute(
+                    update(Transaction)
+                    .where(Transaction.id == tx_id, Transaction.message_id.is_(None))
+                    .values(message_id=msg.message_id)
+                )
+                if claimed.rowcount != 1:
+                    await s.rollback()
+                    stats["conflict_skipped"] += 1
+                    continue
                 if stamp_paid:
                     msg.is_paid = True
                     msg.purchased_at = occ
-                tx.message_id = msg.message_id
                 await s.commit()
                 stats["linked"] += 1
                 stats["journal"].append(
@@ -643,6 +671,14 @@ async def relink_orphan_ppvs(
                         str(aid), int(fid), int(msg.message_id),
                         price_cents=int(cents or 0),
                         context=f"relink tx={tx_id}")
+                    try:
+                        from automations import _reply_owner
+                        await _reply_owner.maybe_enqueue_script_offer_reconcile(
+                            str(aid), int(fid), int(msg.message_id),
+                        )
+                    except Exception:
+                        log.debug("relink script reconcile trigger failed account=%s fan=%s msg=%s",
+                                  aid, fid, int(msg.message_id), exc_info=True)
             except IntegrityError:
                 await s.rollback()
                 stats["conflict_skipped"] += 1
@@ -698,62 +734,49 @@ async def _bump_lifetime(s, account_id: str, fan_id: int, amount_cents: int) -> 
     fan.updated_at = datetime.utcnow()
 
 
-async def _apply_refund_delta(account_id: str, fan_id: int, prev_amount_cents: int) -> None:
-    """SELECT-then-UPDATE on fans.lifetime_spend_cents needs writer-lock
-    serialization. SQLite's busy_timeout does NOT cover SQLITE_BUSY_SNAPSHOT
-    (a snapshot conflict, not a lock-wait). Open a fresh connection in
-    AUTOCOMMIT mode and issue BEGIN IMMEDIATE upfront so the read-modify-write
-    pair is atomic against any concurrent writer."""
-    await _apply_lifetime_delta(account_id, fan_id, -prev_amount_cents)
-
-
-async def _apply_lifetime_delta(account_id: str, fan_id: int, delta_cents: int) -> None:
-    """Signed-delta sibling of _apply_refund_delta. Same BEGIN IMMEDIATE
-    serialization rationale."""
+async def _apply_lifetime_delta(s, account_id: str, fan_id: int, delta_cents: int) -> None:
+    """Signed delta, floored at 0. One UPDATE statement, so no concurrent writer
+    can slip between the read and the write."""
     if delta_cents == 0:
         return
-    async with engine.connect() as conn:
-        conn = await conn.execution_options(isolation_level="AUTOCOMMIT")
-        await conn.execute(text("BEGIN IMMEDIATE"))
-        try:
-            cur = await conn.execute(
-                text(
-                    "SELECT lifetime_spend_cents FROM fans "
-                    "WHERE account_id=:aid AND fan_id=:fid"
-                ),
-                {"aid": account_id, "fid": fan_id},
-            )
-            row = cur.first()
-            if row is None:
-                await conn.execute(text("COMMIT"))
-                return
-            new_val = max(0, (row[0] or 0) + delta_cents)
-            await conn.execute(
-                text(
-                    "UPDATE fans SET lifetime_spend_cents=:v, "
-                    "updated_at=CURRENT_TIMESTAMP "
-                    "WHERE account_id=:aid AND fan_id=:fid"
-                ),
-                {"v": new_val, "aid": account_id, "fid": fan_id},
-            )
-            await conn.execute(text("COMMIT"))
-        except Exception:
-            await conn.execute(text("ROLLBACK"))
-            raise
+    res = await s.execute(
+        text(
+            "UPDATE fans SET lifetime_spend_cents="
+            "MAX(0, COALESCE(lifetime_spend_cents, 0) + :d), "
+            "updated_at=CURRENT_TIMESTAMP "
+            "WHERE account_id=:aid AND fan_id=:fid"
+        ),
+        {"d": delta_cents, "aid": account_id, "fid": fan_id},
+    )
+    # First seen reversed, so no insert ever made his row (see _bump_lifetime).
+    if res.rowcount == 0 and delta_cents > 0:
+        await s.execute(sqlite_insert(Fan).values(
+            account_id=account_id, fan_id=fan_id, source="ledger", lifetime_spend_cents=delta_cents))
+
+
+# Ledger columns mirrored from OF onto an existing row. The batch skip in
+# _write_page_rows and the patch in _write_one must agree on this set, or a
+# changed row is skipped forever.
+_LEDGER_MIRROR_FIELDS = (
+    "status", "cleared_at", "amount_cents", "net_cents", "fee_cents",
+    "vat_cents", "description", "raw_json", "payout_pending_days",
+)
 
 
 def _tx_row_matches(prev: Transaction, parsed: dict) -> bool:
-    return (
-        prev.status == parsed["status"]
-        and prev.cleared_at == parsed["cleared_at"]
-        and prev.amount_cents == parsed["amount_cents"]
-        and prev.net_cents == parsed["net_cents"]
-        and prev.fee_cents == parsed["fee_cents"]
-        and prev.vat_cents == parsed["vat_cents"]
-        and prev.description == parsed["description"]
-        and prev.raw_json == parsed["raw_json"]
-        and prev.payout_pending_days == parsed["payout_pending_days"]
-    )
+    return all(getattr(prev, f) == parsed[f] for f in _LEDGER_MIRROR_FIELDS)
+
+
+def _apply_mirror(row: Transaction, parsed: dict) -> None:
+    for f in _LEDGER_MIRROR_FIELDS:
+        setattr(row, f, parsed[f])
+
+
+def _scalar_pid(raw) -> str | int | None:
+    """OF row id if it is a bindable/hashable scalar, else None (list/dict ids
+    must not reach a set or an IN clause)."""
+    pid = raw.get("id") if isinstance(raw, dict) else None
+    return pid if isinstance(pid, (str, int)) else None
 
 
 async def _write_page_rows(
@@ -772,7 +795,7 @@ async def _write_page_rows(
                         raw.get("id") if isinstance(raw, dict) else None,
                         exc_info=True)
 
-    pids = [p["provider_id"] for _, p in parsed_page if p["provider_id"]]
+    pids = [pid for raw, _ in parsed_page if (pid := _scalar_pid(raw))]
     existing_by_pid: dict[str, Transaction] = {}
     if pids:
         try:
@@ -795,19 +818,25 @@ async def _write_page_rows(
     min_ts: datetime | None = None
     max_ts: datetime | None = None
     for raw, parsed in parsed_page:
-        occ = parsed["occurred_at"]
+        # Raw createdAt, not parsed["occurred_at"] (which defaults to utcnow()
+        # and would advance newest_seen_occurred_at to now).
+        occ = _parse_iso(raw.get("createdAt"))
         if occ is not None:
             if min_ts is None or occ < min_ts:
                 min_ts = occ
             if max_ts is None or occ > max_ts:
                 max_ts = occ
-        pid = parsed["provider_id"]
-        prev_row = existing_by_pid.get(str(pid)) if isinstance(pid, (str, int)) else None
+        pid = _scalar_pid(raw)
+        prev_row = existing_by_pid.get(str(pid)) if pid is not None else None
         if prev_row is not None and _tx_row_matches(prev_row, parsed):
             patched += 1
             continue
+        if pid is not None:
+            # Snapshot is stale once this pid is written; a duplicate later in
+            # the page must go through _write_one too.
+            existing_by_pid.pop(str(pid), None)
         try:
-            ins, pat = await _write_one(account_id, raw)
+            ins, pat = await _write_one(account_id, raw, parsed=parsed)
         except Exception:
             log.warning("%s account=%s provider=%s",
                         log_tag, account_id,
@@ -819,10 +848,13 @@ async def _write_page_rows(
     return inserted, patched, min_ts, max_ts
 
 
-async def _write_one(account_id: str, raw: dict) -> tuple[int, int]:
+async def _write_one(account_id: str, raw: dict, *,
+                     parsed: dict | None = None) -> tuple[int, int]:
     """Returns (inserted, patched). One transaction per row. See the module
-    docstring for the 3-step dedup contract."""
-    parsed = _parse_row(raw)
+    docstring for the 3-step dedup contract. `parsed` = `_parse_row(raw)` when
+    the caller already has it."""
+    if parsed is None:
+        parsed = _parse_row(raw)
     if not parsed["provider_id"]:
         log.info("ingest_tx_skip no_provider_id account=%s", account_id)
         return (0, 0)
@@ -838,12 +870,14 @@ async def _write_one(account_id: str, raw: dict) -> tuple[int, int]:
         _ENABLE_PPV_FINGERPRINT and raw_kind.startswith("ppv")
     )
 
-    refund_flip_pending: tuple[int, int] | None = None  # (fan_id, prev_amount)
     lifetime_delta_pending: tuple[int, int] | None = None  # (fan_id, delta_cents)
     ownership_stamp_pending: tuple[int, int, int] | None = None  # (fan_id, message_id, cents)
     broadcast_reason: str | None = None  # set when the row is news, not a re-poll
 
     async with get_session() as s:
+        if raw_kind in ("ppv_message", "tip"):
+            import _ppv_reconcile
+            await _ppv_reconcile.begin_immediate(s)
         # Step 1: existing row by provider_id (re-poll, status flip).
         prev = (await s.execute(
             select(Transaction).where(
@@ -855,26 +889,11 @@ async def _write_one(account_id: str, raw: dict) -> tuple[int, int]:
             kind = prev.kind
             prev_status = prev.status
             prev_amount = prev.amount_cents
-            if (
-                prev.status != parsed["status"]
-                or prev.cleared_at != parsed["cleared_at"]
-                or prev.amount_cents != parsed["amount_cents"]
-                or prev.net_cents != parsed["net_cents"]
-                or prev.fee_cents != parsed["fee_cents"]
-                or prev.vat_cents != parsed["vat_cents"]
-                or prev.description != parsed["description"]
-                or prev.raw_json != parsed["raw_json"]
-                or prev.payout_pending_days != parsed["payout_pending_days"]
-            ):
-                prev.status = parsed["status"]
-                prev.cleared_at = parsed["cleared_at"]
-                prev.amount_cents = parsed["amount_cents"]
-                prev.net_cents = parsed["net_cents"]
-                prev.fee_cents = parsed["fee_cents"]
-                prev.vat_cents = parsed["vat_cents"]
-                prev.description = parsed["description"]
-                prev.raw_json = parsed["raw_json"]
-                prev.payout_pending_days = parsed["payout_pending_days"]
+            lifetime_fid = prev.fan_id or parsed["fan_id"]
+            before = 0 if prev_status in _NON_REVENUE_STATUSES else int(prev_amount or 0)
+            after = 0 if parsed["status"] in _NON_REVENUE_STATUSES else parsed["amount_cents"]
+            if not _tx_row_matches(prev, parsed):
+                _apply_mirror(prev, parsed)
             if prev_status != parsed["status"]:
                 log.info(
                     "ingest_tx_status_flip provider=%s old=%s new=%s",
@@ -894,12 +913,67 @@ async def _write_one(account_id: str, raw: dict) -> tuple[int, int]:
                     "ingest_tx_chargeback provider=%s amount=%d",
                     parsed["provider_id"], prev_amount,
                 )
-                # Defer the fan UPDATE to outside this session so the
-                # BEGIN IMMEDIATE in _apply_refund_delta is the only writer
-                # touching the fan row in its critical section.
-                refund_flip_pending = (parsed["fan_id"], prev_amount)
+            elif (
+                prev.kind in ("ppv", "ppv_message")
+                and parsed["status"] in ("cleared", "pending")
+                and prev_status not in ("cleared", "pending")
+                and prev.message_id is not None
+                and (prev.fan_id or parsed["fan_id"])
+            ):
+                fid_rev = int(prev.fan_id or parsed["fan_id"])
+                msg_rev = await s.get(Message, (account_id, fid_rev, int(prev.message_id)))
+                if msg_rev is not None:
+                    msg_rev.is_paid = True
+                    if msg_rev.purchased_at is None:
+                        msg_rev.purchased_at = parsed["occurred_at"]
+                ownership_stamp_pending = (
+                    fid_rev,
+                    int(prev.message_id),
+                    int(prev.amount_cents or parsed["amount_cents"] or 0),
+                )
+            if lifetime_fid:
+                lifetime_delta_pending = (lifetime_fid, after - before)
             # session commits on context exit
             after_session_kind = "patched"
+
+        elif raw_kind == "ppv_message" and parsed["fan_id"]:
+            import _ppv_reconcile
+
+            kind = raw_kind
+            ws_row = await _ppv_reconcile.find_ws_ppv_for_ledger(
+                s, account_id, parsed["fan_id"], parsed["amount_cents"], parsed["occurred_at"]
+            )
+            if ws_row is not None:
+                prev_ws_amount = ws_row.amount_cents or 0
+                ws_row.provider_transaction_id = parsed["provider_id"]
+                ws_row.kind = kind
+                ws_row.source = "ledger"
+                _apply_mirror(ws_row, parsed)
+                is_non_rev = parsed["status"] in _NON_REVENUE_STATUSES
+                lifetime_delta_pending = (
+                    parsed["fan_id"], (0 if is_non_rev else parsed["amount_cents"]) - prev_ws_amount)
+                if not is_non_rev and ws_row.message_id is not None:
+                    msg_obj = await s.get(
+                        Message, (account_id, int(parsed["fan_id"]), int(ws_row.message_id))
+                    )
+                    if msg_obj is not None:
+                        msg_obj.is_paid = True
+                        if msg_obj.purchased_at is None:
+                            msg_obj.purchased_at = parsed["occurred_at"]
+                    ownership_stamp_pending = (
+                        int(parsed["fan_id"]),
+                        int(ws_row.message_id),
+                        int(parsed["amount_cents"] or 0),
+                    )
+                log.info(
+                    "ingest_tx_ppv_ws_merge account=%s fan=%s msg=%s provider=%s amount=%d status=%s",
+                    account_id, parsed["fan_id"], ws_row.message_id,
+                    parsed["provider_id"], parsed["amount_cents"], parsed["status"],
+                )
+                broadcast_reason = "status_flip" if is_non_rev else "ledger_promote"
+                after_session_kind = "patched"
+            else:
+                after_session_kind = "inserted"
 
         elif fingerprint_eligible:
             kind = await _maybe_promote_to_rebill(s, account_id, parsed["fan_id"], raw_kind)
@@ -908,34 +982,15 @@ async def _write_one(account_id: str, raw: dict) -> tuple[int, int]:
                 prev_ws_amount = ws_row.amount_cents or 0
                 ws_row.provider_transaction_id = parsed["provider_id"]
                 ws_row.source = "ledger"
-                ws_row.status = parsed["status"]
-                ws_row.cleared_at = parsed["cleared_at"]
-                ws_row.amount_cents = parsed["amount_cents"]
-                ws_row.net_cents = parsed["net_cents"]
-                ws_row.fee_cents = parsed["fee_cents"]
-                ws_row.vat_cents = parsed["vat_cents"]
-                ws_row.description = parsed["description"]
-                ws_row.raw_json = parsed["raw_json"]
-                ws_row.payout_pending_days = parsed["payout_pending_days"]
+                _apply_mirror(ws_row, parsed)
                 log.info(
                     "ingest_tx_fingerprint_match account=%s fan=%s "
                     "provider=%s amount=%d kind=%s prev_amount=%d",
                     account_id, parsed["fan_id"], parsed["provider_id"],
                     parsed["amount_cents"], kind, prev_ws_amount,
                 )
-                # WS pump already bumped lifetime_spend_cents by prev_ws_amount
-                # at event_transcoder.py:378-381. Reconcile against the
-                # authoritative ledger amount. Skip if status went non-revenue
-                # (rare on first ledger sight of a tip — out of scope here).
-                if (
-                    parsed["fan_id"]
-                    and parsed["status"] not in _NON_REVENUE_STATUSES
-                    and parsed["amount_cents"] != prev_ws_amount
-                ):
-                    lifetime_delta_pending = (
-                        parsed["fan_id"],
-                        parsed["amount_cents"] - prev_ws_amount,
-                    )
+                after = 0 if parsed["status"] in _NON_REVENUE_STATUSES else parsed["amount_cents"]
+                lifetime_delta_pending = (parsed["fan_id"], after - prev_ws_amount)
                 broadcast_reason = "ledger_promote"
                 after_session_kind = "patched"
             else:
@@ -973,6 +1028,7 @@ async def _write_one(account_id: str, raw: dict) -> tuple[int, int]:
                     amount_cents=parsed["amount_cents"],
                     occurred_at=parsed["occurred_at"],
                     tx=new_tx,
+                    stamp_paid=parsed["status"] not in _NON_REVENUE_STATUSES,
                 )
                 # The linked message is PAID → its media is OWNED. Deferred to
                 # after this session commits (ownership opens its own session;
@@ -980,7 +1036,7 @@ async def _write_one(account_id: str, raw: dict) -> tuple[int, int]:
                 # every lane the linker reaches: catalog offers, priced
                 # teasers (VaultSend rows keyed by message id) and mass
                 # placeholders (media via the broadcast cache).
-                if new_tx.message_id is not None:
+                if new_tx.message_id is not None and parsed["status"] not in _NON_REVENUE_STATUSES:
                     ownership_stamp_pending = (
                         int(parsed["fan_id"]), int(new_tx.message_id),
                         int(parsed["amount_cents"] or 0),
@@ -1005,22 +1061,12 @@ async def _write_one(account_id: str, raw: dict) -> tuple[int, int]:
                     )
             broadcast_reason = "insert"
 
-    # Apply the chargeback delta after the row UPDATE committed. BEGIN
-    # IMMEDIATE inside _apply_refund_delta serializes against any other
-    # writer. Tradeoff: if this call fails between the two, the row stays
-    # marked chargedback but the fan counter is stale; the next tick won't
-    # re-fire (prev_status == new_status), so manual repair would be needed.
-    # Acceptable at our scale; surfaced via the chargeback log line above.
-    if refund_flip_pending is not None:
-        fan_id, prev_amount = refund_flip_pending
-        await _apply_refund_delta(account_id, fan_id, prev_amount)
-
-    # Same BEGIN IMMEDIATE rationale as the refund path. WS pump's original
-    # bump used the WS-observed amount; ledger arrived with the canonical
-    # amount and we patched the row above, so reconcile the counter too.
-    if lifetime_delta_pending is not None:
-        fan_id, delta = lifetime_delta_pending
-        await _apply_lifetime_delta(account_id, fan_id, delta)
+        # What this row counts for now minus what it was already credited with (by the
+        # WS pump or an earlier poll). Commits with the row: the next poll skips a row
+        # that did not change, so a delta lost here would never be repaired.
+        if lifetime_delta_pending is not None:
+            fan_id, delta = lifetime_delta_pending
+            await _apply_lifetime_delta(s, account_id, fan_id, delta)
 
     # Ownership stamp for the freshly-linked PPV buy (best-effort by contract —
     # see ownership.try_stamp_message; the purchases-notification poll re-stamps
@@ -1029,6 +1075,14 @@ async def _write_one(account_id: str, raw: dict) -> tuple[int, int]:
         fan_id, msg_id, cents = ownership_stamp_pending
         await ownership.try_stamp_message(
             account_id, fan_id, msg_id, price_cents=cents, context="ingest")
+        try:
+            from automations import _reply_owner
+            await _reply_owner.maybe_enqueue_script_offer_reconcile(
+                account_id, int(fan_id), int(msg_id),
+            )
+        except Exception:
+            log.debug("ingest script reconcile trigger failed account=%s fan=%s msg=%s",
+                      account_id, fan_id, msg_id, exc_info=True)
 
     # Announce news (insert / promote / status flip) to SSE subscribers AFTER
     # the commit, so the browser's refetch can't race the write. The frontend
@@ -1447,8 +1501,8 @@ async def run_one_tick(account_id: str, *, mode: str = "refresh") -> dict:
                         floor_reached = True
                         break
                     page_ids = {
-                        raw.get("id") for raw in rows
-                        if isinstance(raw, dict) and raw.get("id") is not None
+                        pid for raw in rows
+                        if (pid := _scalar_pid(raw)) is not None
                     }
                     if page_ids and page_ids <= seen_tx_ids:
                         log.warning(
@@ -1711,7 +1765,7 @@ async def start_fast_poll() -> None:
 # re-read fastpath is capped at 20 messages, so the ingest IS the signal
 # (see project_offer_stuck_ambiguous_linker_and_fast_poll). They run around the
 # clock, so their purchase detection cannot wait for someone to open the app.
-_SELLING_KINDS = ("ai_chatter", "welcome_chatter_for_info", "ppv_send", "tip_request",
+_SELLING_KINDS = ("ai_chatter", "script_chatter", "welcome_chatter_for_info", "ppv_send", "tip_request",
                   "reengage_buyers")
 
 
@@ -1737,7 +1791,20 @@ async def _fast_poll_account_ids() -> set[str]:
             .where(AutomationRule.kind.in_(_SELLING_KINDS),
                    AutomationRule.is_enabled.is_(True))
         )).all()}
-    return selling | await _online_account_ids()
+        # Keep 30s unlock detection alive while draining or while live script PPV offers
+        # remain open so paid unlocks & owed P15 bonuses never wait 10 minutes.
+        from db.models import AccountAiConfig, ContentOffer
+        draining = {r[0] for r in (await s.execute(
+            select(AccountAiConfig.account_id)
+            .where(AccountAiConfig.reply_owner == "draining")
+        )).all()}
+        open_offer_accts = {r[0] for r in (await s.execute(
+            select(ContentOffer.account_id)
+            .where(ContentOffer.status.in_(("open", "superseded")),
+                   ContentOffer.issuer_kind == "script_chatter")
+            .distinct()
+        )).all()}
+    return selling | draining | open_offer_accts | await _online_account_ids()
 
 
 async def _online_account_ids() -> set[str]:

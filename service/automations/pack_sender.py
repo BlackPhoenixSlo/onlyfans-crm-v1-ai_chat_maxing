@@ -1009,6 +1009,16 @@ async def _deliver(client, plan: PackPlan, *, voice_line: str | None,
                     account_id, fan_id, _why)
         return {"status": "refused", "reason": f"audience:{_why}"}
 
+    # Reply-owner fence at the shared priced-pack wire chokepoint: every legacy
+    # caller (`ai_chatter`, `autoreply`, `welcome_chatter_for_info`, `sell_lane`)
+    # lands here after multi-second LLM calls, so recheck ownership right before
+    # charging a card.
+    from . import _reply_owner as _ro
+    if not await _ro.still_owns_fan(account_id, "ai_chatter", fan_id):
+        log.info("pack send blocked by reply_owner change account=%s fan=%s",
+                 account_id, fan_id)
+        return {"status": "refused", "reason": "reply_owner_changed"}
+
     # OF: `previews` must be a SUBSET of `mediaFiles`, else 400 "Wrong preview".
     # `PackPlan.attached` is that set; the locked part is still exactly `plan.media`.
     kwargs: dict = {"price": plan.price_cents / 100, "locked_text": False,

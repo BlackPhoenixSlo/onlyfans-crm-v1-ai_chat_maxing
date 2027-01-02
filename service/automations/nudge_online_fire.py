@@ -152,7 +152,11 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     images = 0
     try:
         fan_obj = await _fan_obj(account_id, fan_id)
-        msgs, slot = await _compose_messages(account_id, fan_id, cfg, fan_obj, st)
+        compose_cfg = (
+            cfg if with_image
+            else {**cfg, "nudge_line_image": False, "info_line_image": False}
+        )
+        msgs, slot = await _compose_messages(account_id, fan_id, compose_cfg, fan_obj, st)
         # Nothing to send (e.g. both parts off, or image-only with no image) → skip.
         if not msgs:
             await _clear_pending(account_id, fan_id)
@@ -193,9 +197,9 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
         # detector tick re-evaluates cleanly).
         await _clear_pending(account_id, fan_id)
         log.warning("nudge_fire_failed account=%s fan=%s", account_id, fan_id, exc_info=True)
-        return {"sent": 0, "skipped": "error", "error": repr(e)[:200]}
+        return {"status": "error", "sent": 0, "skipped": "error", "error": repr(e)[:200]}
     finally:
-        await ax.release_fan_lease(account_id, fan_id)
+        await ax.release_fan_lease(account_id, fan_id, holder="nudge_online_fire")
 
     return {
         "sent": sent,

@@ -20,11 +20,13 @@
  */
 
 import { useMemo, useState } from "react";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useMutation } from "@tanstack/react-query";
 
 import { useEmployee } from "@/contexts/EmployeeContext";
+import { fanIdFromParam, isValidFanId, type FanId } from "@/lib/fanId";
 import { relay, type VaultMedia } from "@/lib/relay";
 import { sanitizePriceInput } from "@/lib/priceInput";
+import { ListColumn, SYSTEM_AUDIENCES, SysChip, useFanLists } from "@/components/audience/fanLists";
 import { VaultPicker } from "@/components/chat/VaultPicker";
 import { useActiveAccounts } from "@/hooks/useAccounts";
 import { useAllModelsInclude } from "@/hooks/useAllModelsInclude";
@@ -40,27 +42,6 @@ interface FanOutResult {
   ok: boolean;
   error?: string;
 }
-
-/** OF built-in audiences usable across any account (sent as `userLists`). Same
- *  pair the Mass Online composer exposes. */
-const SYSTEM_AUDIENCES: Array<{ id: string; label: string }> = [
-  { id: "fans",      label: "All fans"  },
-  { id: "following", label: "Following" },
-];
-const TOP_LIST_NAMES: string[] = ["fans", "following"];
-function topRank(name: string): number {
-  const i = TOP_LIST_NAMES.indexOf(name.toLowerCase());
-  return i === -1 ? TOP_LIST_NAMES.length : i;
-}
-
-interface FanList {
-  id: number | string;
-  name?: string;
-  /** OF tags lists 'custom' or 'build-in' (sic) — spelling varies. */
-  type?: string;
-  usersCount?: number;
-}
-type ListsResp = { list?: FanList[]; hasMore?: boolean } | FanList[];
 
 interface Row {
   // Text variant POOL — one is picked at random per fire. Always ≥1 entry.
@@ -101,6 +82,23 @@ interface Row {
   unreadLimit: string;         // → unread_limit (fans with unread msgs)
   recentChatHours: string;     // → recent_chat_hours (chatted-with → include)
   recentChatLimit: string;     // → recent_chat_limit (cap the recent-chat add)
+  /** Saved item fields this form has no control for: handed back as they came. */
+  kept: Record<string, unknown>;
+}
+
+/** Item keys the form itself writes (rowToItem). */
+const ITEM_KEYS = [
+  "text", "texts", "media_files", "media_folder_id", "media_count", "delay_minutes", "price",
+  "preview_media_files", "preview_media_folder_id", "preview_media_count", "hours_to_live",
+  "online_only", "unsend_after_hours", "resend_count", "resend_after_hours", "user_lists",
+  "excluded_user_lists", "exclude_replied_hours", "exclude_inbound_hours", "unread_limit",
+  "recent_chat_hours", "recent_chat_limit",
+];
+/** Top-level payload keys the form itself writes. */
+const PAYLOAD_KEYS = ["posts", "messages", "resend_count", "resend_after_hours"];
+
+function without(o: Record<string, unknown>, keys: string[]): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(o).filter(([k]) => !keys.includes(k)));
 }
 
 function blankRow(): Row {
@@ -127,6 +125,7 @@ function blankRow(): Row {
     unreadLimit: "",
     recentChatHours: "",
     recentChatLimit: "",
+    kept: {},
   };
 }
 
@@ -147,14 +146,14 @@ function itemToRow(it: Record<string, unknown>): Row {
   }
   if (Array.isArray(it.media_files)) {
     r.media = (it.media_files as unknown[])
-      .filter((id): id is number => typeof id === "number")
+      .filter(isValidFanId)
       .map((id) => ({ id, type: "photo" }) as VaultMedia);
   }
   r.folderId = it.media_folder_id != null ? String(it.media_folder_id) : "";
   r.mediaCount = numStr(it.media_count);
   if (Array.isArray(it.preview_media_files)) {
     r.previewMedia = (it.preview_media_files as unknown[])
-      .filter((id): id is number => typeof id === "number")
+      .filter(isValidFanId)
       .map((id) => ({ id, type: "photo" }) as VaultMedia);
   }
   r.previewFolderId = it.preview_media_folder_id != null ? String(it.preview_media_folder_id) : "";
@@ -177,6 +176,7 @@ function itemToRow(it: Record<string, unknown>): Row {
   r.unreadLimit = numStr(it.unread_limit);
   r.recentChatHours = numStr(it.recent_chat_hours);
   r.recentChatLimit = numStr(it.recent_chat_limit);
+  r.kept = without(it, ITEM_KEYS);
   return r;
 }
 
@@ -300,40 +300,8 @@ export function PremadeForm({
     [activeAccounts, isIncluded],
   );
 
-  // Custom lists for the mass_premade audience picker (same source + sort as the
-  // Mass Online composer). Only fetched for broadcasts, once an account is set.
-  const listsQ = useQuery<FanList[]>({
-    queryKey: ["fan-lists", accountId ?? ""],
-    enabled: !!accountId && !posts,
-    staleTime: 5 * 60_000,
-    queryFn: async () => {
-      const r = await relay.get<ListsResp>(
-        "/api/of/v2/lists?limit=50",
-        { accountId: accountId! },
-      );
-      return Array.isArray(r) ? r : (r?.list ?? []);
-    },
-  });
-  const customLists = useMemo(() => {
-    // OF sometimes tags the built-in "fans"/"following" lists with a type the
-    // type-filter misses; drop any whose id already names a system audience so
-    // they don't show as redundant custom chips sharing a SYSTEM_AUDIENCES id.
-    const systemIds = new Set(SYSTEM_AUDIENCES.map((a) => a.id));
-    const filtered = (listsQ.data ?? []).filter(
-      (l) =>
-        l.type !== "build-in" &&
-        l.type !== "built-in" &&
-        !systemIds.has(String(l.id)),
-    );
-    return filtered.slice().sort((a, b) => {
-      const an = (a.name ?? "").toLowerCase();
-      const bn = (b.name ?? "").toLowerCase();
-      const ra = topRank(an);
-      const rb = topRank(bn);
-      if (ra !== rb) return ra - rb;
-      return an.localeCompare(bn);
-    });
-  }, [listsQ.data]);
+  // Only fetched for broadcasts, once an account is set.
+  const { customLists, isLoading: listsLoading } = useFanLists(posts ? null : accountId);
 
   // Vault folders for the per-row folder pool (same hook as AutoStoriesTab).
   // Only folders WITH photos — posts/mass attach photos. Disabled in all-models.
@@ -357,12 +325,11 @@ export function PremadeForm({
       return { ...r, includes: [...inc], excludes: [...exc] };
     }));
   }
-  /** System chip tri-state: off → +include → −exclude → off. */
-  function cycleSystem(i: number, id: string) {
+  function toggleSystemInclude(i: number, id: string) {
     mutAudience(i, (inc, exc) => {
-      if (inc.has(id)) { inc.delete(id); exc.add(id); }
-      else if (exc.has(id)) { exc.delete(id); }
-      else { inc.add(id); }
+      exc.delete(id);
+      if (inc.has(id)) inc.delete(id);
+      else inc.add(id);
     });
   }
   function toggleListInclude(i: number, id: string) {
@@ -376,6 +343,16 @@ export function PremadeForm({
       if (exc.has(id)) exc.delete(id);
       else { exc.add(id); inc.delete(id); }
     });
+  }
+  /** Media, folders, custom lists and kept fields are ids of ONE account. */
+  function changeAccount(id: string | null) {
+    setAccountId(id);
+    const sysIds = new Set(SYSTEM_AUDIENCES.map((a) => a.id));
+    setRows((prev) => prev.map((r) => ({
+      ...r,
+      media: [], folderId: "", previewMedia: [], previewFolderId: "",
+      includes: r.includes.filter((x) => sysIds.has(x)), excludes: [], kept: {},
+    })));
   }
   function addRow() {
     setRows((prev) => [...prev, blankRow()]);
@@ -409,15 +386,23 @@ export function PremadeForm({
   /** Build the per-item payload entry from a row, dropping unset knobs. The
    *  text/image POOLS go to the backend, which randomises per fire. */
   function rowToItem(r: Row): Record<string, unknown> {
-    const media = r.media.map((m) => m.id).filter((id): id is number => typeof id === "number");
+    const media = r.media.map((m) => m.id as FanId).filter(isValidFanId);
     const texts = r.texts.map((t) => t.trim()).filter(Boolean);
-    const item: Record<string, unknown> = {};
+    // The kept fields name fans, lists and media of one account.
+    const item: Record<string, unknown> = allModels ? {} : { ...r.kept };
+    // OF refuses a preview that is not among the item's media ("Wrong preview").
+    // What a folder pool holds is unknown here, so its previews stay.
+    if (Array.isArray(item.previews) && !r.folderId) {
+      const previews = item.previews.filter((id) => media.some((m) => String(m) === String(id)));
+      if (previews.length) item.previews = previews;
+      else delete item.previews;
+    }
     // One variant → a plain `text`; many → a `texts` pool (random per fire).
     if (texts.length === 1) item.text = texts[0];
     else if (texts.length > 1) item.texts = texts;
     // Images are per-account vault ids — omit them entirely in all-models mode.
     if (!allModels) {
-      const folderId = r.folderId ? Number(r.folderId) : null;
+      const folderId = fanIdFromParam(r.folderId);
       if (media.length) item.media_files = media;        // pre-picked pool
       if (folderId) item.media_folder_id = folderId;     // whole-folder pool
       if (media.length || folderId) {
@@ -437,10 +422,8 @@ export function PremadeForm({
     // on the paywalled post. Backend unions them into media_files so previews are
     // always a valid subset. Per-account vault ids, so off in all-models mode.
     if (posts && !allModels && Number.isFinite(price) && price > 0) {
-      const pmedia = r.previewMedia
-        .map((m) => m.id)
-        .filter((id): id is number => typeof id === "number");
-      const pfolder = r.previewFolderId ? Number(r.previewFolderId) : null;
+      const pmedia = r.previewMedia.map((m) => m.id as FanId).filter(isValidFanId);
+      const pfolder = fanIdFromParam(r.previewFolderId);
       if (pmedia.length) item.preview_media_files = pmedia;
       if (pfolder) item.preview_media_folder_id = pfolder;
       if (pmedia.length || pfolder) {
@@ -467,7 +450,7 @@ export function PremadeForm({
       // the system audiences (fans/following).
       const sysIds = new Set(SYSTEM_AUDIENCES.map((a) => a.id));
       const inc = allModels ? r.includes.filter((id) => sysIds.has(id)) : r.includes;
-      const exc = allModels ? r.excludes.filter((id) => sysIds.has(id)) : r.excludes;
+      const exc = allModels ? [] : r.excludes;
       if (inc.length) item.user_lists = inc;
       if (exc.length) item.excluded_user_lists = exc;
       const erh = posNum(r.excludeRepliedHours);
@@ -561,14 +544,17 @@ export function PremadeForm({
 
   /** Build the same `{posts|messages:[…]}` payload the enqueue path sends, but
    *  return it (return-payload mode) instead of POSTing — null if no usable row.
-   *  No `dry_run` here: that's a separate rule knob in the editor. */
+   *  Saved keys the form has no control for (`dry_run`) go back as they came. */
   function buildComposePayload(): Record<string, unknown> | null {
     const items = rows
       .map(rowToItem)
       .filter((it) => !!it.text || Array.isArray(it.texts)
         || Array.isArray(it.media_files) || it.media_folder_id != null);
     if (items.length === 0) return null;
-    return posts ? { posts: items, ...postsCyclePayload() } : { messages: items };
+    return {
+      ...without(initialPayload ?? {}, PAYLOAD_KEYS),
+      ...(posts ? { posts: items, ...postsCyclePayload() } : { messages: items }),
+    };
   }
 
   function useInRule() {
@@ -633,7 +619,7 @@ export function PremadeForm({
             )}
           </div>
         ) : (
-          <AccountPicker value={accountId} onChange={setAccountId} />
+          <AccountPicker value={accountId} onChange={changeAccount} />
         )}
 
           <div className="text-[11px] text-fg-dim border border-dashed border-border rounded-md py-2 px-3 leading-relaxed">
@@ -659,6 +645,12 @@ export function PremadeForm({
                   >remove</button>
                 )}
               </div>
+
+              {Object.keys(r.kept).length > 0 && !allModels && (
+                <div className="text-[11px] text-fg-dim">
+                  Kept from the rule&apos;s JSON: {Object.keys(r.kept).join(", ")}
+                </div>
+              )}
 
               {/* Text variant POOL — a random one is sent each fire. */}
               <div className="space-y-1.5">
@@ -914,17 +906,15 @@ export function PremadeForm({
                     <span className="text-fg-dim">(OF resolves at send time)</span>
                   </label>
 
-                  {/* System audiences — tri-state chips (off → +include → −exclude). */}
+                  {/* System audiences — include only (OF ignores system names in excludedLists). */}
                   <div className="flex flex-wrap gap-1.5">
                     {SYSTEM_AUDIENCES.map((b) => {
-                      const state = r.includes.includes(b.id)
-                        ? "in"
-                        : r.excludes.includes(b.id) ? "ex" : "off";
+                      const state = r.includes.includes(b.id) ? "in" : "off";
                       return (
                         <SysChip
                           key={b.id}
                           state={state}
-                          onClick={() => cycleSystem(i, b.id)}
+                          onClick={() => toggleSystemInclude(i, b.id)}
                           label={b.label}
                         />
                       );
@@ -939,7 +929,7 @@ export function PremadeForm({
                         <div className="text-[11px] text-fg-dim mb-1">Custom lists — include</div>
                         <ListColumn
                           lists={customLists}
-                          loading={listsQ.isLoading}
+                          loading={listsLoading}
                           selected={new Set(r.includes)}
                           onToggle={(id) => toggleListInclude(i, id)}
                           emptyLabel={accountId ? "No custom lists." : "Pick an account."}
@@ -949,7 +939,7 @@ export function PremadeForm({
                         <div className="text-[11px] text-fg-dim mb-1">Custom lists — exclude</div>
                         <ListColumn
                           lists={customLists}
-                          loading={listsQ.isLoading}
+                          loading={listsLoading}
                           selected={new Set(r.excludes)}
                           onToggle={(id) => toggleListExclude(i, id)}
                           emptyLabel="—"
@@ -1130,70 +1120,6 @@ export function PremadeForm({
         }}
       />
     </>
-  );
-}
-
-/** Tri-state chip for system audiences: off / include (+) / exclude (−).
- *  Mirrors the Mass Online composer's SysChip. */
-function SysChip({
-  state, onClick, label,
-}: {
-  state: "off" | "in" | "ex";
-  onClick: () => void;
-  label: string;
-}) {
-  const stateStyles = {
-    off: "bg-transparent text-fg-dim border-border hover:border-border-light",
-    in:  "bg-accent/15 text-accent border-accent/30",
-    ex:  "bg-err/15 text-err border-err/30 line-through",
-  };
-  const prefix = state === "in" ? "+ " : state === "ex" ? "− " : "";
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      title="Click to cycle: off → include → exclude → off"
-      className={
-        "px-2 py-1 rounded-full border text-[11px] flex items-center gap-1.5 transition-colors " +
-        stateStyles[state]
-      }
-    >
-      <span>{prefix}{label}</span>
-    </button>
-  );
-}
-
-/** A scrollable checkbox column of custom lists (include OR exclude). Mirrors
- *  the Mass Online composer's ListColumn. */
-function ListColumn({
-  lists, loading, selected, onToggle, emptyLabel,
-}: {
-  lists: FanList[];
-  loading: boolean;
-  selected: Set<string>;
-  onToggle: (id: string) => void;
-  emptyLabel: string;
-}) {
-  if (loading) return <div className="text-[11px] text-fg-dim">Loading…</div>;
-  if (lists.length === 0) {
-    return <div className="text-[11px] text-fg-dim italic">{emptyLabel}</div>;
-  }
-  return (
-    <div className="flex flex-col gap-1 max-h-32 overflow-y-auto pr-1">
-      {lists.map((l) => {
-        const id = String(l.id);
-        return (
-          <label
-            key={id}
-            className="flex items-center gap-1.5 text-xs cursor-pointer hover:bg-bg-elev-1/40 rounded px-1 py-0.5"
-          >
-            <input type="checkbox" checked={selected.has(id)} onChange={() => onToggle(id)} />
-            <span className="flex-1 truncate">{l.name || `List #${id}`}</span>
-            <span className="text-[10px] text-fg-dim shrink-0">({l.usersCount ?? 0})</span>
-          </label>
-        );
-      })}
-    </div>
   );
 }
 

@@ -32,6 +32,7 @@ import { useEffect, useMemo, useState } from "react";
 
 import { Button, Card, Input } from "@/components/ui/primitives";
 import { errMsg } from "@/components/growth/_bits";
+import { RulesGateNote } from "@/components/automations/RulesGateNote";
 import { RunStats, isDryRun } from "@/lib/runStats";
 import { boolKnob } from "@/lib/boolKnob";
 import {
@@ -122,6 +123,11 @@ interface SourceSpec {
   extra?: (f: Form, set: SetForm,
            ctx: {
              smartLists: SmartList[];
+             smartListsLoaded: boolean;
+             /** Set when the lists could not be read: nothing is known about the pin. */
+             onSmartListsRetry: (() => void) | null;
+             missingSmartListSource: boolean;
+             onSmartListPick: () => void;
              eligible: number | null;
              /** Was the run that MEASURED `eligible` a dry one? A dry tick stamps
               *  nothing, so its number is frozen and promising it falls beside it
@@ -160,17 +166,59 @@ const SOURCE_SPECS: Record<Source, SourceSpec> = {
   },
   smart_list: {
     label: "A Smart List",
-    targets: (f) => ({ source: "smart_list", smart_list_id: f.smartListId }),
-    extra: (f, set, { smartLists }) => (
-      <label className="block space-y-1">
-        <span className="text-[11px] uppercase tracking-wide text-fg-dim">Smart List</span>
-        <select className={SELECT_CLS} value={f.smartListId ?? ""}
-          onChange={(e) => set("smartListId", e.target.value ? Number(e.target.value) : null)}>
-          <option value="">— pick a segment —</option>
-          {smartLists.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
-        </select>
-      </label>
-    ),
+    targets: (f) => ({
+      source: "smart_list",
+      smart_list_id: f.smartListId,
+      ...(f.smartListUid ? { smart_list_uid: f.smartListUid } : {}),
+    }),
+    extra: (f, set, { smartLists, smartListsLoaded, onSmartListsRetry, missingSmartListSource, onSmartListPick }) => {
+      const matched = !missingSmartListSource && f.smartListId != null
+        ? smartLists.find(
+            (l) => l.id === f.smartListId && (f.smartListUid ? l.uid === f.smartListUid : !l.uid),
+          )
+        : null;
+      const stalePin = smartListsLoaded && f.smartListId != null && !matched;
+      return (
+        <label className="block space-y-1">
+          <span className="text-[11px] uppercase tracking-wide text-fg-dim">Smart List</span>
+          <select className={SELECT_CLS} value={matched ? String(matched.id) : ""}
+            onChange={(e) => {
+              const nextId = e.target.value ? Number(e.target.value) : null;
+              const picked = nextId != null ? smartLists.find((l) => l.id === nextId) : null;
+              const nextUid = typeof picked?.uid === "string" && picked.uid.trim() ? picked.uid.trim() : null;
+              set("smartListId", nextId);
+              set("smartListUid", nextUid);
+              if (nextId != null) onSmartListPick();
+            }}>
+            <option value="">
+              {missingSmartListSource
+                ? "— re-select Smart List to repair missing source —"
+                : stalePin
+                  ? "— pinned Smart List deleted or replaced —"
+                  : onSmartListsRetry
+                    ? "— could not load Smart Lists —"
+                    : "— pick a segment —"}
+            </option>
+            {smartLists.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
+          </select>
+          {onSmartListsRetry && (
+            <span className="block text-[11px] text-err">
+              Could not load Smart Lists.{" "}
+              <button type="button" onClick={onSmartListsRetry} className="underline">Retry</button>
+            </span>
+          )}
+          {missingSmartListSource ? (
+            <span className="block text-[11px] text-err">
+              This legacy rule is missing an explicit target source. Re-select a Smart List above and Save to repair it.
+            </span>
+          ) : stalePin && (
+            <span className="block text-[11px] text-err">
+              The Smart List pinned to this rule was deleted or replaced (id #{f.smartListId}). Pick a Smart List above and Save to resume.
+            </span>
+          )}
+        </label>
+      );
+    },
   },
   all_stored: {
     label: "Every fan on file (backfill)",
@@ -262,15 +310,47 @@ function drainHint(audience: number, dailyCap: number, everyMinutes: number): st
  *
  *  Absent is NOT a snap: `sourceFor` shows the engine's own default for it, so
  *  screen and engine already agree and there is nothing to confess. */
-function snappedSource(rule: AutomationRule | null, action: Action): string | null {
-  const t = (rule?.payload?.targets ?? {}) as Record<string, unknown>;
+function unwrapSingletonSource(raw: unknown): unknown {
+  if (Array.isArray(raw) && raw.length === 1 && typeof raw[0] === "string" && raw[0].trim() !== "") {
+    return raw[0].trim();
+  }
+  return raw;
+}
+
+function hasExplicitInvalidSource(t: Record<string, unknown>): boolean {
+  if (!("source" in t)) return false;
   const raw = t.source;
+  if (raw == null) return true;
+  if (typeof raw === "string") return raw.trim() === "";
+  if (Array.isArray(raw)) {
+    return raw.length === 0 || raw.some((x) => typeof x !== "string" || x.trim() === "");
+  }
+  return true;
+}
+
+function snappedSource(rule: AutomationRule | null, action: Action): string | null {
+  const t = (rule?.payload?.targets && typeof rule.payload.targets === "object" && !Array.isArray(rule.payload.targets)
+    ? rule.payload.targets
+    : {}) as Record<string, unknown>;
+  if (hasExplicitInvalidSource(t)) {
+    const rawInvalid = t.source;
+    if (rawInvalid === null) return "null";
+    if (typeof rawInvalid === "string") return "(blank)";
+    if (Array.isArray(rawInvalid)) {
+      return rawInvalid.length > 0 ? rawInvalid.map(String).join(" + ") : "[] (empty)";
+    }
+    return String(rawInvalid);
+  }
+  const raw = unwrapSingletonSource(t.source);
   // A LIST is legal on the engine (`_source_list` stacks pools in priority
-  // order) and has no dropdown, so it is a snap too — and one the operator is
-  // most likely to have hand-written and to care about keeping.
-  if (Array.isArray(raw)) return raw.map(String).join(" + ");
-  if (typeof raw !== "string" || raw.trim() === "") return null;
-  return SOURCES_BY_ACTION[action].includes(raw as Source) ? null : raw;
+  // order) and has no dropdown, so it is a snap too — and an empty list `[]`
+  // is invalid on the engine, never equivalent to an absent source.
+  if (Array.isArray(raw)) return raw.length > 0 ? raw.map(String).join(" + ") : "[] (empty)";
+  if (raw == null) return null;
+  if (typeof raw !== "string") return String(raw);
+  if (raw.trim() === "") return null;
+  const trimmed = raw.trim();
+  return SOURCES_BY_ACTION[action].includes(trimmed as Source) ? null : trimmed;
 }
 
 /** Valid source for `action`.
@@ -301,6 +381,7 @@ interface Form {
   source: Source;
   days: number;
   smartListId: number | null;
+  smartListUid: string | null;
   postIds: string;      // comma-separated (like_posts)
   quietDays: number;    // ping: fan counts as quiet after N days silent
   // ONE ledger, both actions: `min_days_between_pings` is the per-fan cooldown
@@ -315,15 +396,33 @@ interface Form {
 
 function ruleToForm(rule: AutomationRule | null): Form {
   const p = rule?.payload ?? {};
-  const t = (p.targets ?? {}) as Record<string, unknown>;
+  const t = (p.targets && typeof p.targets === "object" && !Array.isArray(p.targets)
+    ? p.targets
+    : {}) as Record<string, unknown>;
   const action = (p.action as Action) || "like_messages";
   const every = rule?.every_seconds ? Math.max(1, Math.round(rule.every_seconds / 60)) : 240;
+  const rawSrcVal = unwrapSingletonSource(t.source);
+  const hasImplicitSmartList =
+    (rawSrcVal == null || (typeof rawSrcVal === "string" && rawSrcVal.trim() === "")) &&
+    ("smart_list_id" in t || "smart_list_uid" in t);
+  const rawSource = hasImplicitSmartList
+    ? "smart_list"
+    : hasExplicitInvalidSource(t)
+      ? "__invalid_source__"
+      : typeof rawSrcVal === "string"
+        ? rawSrcVal.trim()
+        : Array.isArray(rawSrcVal)
+          ? (rawSrcVal.length > 0 ? rawSrcVal.map(String).join("+") : "__empty_source_array__")
+          : rawSrcVal != null
+            ? String(rawSrcVal)
+            : undefined;
   return {
     enabled: rule?.is_enabled ?? false,
     action,
-    source: sourceFor(action, t.source as string | undefined),
+    source: sourceFor(action, rawSource),
     days: typeof t.days === "number" ? t.days : 7,
     smartListId: typeof t.smart_list_id === "number" ? t.smart_list_id : null,
+    smartListUid: typeof t.smart_list_uid === "string" && t.smart_list_uid.trim() ? t.smart_list_uid.trim() : null,
     postIds: Array.isArray(t.post_ids) ? (t.post_ids as number[]).join(", ") : "",
     quietDays: typeof p.quiet_days === "number" ? p.quiet_days : 7,
     actionGapDays: typeof p.min_days_between_pings === "number" ? p.min_days_between_pings : 14,
@@ -340,8 +439,13 @@ function parseIds(s: string): number[] {
 }
 
 export default function AutoFollowTab({ accountId }: { accountId: string | null }) {
+  return <AutoFollowBody key={accountId ?? "none"} accountId={accountId} />;
+}
+
+function AutoFollowBody({ accountId }: { accountId: string | null }) {
   const rulesQ = useAutomationRules(accountId);
   const rule = (rulesQ.data ?? []).find((r) => r.kind === "auto_follow") ?? null;
+  const canSave = !!accountId && rulesQ.data !== undefined;
   const smartListsQ = useSmartLists(accountId);
 
   const createM = useCreateRule(accountId);
@@ -352,17 +456,78 @@ export default function AutoFollowTab({ accountId }: { accountId: string | null 
   const [form, setForm] = useState<Form>(ruleToForm(null));
   const [err, setErr] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
-  // Did the operator touch anything that decides the POOL (action, source, days,
-  // Smart List, post ids)? Only then may a save rewrite `targets`. Untouched, the
-  // stored object is left exactly as it is — see `save()`.
-  const [targetsDirty, setTargetsDirty] = useState(false);
+  // Did the operator EXPLICITLY touch an audience control (Target dropdown,
+  // Smart List dropdown, Days input, Post IDs input)? Tracked separately from
+  // Action changes so hopping `follow -> ping -> follow` or
+  // `follow -> like_messages -> follow` restores the saved display source and
+  // preserves stored targets verbatim.
+  const [audienceDirty, setAudienceDirty] = useState(false);
+  // Did the operator EXPLICITLY pick a Target in the Target `<select>`? Tracked
+  // separately from `audienceDirty` so editing Days after an action hop cannot
+  // bypass stale stacked-list or empty-source repair guards without an explicit
+  // Target selection.
+  const [targetSourcePicked, setTargetSourcePicked] = useState(false);
+  // Explicit list reselection in the Smart List dropdown — tracked separately
+  // from `audienceDirty` so switching Action away and back cannot silently clear
+  // the missing-source repair guard without the operator picking a live list.
+  const [smartListReselected, setSmartListReselected] = useState(false);
 
-  useEffect(() => { setForm(ruleToForm(rule)); setTargetsDirty(false); }, [rule?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    setForm(ruleToForm(rule));
+    setAudienceDirty(false);
+    setTargetSourcePicked(false);
+    setSmartListReselected(false);
+  }, [rule?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   // Keyed off the SAVED action, not the form's: it describes what is stored.
-  const snapped = snappedSource(rule, (rule?.payload?.action as Action) || form.action);
+  const savedForm = ruleToForm(rule);
+  const savedAction = ((rule?.payload?.action as Action) || "like_messages") as Action;
+  const savedDisplaySource = savedForm.source;
+  const snapped = snappedSource(rule, rule ? savedAction : form.action);
+  const actionChanged = rule != null && form.action !== savedAction;
+  const sameActionAudienceEdit =
+    audienceDirty &&
+    (targetSourcePicked ||
+      smartListReselected ||
+      form.action === "like_posts" ||
+      (snapped === null && form.source === savedDisplaySource));
+  const targetsDirty = targetSourcePicked || smartListReselected || actionChanged || sameActionAudienceEdit;
+  const storedTargets = (
+    rule?.payload?.targets &&
+    typeof rule.payload.targets === "object" &&
+    !Array.isArray(rule.payload.targets)
+      ? rule.payload.targets
+      : {}
+  ) as Record<string, unknown>;
+  const storedRawSrc = unwrapSingletonSource(storedTargets.source);
+  const storedInvalidEmptySource = hasExplicitInvalidSource(storedTargets);
+  const storedSourcesList = Array.isArray(storedTargets.source)
+    ? storedTargets.source.filter((s): s is string => typeof s === "string").map((s) => s.trim())
+    : typeof storedTargets.source === "string" && storedTargets.source.trim()
+      ? [storedTargets.source.trim()]
+      : [];
+  const storedUsesSmartList =
+    storedSourcesList.includes("smart_list") ||
+    "smart_list_id" in storedTargets ||
+    "smart_list_uid" in storedTargets;
+  const missingSmartListSource =
+    !smartListReselected &&
+    (storedRawSrc == null || (typeof storedRawSrc === "string" && storedRawSrc.trim() === "")) &&
+    ("smart_list_id" in storedTargets || "smart_list_uid" in storedTargets);
+  const usesSmartListOnSave =
+    (form.action !== "ping" && form.action !== "like_posts" && form.source === "smart_list") ||
+    (!targetSourcePicked && form.action !== "ping" && storedUsesSmartList);
+  const smartListsFailed = smartListsQ.isError && !smartListsQ.data;
+  // Switching the rule off needs no valid target, and must work when the lists do not load.
+  const onlyDisabling = !!rule?.is_enabled && !form.enabled && !targetsDirty &&
+    JSON.stringify({ ...form, enabled: true }) === JSON.stringify(savedForm);
+  const verifyingSmartList = usesSmartListOnSave && smartListsQ.isPending && !onlyDisabling;
   const set: SetForm = (k, v) => setForm((f) => ({ ...f, [k]: v }));
-  /** `set` for the fields that decide the pool — marks `targets` writable. */
-  const setTarget: SetForm = (k, v) => { setTargetsDirty(true); set(k, v); };
+  /** `set` for the fields that decide the pool — marks audience explicitly picked. */
+  const setTarget: SetForm = (k, v) => {
+    setAudienceDirty(true);
+    if (k === "source") setTargetSourcePicked(true);
+    set(k, v);
+  };
 
   /** The `targets` object this form describes, or null for an action that has
    *  none (ping derives its own pool). */
@@ -419,7 +584,72 @@ export default function AutoFollowTab({ accountId }: { accountId: string | null 
 
   async function save() {
     setErr(null); setMsg(null);
-    if (!accountId) return;
+    if (!accountId || !canSave || verifyingSmartList) return;
+    if (rule && onlyDisabling) {
+      try {
+        await updateM.mutateAsync({ id: rule.id, is_enabled: false });
+        setMsg("✓ Saved.");
+      } catch (e) { setErr(errMsg(e, "Save failed")); }
+      return;
+    }
+    if (
+      actionChanged &&
+      !targetSourcePicked &&
+      !smartListReselected &&
+      form.action !== "ping" &&
+      (snapped !== null || storedUsesSmartList || storedInvalidEmptySource)
+    ) {
+      setErr("Pick a Target before saving after changing Action on this rule.");
+      return;
+    }
+    if (
+      audienceDirty &&
+      !targetSourcePicked &&
+      !smartListReselected &&
+      form.action !== "ping" &&
+      snapped !== null
+    ) {
+      setErr(
+        `This rule uses a custom target (${snapped}) — pick a Target above before saving changes to its pool.`,
+      );
+      return;
+    }
+    if (!targetSourcePicked && !smartListReselected && form.action !== "ping" && storedInvalidEmptySource && !missingSmartListSource) {
+      setErr("This rule has an invalid empty target source — pick a Target before saving.");
+      return;
+    }
+    if (usesSmartListOnSave) {
+      if (missingSmartListSource) {
+        setErr(
+          "This legacy rule is missing an explicit target source — re-select a Smart List before saving.",
+        );
+        return;
+      }
+      if (smartListsFailed) {
+        setErr("Could not load Smart Lists, so the pinned one can't be checked. Loading them again, then press Save once more.");
+        void smartListsQ.refetch();
+        return;
+      }
+      const lists = smartListsQ.data ?? [];
+      const useStoredPin = !targetSourcePicked && !smartListReselected && storedUsesSmartList;
+      const slId = useStoredPin
+        ? (typeof storedTargets.smart_list_id === "number" ? storedTargets.smart_list_id : form.smartListId)
+        : form.smartListId;
+      const slUid = useStoredPin
+        ? (typeof storedTargets.smart_list_uid === "string" && storedTargets.smart_list_uid.trim()
+          ? storedTargets.smart_list_uid.trim()
+          : form.smartListUid)
+        : form.smartListUid;
+      const matched = slId != null
+        ? lists.find((l) => l.id === slId && (slUid ? l.uid === slUid : !l.uid))
+        : null;
+      if (slId != null && !matched) {
+        setErr(
+          "The Smart List pinned to this rule was deleted or replaced — pick a live Smart List before saving.",
+        );
+        return;
+      }
+    }
     const every_seconds = Math.max(60, Math.round(form.everyMinutes) * 60);
     try {
       if (rule) {
@@ -445,7 +675,9 @@ export default function AutoFollowTab({ accountId }: { accountId: string | null 
       }
       // The stored targets now match the form, so the next save has nothing to
       // preserve.
-      setTargetsDirty(false);
+      setAudienceDirty(false);
+      setTargetSourcePicked(false);
+      setSmartListReselected(false);
       setMsg("✓ Saved.");
     } catch (e) { setErr(errMsg(e, "Save failed")); }
   }
@@ -510,7 +742,8 @@ export default function AutoFollowTab({ accountId }: { accountId: string | null 
         </p>
       </header>
 
-      <Card className="p-4 space-y-4">
+      <Card className="p-4">
+        <fieldset disabled={busy} className="space-y-4 min-w-0">
         <div className="flex flex-wrap gap-4">
           <label className="flex items-center gap-2 text-sm cursor-pointer">
             <input type="checkbox" checked={form.enabled} onChange={(e) => set("enabled", e.target.checked)} />
@@ -533,10 +766,32 @@ export default function AutoFollowTab({ accountId }: { accountId: string | null 
               className={SELECT_CLS} value={form.action}
               onChange={(e) => {
                 const action = e.target.value as Action;
-                // The action decides which pools exist, so changing it is a pool
-                // change — the save must be free to rewrite `targets`.
-                setTargetsDirty(true);
-                setForm((f) => ({ ...f, action, source: sourceFor(action, f.source) }));
+                // Do NOT mark `targetSourcePicked` on an action hop. When
+                // returning to `savedAction` without an explicit Target/Smart
+                // List pick: preserve a legitimate Days edit if the saved rule
+                // was ALREADY `recent_active` (not snapped); otherwise restore
+                // BOTH saved source and saved days and clear `audienceDirty` so
+                // UI controls and saved payload never disagree.
+                const returningToSaved =
+                  rule != null && !targetSourcePicked && !smartListReselected && action === savedAction;
+                const keepSavedRecentActiveDays =
+                  returningToSaved &&
+                  snapped === null &&
+                  savedDisplaySource === "recent_active" &&
+                  form.source === "recent_active";
+                if (returningToSaved && !keepSavedRecentActiveDays) {
+                  setAudienceDirty(false);
+                }
+                setForm((f) => ({
+                  ...f,
+                  action,
+                  source: returningToSaved
+                    ? savedDisplaySource
+                    : SOURCES_BY_ACTION[action].length > 0
+                      ? sourceFor(action, f.source)
+                      : f.source,
+                  days: returningToSaved && !keepSavedRecentActiveDays ? savedForm.days : f.days,
+                }));
               }}
             >
               <option value="like_messages">Like latest message (re-engage)</option>
@@ -598,6 +853,10 @@ export default function AutoFollowTab({ accountId }: { accountId: string | null 
                 *  decides what `targets` it writes, so the two cannot disagree. */}
               {SOURCE_SPECS[form.source].extra?.(form, setTarget, {
                 smartLists: smartListsQ.data ?? [],
+                smartListsLoaded: smartListsQ.data !== undefined,
+                onSmartListsRetry: smartListsFailed ? () => void smartListsQ.refetch() : null,
+                missingSmartListSource,
+                onSmartListPick: () => setSmartListReselected(true),
                 eligible: typeof rule?.last_run?.stats?.eligible === "number"
                   ? (rule.last_run.stats.eligible as number) : null,
                 // The LAST RUN's own dry-run flag, not the checkbox's current
@@ -643,9 +902,10 @@ export default function AutoFollowTab({ accountId }: { accountId: string | null 
         </label>
 
         {err && <div className="text-sm text-err">{err}</div>}
+        <RulesGateNote rulesQ={rulesQ} />
 
         <div className="flex items-center gap-2 pt-1">
-          <Button size="sm" onClick={save} disabled={busy || !accountId}>
+          <Button size="sm" onClick={save} disabled={busy || !canSave || verifyingSmartList}>
             {rule ? "Save changes" : "Create automation"}
           </Button>
           {rule && (
@@ -665,6 +925,7 @@ export default function AutoFollowTab({ accountId }: { accountId: string | null 
             {last.error_text && <span className="text-err"> · {last.error_text}</span>}
           </div>
         )}
+        </fieldset>
       </Card>
     </div>
   );

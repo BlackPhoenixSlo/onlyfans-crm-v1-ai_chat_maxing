@@ -33,18 +33,23 @@ import logging
 import random
 from datetime import datetime, timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 import automation_executor as ax  # enqueue_job / _make_client / lease seams
 from automation_registry import register
+import subscriber_roster
+from audiences import mid_funnel_fans
 from db.engine import get_session
 from db.models import (
-    AccountAiConfig, Blacklist, Fan, FanLease, Message, NudgeState,
-    SkipList, Transaction, WelcomeSent,
+    AccountAiConfig, Blacklist, ContentOffer, Fan, FanLease, FunnelState,
+    Message, NudgeState, ScheduledJob, SkipList, Transaction, WelcomeSent,
 )
-from . import welcome_compose  # reuse _slot_key / _resolve_welcome_name / _model_hour
-from ._common import bool_knob, load_voice_blocks, substitute_placeholders
+from . import _customs, rhythm, welcome_compose  # reuse _slot_key / _resolve_welcome_name / _model_hour
+from ._common import (
+    bool_knob, get_account_ai_config, load_in_resolution_fan_ids, load_voice_blocks,
+    substitute_placeholders,
+)
 
 log = logging.getLogger("of-relay.automation.nudge_online")
 
@@ -168,13 +173,14 @@ async def _load_nudge_config(account_id: str) -> dict:
     a provided `slots` replaces the default pools wholesale). Also pulls
     `utc_offset` + `time_images` off account_ai_config so the compose/quiet-hours
     helpers don't need a second read."""
-    from ._common import get_account_ai_config
     cfg_row = await get_account_ai_config(account_id)
     merged = json.loads(json.dumps(_DEFAULT_NUDGE_CONFIG))  # deep copy
-    utc_offset = 0
+    utc_offset: float = 0.0
+    tz_name: str | None = None
     time_images: dict = {}
     if cfg_row is not None:
-        utc_offset = cfg_row.utc_offset or 0
+        tz_name = getattr(cfg_row, "timezone", None)
+        utc_offset = float(rhythm.tz_hours_for(tz_name, getattr(cfg_row, "utc_offset", None)))
         if cfg_row.time_images_json:
             try:
                 time_images = json.loads(cfg_row.time_images_json) or {}
@@ -187,6 +193,7 @@ async def _load_nudge_config(account_id: str) -> dict:
                     merged.update(user)
             except Exception:
                 log.warning("bad_nudge_config_json account=%s", account_id, exc_info=True)
+    merged["timezone"] = tz_name
     merged["utc_offset"] = utc_offset
     merged["time_images"] = time_images
     return merged
@@ -255,10 +262,13 @@ async def _spend_gate_reason(
 async def _gate_skip_reason(
     account_id: str, fan_id: int, cfg: dict, now: datetime,
     *, fan_obj: dict | None = None, at_fire: bool = False,
+    in_resolution: set[int] | None = None,
 ) -> str | None:
-    """Return a skip-reason string, or None if the fan passes every gate.
+    """Return a skip-reason string, or None if the fan passes every gate. A sweep
+    passes `in_resolution` so the account-wide read happens once, not per fan.
 
-    1 is_bot · 2 blacklist/skiplist · 2b spend tier (lifetime + recent window) ·
+    1 is_bot / paused / custom owed · 2 blacklist/skiplist · 2a open offer /
+    mid-funnel · 2b spend tier (lifetime + recent window) · 2c in resolution ·
     3 welcomed-grace · 4 active-convo (live lease / recent outbound / unanswered
     inbound) · 5 re-engagement cap · 6 no-reply backoff · 7 muted (detect only —
     needs the online object) · 8 quiet hours. The fan_lease (9) is acquired by the
@@ -267,14 +277,39 @@ async def _gate_skip_reason(
         fan = await s.get(Fan, (str(account_id), int(fan_id)))
         if fan is not None and fan.is_bot:
             return "is_bot"
+        if fan is not None and fan.automation_paused_until and fan.automation_paused_until > now:
+            return "paused"
+        if fan is not None and _customs.is_owed(fan):
+            return "custom_owed"
         if await s.get(Blacklist, int(fan_id)) is not None:
             return "blacklist"
         if await s.get(SkipList, (str(account_id), int(fan_id))) is not None:
             return "skiplist"
+        cutoff_24h = now - timedelta(hours=24)
+        open_offer = (await s.execute(
+            select(ContentOffer.id).where(
+                ContentOffer.account_id == str(account_id),
+                ContentOffer.fan_id == int(fan_id),
+                ContentOffer.status == "open",
+                ContentOffer.offered_at >= cutoff_24h,
+            ).limit(1)
+        )).first()
+        if open_offer is not None:
+            return "open_offer"
+        mid_funnel = (await s.execute(
+            mid_funnel_fans(account_id, now).where(FunnelState.fan_id == int(fan_id)).limit(1)
+        )).first()
+        if mid_funnel is not None:
+            return "mid_funnel"
 
         spend_reason = await _spend_gate_reason(s, account_id, fan_id, fan, cfg, now)
         if spend_reason:
             return spend_reason
+
+        if in_resolution is None:
+            in_resolution = await load_in_resolution_fan_ids(account_id)
+        if int(fan_id) in in_resolution:
+            return "in_resolution"
 
         if cfg.get("require_welcomed", True):
             ws = await s.get(WelcomeSent, (str(account_id), int(fan_id)))
@@ -575,11 +610,16 @@ async def preview_compose(
 # ── Detector state helpers ────────────────────────────────────────────
 
 async def _account_warmed(account_id: str) -> bool:
-    """True once the account has ANY NudgeState row — the cheap warm-up flag
-    (no extra column). The first tick that sees online fans seeds them silently."""
+    """True once nudge_online has actually observed online fans on this account.
+    Broadcast touch stamps (`stamp_broadcast_touch`) insert NudgeState rows with
+    `last_seen_online_at = NULL`, so requiring `last_seen_online_at IS NOT NULL`
+    prevents an online_blast from skipping nudge_online's silent warmup."""
     async with get_session() as s:
         row = (await s.execute(
-            select(NudgeState.fan_id).where(NudgeState.account_id == str(account_id)).limit(1)
+            select(NudgeState.fan_id).where(
+                NudgeState.account_id == str(account_id),
+                NudgeState.last_seen_online_at.is_not(None),
+            ).limit(1)
         )).first()
     return row is not None
 
@@ -591,22 +631,23 @@ async def _upsert_last_seen(account_id: str, fan_ids: list[int], now: datetime) 
     if not fan_ids:
         return
     aid = str(account_id)
+    now_utc = subscriber_roster.naive_utc(now) or datetime.utcnow()
     async with get_session() as s:
         for i in range(0, len(fan_ids), _UPSERT_CHUNK_SIZE):
             chunk = [
                 {
                     "account_id": aid,
                     "fan_id": int(fid),
-                    "last_seen_online_at": now,
-                    "updated_at": now,
+                    "last_seen_online_at": now_utc,
+                    "updated_at": now_utc,
                 }
                 for fid in fan_ids[i:i + _UPSERT_CHUNK_SIZE]
             ]
-            stmt = sqlite_insert(NudgeState).values(chunk)
+            stmt = subscriber_roster.upsert_insert(s, NudgeState).values(chunk)
             await s.execute(
                 stmt.on_conflict_do_update(
                     index_elements=["account_id", "fan_id"],
-                    set_={"last_seen_online_at": now, "updated_at": now})
+                    set_={"last_seen_online_at": now_utc, "updated_at": now_utc})
             )
 
 
@@ -653,9 +694,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     # one-shot; the online-recency re-validate still runs (we seed last_seen now).
     test_fan = payload.get("test_fan")
     if test_fan is not None:
-        try:
-            fid = int(test_fan)
-        except (TypeError, ValueError):
+        fid = subscriber_roster.valid_fan_id(test_fan)
+        if fid is None:
             return {"test_fan": test_fan, "enqueued": 0, "skipped": "bad_test_fan"}
         now = datetime.utcnow()
         force = bool(payload.get("test_force"))
@@ -682,13 +722,26 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     for f in (online or []):
         if not isinstance(f, dict):
             continue
-        try:
-            fid = int(f.get("id"))
-        except (TypeError, ValueError):
+        fid = subscriber_roster.valid_fan_id(f.get("id"))
+        if fid is None:
             continue
         online_objs.setdefault(fid, f)
     online_ids = list(online_objs.keys())
     now = datetime.utcnow()
+
+    # Mirror verified scan observations separately from NudgeState seeding so
+    # synthetic test_fan paths and explicitly offline scan rows never stamp presence.
+    verified_obs: dict[int, datetime] = {}
+    for fid, fan_obj in online_objs.items():
+        obs_ts = subscriber_roster.verified_online_timestamp(
+            account_id, fan_obj, event_type="online", now=now,
+        )
+        if obs_ts is not None:
+            verified_obs[fid] = obs_ts
+    if verified_obs:
+        await subscriber_roster.record_fan_online_observations(
+            account_id, verified_obs, now=now,
+        )
 
     # WARM-UP: no state yet → seed last_seen for the whole online set, send nothing.
     if not await _account_warmed(account_id):
@@ -728,16 +781,35 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     enqueued = 0
     skipped = 0
     skip_reasons: dict[str, int] = {}
+    in_resolution = await load_in_resolution_fan_ids(account_id) if handled else set()
 
     for fid in handled:
         st = states.get(fid)
-        # Dedup: a fire-job is already pending for this fan.
+        # Dedup: a fire-job is already pending for this fan. Self-heal dead
+        # latches whose job already errored/finished (or vanished >2h ago).
         if st is not None and st.pending_job_id is not None:
-            skipped += 1
-            skip_reasons["pending"] = skip_reasons.get("pending", 0) + 1
-            continue
+            still_live = True
+            async with get_session() as s:
+                pjob = await s.get(ScheduledJob, int(st.pending_job_id))
+            if pjob is not None:
+                still_live = pjob.status in ("pending", "running")
+            elif st.updated_at is not None and (now - st.updated_at) > timedelta(hours=2):
+                still_live = False
+            if still_live:
+                skipped += 1
+                skip_reasons["pending"] = skip_reasons.get("pending", 0) + 1
+                continue
+            async with get_session() as s:
+                await s.execute(
+                    update(NudgeState)
+                    .where(NudgeState.account_id == str(account_id),
+                           NudgeState.fan_id == int(fid))
+                    .values(pending_job_id=None, updated_at=now)
+                )
+            st.pending_job_id = None
         reason = await _gate_skip_reason(
-            account_id, fid, cfg, now, fan_obj=online_objs.get(fid), at_fire=False)
+            account_id, fid, cfg, now, fan_obj=online_objs.get(fid), at_fire=False,
+            in_resolution=in_resolution)
         if reason:
             skipped += 1
             skip_reasons[reason] = skip_reasons.get(reason, 0) + 1

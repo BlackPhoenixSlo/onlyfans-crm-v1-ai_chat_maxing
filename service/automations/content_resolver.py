@@ -614,6 +614,8 @@ async def resolve(account_id: str, fan_id: int, *, count: int,
                   contract: Contract | None = None,
                   require_curated: bool = False,
                   verify: bool = True,
+                  verify_curated: bool = False,
+                  require_positive_subject: bool = False,
                   n_msgs: int = 20,
                   cfg: dict | None = None,
                   first: Collection[int] = ()) -> Resolution:
@@ -643,6 +645,8 @@ async def resolve(account_id: str, fan_id: int, *, count: int,
         return _empty(contract, NO_ASK)
     vault = await _vault_pool.load_pool(account_id)
     seen |= vault.denied | vault.off_tier(contract.tiers)
+    if require_positive_subject and not (contract.subject or contract.category):
+        return _empty(contract, NO_MATCH)
     # He asked but named nothing — "come show me", "Show me". Operator ruling
     # 2026-08-11: that IS a PPV ask. There is no subject to search on, so the
     # pool is the vault at large and the matcher picks something worth sending.
@@ -772,12 +776,53 @@ async def resolve(account_id: str, fan_id: int, *, count: int,
         return Resolution(picked, contract, considered=considered)
 
     by_id = dict(pool)
-    # A curated pick is already verified — by a human, against the pixels. Only
-    # what the machine found needs the gate.
-    machine = [mid for mid in picked if mid not in trusted_ids][:_VERIFY_MAX]
-    human = [mid for mid in picked if mid in trusted_ids]
-    if not machine:
-        return Resolution(picked, contract, considered=considered)
+    if verify_curated:
+        # Strict mode (script_chatter P14): curated picks also require a real,
+        # non-refused description and must pass VERIFY.
+        from vault_ai_vision_decide import REFUSED_KEY
+        async with get_session() as s:
+            ref_rows = (await s.execute(
+                select(
+                    VaultItem.media_id, VaultItem.kind,
+                    VaultItem.describe_status, VaultItem.ai_fields_json,
+                ).where(
+                    VaultItem.account_id == str(account_id),
+                    VaultItem.media_id.in_(picked),
+                )
+            )).all()
+        bad_meta: set[int] = set()
+        kinds_by_id: dict[int, str] = {}
+        for mid_r, kind_r, dstat_r, blob_r in ref_rows:
+            mid_i = int(mid_r)
+            kinds_by_id[mid_i] = str(kind_r or "").strip().lower()
+            fields_r = load_json(blob_r, {}) or {}
+            if fields_r.get(REFUSED_KEY):
+                bad_meta.add(mid_i)
+            elif dstat_r is not None and str(dstat_r).strip().lower() != "described":
+                # Allowlist only `described` (rejects blocked_drm, fetch_failed, gone, failed, etc.).
+                bad_meta.add(mid_i)
+        _PLACEHOLDERS = {"", "(no description)", "audio", "gif", "photo", "video"}
+        missing_desc = {
+            mid for mid in picked
+            if mid in bad_meta
+            or str(by_id.get(mid) or "").strip().lower() in _PLACEHOLDERS
+            or str(by_id.get(mid) or "").strip().lower() == kinds_by_id.get(mid, "")
+        }
+        to_verify = [mid for mid in picked if mid not in missing_desc][:_VERIFY_MAX]
+        human: list[int] = []
+        machine = to_verify
+        if not to_verify:
+            return _empty(
+                contract, VERIFY_REJECTED, considered=considered,
+                rejected_by_verify=len(picked), rejected_ids=tuple(picked),
+            )
+    else:
+        # A curated pick is already verified — by a human, against the pixels. Only
+        # what the machine found needs the gate.
+        machine = [mid for mid in picked if mid not in trusted_ids][:_VERIFY_MAX]
+        human = [mid for mid in picked if mid in trusted_ids]
+        if not machine:
+            return Resolution(picked, contract, considered=considered)
     try:
         verified = await _verify(
             account_id, fan_id, contract,
@@ -792,7 +837,8 @@ async def resolve(account_id: str, fan_id: int, *, count: int,
                     account_id, fan_id, exc_info=True)
         return _empty(contract, LLM_UNAVAILABLE, considered=considered)
 
-    rejected_ids = tuple(mid for mid in machine if mid not in verified_set)
+    checked = picked if verify_curated else machine
+    rejected_ids = tuple(mid for mid in checked if mid not in verified_set)
     rejected = len(picked) - len(kept)
     if not kept:
         return _empty(contract, VERIFY_REJECTED, considered=considered,

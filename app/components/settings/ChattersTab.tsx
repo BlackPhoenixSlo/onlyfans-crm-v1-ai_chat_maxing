@@ -29,6 +29,7 @@ import { relay, RelayError, type VaultListsResp } from "@/lib/relay";
 import { fetchAllVaultLists } from "@/hooks/useVaultMedia";
 import { useAccounts } from "@/hooks/useAccounts";
 import { type FanId } from "@/lib/fanId";
+import { identityGuard } from "@/lib/rqPersistSync";
 
 interface ChatterRow {
   id: string;
@@ -51,7 +52,9 @@ const QK = ["admin", "chatters"] as const;
 
 interface AccessResp {
   account_ids: string[];
-  folder_access: Record<string, number[]>;
+  /** True with no account_ids = limited to models you no longer hold. */
+  accounts_limited: boolean;
+  folder_access: Record<string, string[]>;
 }
 
 export default function ChattersTab() {
@@ -68,15 +71,16 @@ export default function ChattersTab() {
   const unlinkM = useMutation({
     mutationFn: (id: string) => relay.delete(`/admin/chatters/${id}/link`),
     onMutate: async (id: string) => {
+      const sameLogin = identityGuard();
       await qc.cancelQueries({ queryKey: QK });
       const prev = qc.getQueryData<ChatterRow[]>(QK);
       if (prev) {
         qc.setQueryData<ChatterRow[]>(QK, prev.filter((r) => r.id !== id));
       }
-      return { prev };
+      return { prev, sameLogin };
     },
     onError: (_err, _id, ctx) => {
-      if (ctx?.prev) qc.setQueryData(QK, ctx.prev);
+      if (ctx?.prev && ctx.sameLogin()) qc.setQueryData(QK, ctx.prev);
     },
     onSettled: () => qc.invalidateQueries({ queryKey: QK }),
   });
@@ -354,7 +358,7 @@ function AccessEditor({ chatterId, onClose }: { chatterId: string; onClose: () =
   // editor is opened for a different chatter).
   if (accessQ.data && seededFor !== chatterId) {
     const d = accessQ.data;
-    setLimitModels(d.account_ids.length > 0);
+    setLimitModels(d.accounts_limited);
     setSelectedAccounts(new Set(d.account_ids));
     const fs: Record<string, FolderEntry> = {};
     for (const [aid, ids] of Object.entries(d.folder_access || {})) {
@@ -531,7 +535,7 @@ function FolderLimit({
     [listsQ.data],
   );
   const selectedIds = useMemo(
-    () => new Set(entry.grants.map((g) => g.folder_id)),
+    () => new Set(entry.grants.map((g) => String(g.folder_id))),
     [entry.grants],
   );
 
@@ -539,12 +543,12 @@ function FolderLimit({
   // null name (DA-3 — names must round-trip to the denormalised column).
   useEffect(() => {
     if (!entry.limit || folders.length === 0) return;
-    const nameById = new Map(folders.map((l) => [l.id, l.name] as const));
+    const nameById = new Map(folders.map((l) => [String(l.id), l.name] as const));
     let changed = false;
     const next = entry.grants.map((g) => {
-      if (g.folder_name == null && nameById.has(g.folder_id)) {
+      if (g.folder_name == null && nameById.has(String(g.folder_id))) {
         changed = true;
-        return { folder_id: g.folder_id, folder_name: nameById.get(g.folder_id)! };
+        return { folder_id: g.folder_id, folder_name: nameById.get(String(g.folder_id))! };
       }
       return g;
     });
@@ -557,8 +561,8 @@ function FolderLimit({
 
   function toggleFolder(id: FanId, name: string, on: boolean) {
     const next = on
-      ? [...entry.grants.filter((g) => g.folder_id !== id), { folder_id: id, folder_name: name }]
-      : entry.grants.filter((g) => g.folder_id !== id);
+      ? [...entry.grants.filter((g) => String(g.folder_id) !== String(id)), { folder_id: id, folder_name: name }]
+      : entry.grants.filter((g) => String(g.folder_id) !== String(id));
     onChange(accountId, { limit: entry.limit, grants: next });
   }
 
@@ -582,7 +586,7 @@ function FolderLimit({
             <label key={l.id} className="flex items-center gap-2 text-[11px]">
               <input
                 type="checkbox"
-                checked={selectedIds.has(l.id)}
+                checked={selectedIds.has(String(l.id))}
                 onChange={(e) => toggleFolder(l.id, l.name, e.target.checked)}
               />
               <span>{l.name}</span>

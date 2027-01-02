@@ -159,6 +159,7 @@ export default function OverviewTab({
   const trackingSubs = ofTrackingLinks.reduce((n, l) => n + (l.subscribers || 0), 0);
 
   const smartLists = smartQ.data ?? [];
+  const smartSyncing = smartLists.filter((l) => l.is_active).length;
 
   const loading =
     rulesQ.isLoading || promosQ.isLoading || trialQ.isLoading ||
@@ -206,7 +207,10 @@ export default function OverviewTab({
           <StatTile
             label="🎯 Smart Lists"
             value={String(smartLists.length)}
-            sub={smartLists.length === 1 ? "saved segment" : "saved segments"}
+            sub={
+              (smartLists.length === 1 ? "saved segment" : "saved segments") +
+              (smartSyncing > 0 ? ` · ${smartSyncing} syncing` : "")
+            }
             onOpen={() => onOpenTab("smart")}
           />
           <StatTile

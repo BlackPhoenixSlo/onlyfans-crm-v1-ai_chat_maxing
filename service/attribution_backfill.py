@@ -49,11 +49,9 @@ log = logging.getLogger("attribution_backfill")
 # Revenue kinds the attribution view splits per employee (mirrors the
 # `message_linked` CTE in migration 0038). Subscriptions/rebills are excluded —
 # they aren't chatter-driven and never enter the per-employee view.
-REVENUE_KINDS: tuple[str, ...] = (
-    "ppv", "ppv_message", "ppv_post", "ppv_stream",
-    "tip", "tip_post", "tip_stream", "custom",
-)
+PPV_KINDS: tuple[str, ...] = ("ppv", "ppv_message", "ppv_post", "ppv_stream")
 TIP_KINDS: tuple[str, ...] = ("tip", "tip_post", "tip_stream")
+REVENUE_KINDS: tuple[str, ...] = (*PPV_KINDS, *TIP_KINDS, "custom")
 # Same statuses stats counts (see stats._TRACKED_STATUSES): pending is real
 # revenue that clears in ~7d, so we attribute it now rather than waiting.
 TRACKED_STATUSES: tuple[str, ...] = ("cleared", "pending")

@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * AN ENRICH REPLY ONLY LANDS ON THE ACCOUNT IT WAS ASKED FOR, AND ONLY IN EMPTY BOXES.
  *

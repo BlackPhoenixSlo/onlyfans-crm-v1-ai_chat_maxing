@@ -55,6 +55,8 @@ Fastt.ready(async function(){
   var threadMsgs = [];           // loaded messages for the open thread
   var threadHasOlder = false;    // does the open thread have older history to page back to
   var THREAD_CACHE = {};         // key(aid,fid) -> {msgs, oldestMsgId, hasOlder} — instant re-swap (SWR)
+  var UNSENT_IDS = {};           // key(aid,mid) -> 1 — prevents stale in-flight GETs from resurrecting unsent msgs
+  var SOLD_IDS = {};             // key(aid,mid) -> 1 — sold live; loaded older rows are never re-read, so they learn it here
   var THREAD_PREFETCHING = {};   // key(aid,fid) -> true while a hover-prefetch is in flight
   var THREAD_SEEDING = {};       // key(aid,fid) -> true while a local-DB seed is in flight
   var filter = null;             // null | 'unread' | 'pinned' | 'priority'
@@ -78,10 +80,20 @@ Fastt.ready(async function(){
   function key(aid, fid){ return String(aid) + ':' + String(fid); }
 
   // ── helpers ───────────────────────────────────────────────
+  var _htmlParser = null;
   function stripHtml(html){
     if(!html) return '';
-    try{ return (new DOMParser().parseFromString(String(html), 'text/html').body.textContent || '').trim(); }
-    catch(e){ return String(html).replace(/<[^>]*>/g,'').trim(); }
+    var s = String(html);
+    if(s.indexOf('<') < 0 && s.indexOf('&') < 0) return s.trim();
+    try{
+      if(!_htmlParser) _htmlParser = new DOMParser();
+      return (_htmlParser.parseFromString(s, 'text/html').body.textContent || '').trim();
+    }catch(e){ return s.replace(/<[^>]*>/g,'').trim(); }
+  }
+  function htmlToEl(html){
+    var tpl = document.createElement('template');
+    tpl.innerHTML = html;
+    return tpl.content.firstElementChild;
   }
   function fmtTime(iso){
     var d = Fastt.parseUtc(iso);
@@ -208,19 +220,19 @@ Fastt.ready(async function(){
                          String(lm.fromUser.id) !== String(r.__accountId));
     var restricted = !!wu.isRestricted;
     return {aid: String(r.__accountId), fanId: wu.id, name: wu.name, username: wu.username,
-            avatar: wu.avatar, text: lm ? stripHtml(lm.text) : '', at: lm && lm.createdAt,
+            avatar: wu.avatar, text: lm ? stripHtml(lm.text) : '', at: lm && lm.createdAt, msgId: lm && lm.id,
             mediaCount: 0, unread: (r.unreadMessagesCount || 0) > 0 || !!r.hasUnread,
             muted: false, hasUnreadTips: false, unresponded: lastFromFan && !restricted, restricted: restricted};
   }
 
   // Returns the fetched rows so boot can hand the SAME payload to the list
   // seed — one local GET, two consumers. The 60s ticker ignores the return.
-  async function loadUnreadCounts(){
+  async function loadUnreadCounts(prefetched){
     // ONE local-DB call covers every creator. /admin/accounts/roster-counts (the
     // real app's source) returns {"counts":{}} to an unauthed caller, so the
     // cross-account recent feed is the honest source here.
     try{
-      var out = await Fastt.get('/admin/chats/recent', {limit: 100}, {noAccount:true});
+      var out = prefetched || await Fastt.get('/admin/chats/recent', {limit: 100}, {noAccount:true});
       var fold = {};
       (out.list || []).forEach(function(r){
         var a = String(r.__accountId || '');
@@ -278,15 +290,85 @@ Fastt.ready(async function(){
       '<span class="cclose" title="Close this tab (reopen from + Add a Creator)">✕</span></div>';
   }
 
+  function tabSig(c){
+    return (c.name || '') + '|' + (c.username || '') + '|' + (c.avatar || '') + '|' +
+      (c.color || '') + '|' + (c.hasSession ? 1 : 0);
+  }
   function renderTabs(){
     var ids = openTabs();
     if(!ids.length){
-      ctabsEl.innerHTML = '<span class="ctabs-empty">All creator tabs closed — use “+ Add a Creator”</span>';
+      if(!ctabsEl.querySelector('.ctabs-empty')){
+        ctabsEl.innerHTML = '<span class="ctabs-empty">All creator tabs closed — use “+ Add a Creator”</span>';
+      }
       return;
     }
-    ctabsEl.innerHTML = ids.map(function(id){
-      return tabHtml(byAid[id], String(id) === String(activeAid));
-    }).join('');
+    var existing = {};
+    var existingCount = 0;
+    var empty = ctabsEl.querySelector('.ctabs-empty');
+    if(empty) empty.remove();
+    Array.prototype.forEach.call(ctabsEl.querySelectorAll(':scope > .ctab'), function(el){
+      existing[el.getAttribute('data-aid')] = el;
+      existingCount++;
+    });
+    if(existingCount === 0){
+      ctabsEl.innerHTML = ids.map(function(id){
+        return tabHtml(byAid[id], String(id) === String(activeAid));
+      }).join('');
+      var built = ctabsEl.querySelectorAll(':scope > .ctab');
+      for(var j = 0; j < ids.length && j < built.length; j++){
+        built[j]._tsig = tabSig(byAid[ids[j]]);
+      }
+      var ib0 = $id('inboxBox');
+      ib0.style.borderColor = inboxMode === 'all' ? 'var(--pink)' : '#3a3a3a';
+      ib0.style.background = inboxMode === 'all' ? 'var(--pink-soft)' : '';
+      return;
+    }
+    var cursor = ctabsEl.firstElementChild;
+    for(var i = 0; i < ids.length; i++){
+      var id = String(ids[i]);
+      var c = byAid[id];
+      var isActive = id === String(activeAid);
+      var sig = tabSig(c);
+      var el = existing[id];
+      if(el && el._tsig === sig){
+        delete existing[id];
+        el.classList.toggle('active', isActive);
+        var badge = el.querySelector('.mini-badge.pink');
+        if(c.unread){
+          if(badge){
+            if(badge.textContent !== String(c.unread)) badge.textContent = String(c.unread);
+          }else{
+            var b = document.createElement('span');
+            b.className = 'mini-badge pink'; b.title = 'unread'; b.textContent = String(c.unread);
+            var anchor = el.querySelector('.lock') || el.querySelector('.cclose');
+            el.insertBefore(b, anchor);
+          }
+        }else if(badge){
+          badge.remove();
+        }
+        var title = c.hasSession
+          ? c.name + (c.username ? ' (@' + c.username + ')' : '') + ' — ' + c.unread + ' unread'
+          : c.name + ' — no OnlyFans session captured for this creator in this lane';
+        if(el.title !== title) el.title = title;
+      }else{
+        var fresh = htmlToEl(tabHtml(c, isActive));
+        fresh._tsig = sig;
+        if(el){
+          delete existing[id];
+          ctabsEl.replaceChild(fresh, el);
+          if(cursor === el) cursor = fresh;
+        }else{
+          ctabsEl.insertBefore(fresh, cursor);
+        }
+        el = fresh;
+      }
+      if(el !== cursor){
+        ctabsEl.insertBefore(el, cursor);
+      }else{
+        cursor = cursor ? cursor.nextElementSibling : null;
+      }
+    }
+    Object.keys(existing).forEach(function(k){ existing[k].remove(); });
     // in aggregated mode the tab shows WHO you're talking as; the pink inbox
     // box is what tells you the LIST is cross-creator
     var ib = $id('inboxBox');
@@ -564,6 +646,69 @@ Fastt.ready(async function(){
     return spend * Math.pow(0.5, hours / half);
   }
 
+  function rowStructSig(c){
+    var k = key(c.aid, c.fanId);
+    var u = fanInfo[k] || {};
+    var cre = byAid[c.aid] || {};
+    return (u.name || c.name || '') + '|' + (u.username || c.username || '') + '|' +
+      (u.avatar || c.avatar || '') + '|' + (isOnline(c.aid, c.fanId) ? 1 : 0) + '|' +
+      (u.isVerified ? 1 : 0) + '|' +
+      (inboxMode === 'all' ? ((cre.name || c.aid) + ':' + (cre.color || '')) : '') + '|' +
+      (c.mediaCount ? 1 : 0) + '|' + (c.muted ? 1 : 0);
+  }
+  function rowDynSig(c){
+    var sp = spendMap[key(c.aid, c.fanId)];
+    return (sp ? Math.round((sp.spend_cents||0)/100) : 0) + '|' +
+      (c.unread ? 1 : 0) + '|' + (c.unresponded ? 1 : 0) + '|' +
+      (c.text || '') + '|' + fmtTime(c.at);
+  }
+  function patchRowInPlace(el, c){
+    var sp = spendMap[key(c.aid, c.fanId)];
+    var spendTxt = '$' + (sp ? Math.round((sp.spend_cents||0)/100) : 0);
+    var spEl = el.querySelector('.spend');
+    if(spEl && spEl.textContent !== spendTxt) spEl.textContent = spendTxt;
+    var pv = el.querySelector('.cprev');
+    if(pv){
+      pv.classList.toggle('bold', !!c.unread);
+      var txt = c.text || '';
+      if(!c.mediaCount){
+        if(pv.textContent !== txt) pv.textContent = txt;
+      }else{
+        var last = pv.lastChild;
+        if(last && last.nodeType === 3){
+          if(last.nodeValue !== txt) last.nodeValue = txt;
+        }else{
+          pv.appendChild(document.createTextNode(txt));
+        }
+      }
+    }
+    var tm = el.querySelector('.ctime');
+    var tStr = fmtTime(c.at);
+    if(tm && tm.textContent !== tStr) tm.textContent = tStr;
+    var bot = el.querySelector('.conv-bot');
+    if(bot){
+      var ud = bot.querySelector('.ud'), owe = bot.querySelector('.owe-dot'), mut = bot.querySelector('.mute-i');
+      if(c.unread){
+        if(owe) owe.remove();
+        if(mut) mut.remove();
+        if(!ud){
+          var d = document.createElement('span'); d.className = 'ud'; d.title = 'Unread';
+          bot.appendChild(d);
+        }
+      }else if(c.unresponded){
+        if(ud) ud.remove();
+        if(mut) mut.remove();
+        if(!owe){
+          var o = document.createElement('span'); o.className = 'owe-dot'; o.title = 'Read · awaiting your reply';
+          bot.appendChild(o);
+        }
+      }else{
+        if(ud) ud.remove();
+        if(owe) owe.remove();
+        if(c.muted && !mut) bot.insertAdjacentHTML('beforeend', MUTE_SVG);
+      }
+    }
+  }
   function renderRows(){
     var visible = sortChats(chats.filter(function(c){
       if(onlineOnly && !isOnline(c.aid, c.fanId)) return false;
@@ -575,10 +720,74 @@ Fastt.ready(async function(){
       setRowsLoading('No conversations found');
       return;
     }
-    rowsEl.innerHTML = visible.map(rowHtml).join('');
+    var existing = {};
+    var existingCount = 0;
+    var oldMore = null;
+    var child = rowsEl.firstElementChild;
+    while(child){
+      var next = child.nextElementSibling;
+      if(child.classList.contains('conv')){
+        var ck = key(child.getAttribute('data-acct'), child.getAttribute('data-fan'));
+        if(existing[ck]) child.remove();
+        else { existing[ck] = child; existingCount++; }
+      }else if(child.id === 'loadMore'){
+        oldMore = child;
+      }else{
+        child.remove();
+      }
+      child = next;
+    }
+    var wantMore = inboxMode === 'creator' && chatHasMore && !oweOnly && !withTips && !onlineOnly;
+    if(existingCount === 0){
+      rowsEl.innerHTML = visible.map(rowHtml).join('') +
+        (wantMore ? '<div class="load-more" id="loadMore">Load more conversations</div>' : '');
+      var convs = rowsEl.querySelectorAll(':scope > .conv');
+      for(var j = 0; j < visible.length && j < convs.length; j++){
+        convs[j]._rstruct = rowStructSig(visible[j]);
+        convs[j]._rdyn = rowDynSig(visible[j]);
+      }
+      return;
+    }
+    var cursor = rowsEl.firstElementChild;
+    if(cursor === oldMore) cursor = null;
+    for(var i = 0; i < visible.length; i++){
+      var c = visible[i];
+      var k = key(c.aid, c.fanId);
+      var sSig = rowStructSig(c), dSig = rowDynSig(c);
+      var isSel = String(c.fanId) === String(currentFan) && String(c.aid) === String(currentAid);
+      var el = existing[k];
+      if(el && el._rstruct === sSig){
+        delete existing[k];
+        if(el._rdyn !== dSig){ patchRowInPlace(el, c); el._rdyn = dSig; }
+        el.classList.toggle('selected', isSel);
+      }else{
+        var fresh = htmlToEl(rowHtml(c));
+        fresh._rstruct = sSig; fresh._rdyn = dSig;
+        if(el){
+          delete existing[k];
+          rowsEl.replaceChild(fresh, el);
+          if(cursor === el) cursor = fresh;
+        }else{
+          rowsEl.insertBefore(fresh, cursor || oldMore);
+        }
+        el = fresh;
+      }
+      if(el !== cursor){
+        rowsEl.insertBefore(el, cursor || oldMore);
+      }else{
+        cursor = cursor ? cursor.nextElementSibling : null;
+        if(cursor === oldMore) cursor = null;
+      }
+    }
+    Object.keys(existing).forEach(function(k){ existing[k].remove(); });
     // Server-paginated "Load more" — single-creator scope, no client-side filter active.
-    if(inboxMode === 'creator' && chatHasMore && !oweOnly && !withTips && !onlineOnly){
+    if(wantMore && !oldMore){
       rowsEl.insertAdjacentHTML('beforeend', '<div class="load-more" id="loadMore">Load more conversations</div>');
+    }else if(wantMore && oldMore){
+      oldMore.textContent = 'Load more conversations';
+      oldMore.classList.remove('busy');
+    }else if(!wantMore && oldMore){
+      oldMore.remove();
     }
   }
 
@@ -663,7 +872,7 @@ Fastt.ready(async function(){
                            String(lm.fromUser.id) !== String(activeAid));
       var restricted = !!wu.isRestricted;
       return {aid: String(activeAid), fanId: wu.id, name: wu.name, username: wu.username,
-              avatar: wu.avatar, text: t, at: lm && lm.createdAt, mediaCount: lm && lm.mediaCount,
+              avatar: wu.avatar, text: t, at: lm && lm.createdAt, msgId: lm && lm.id, mediaCount: lm && lm.mediaCount,
               unread: (r.unreadMessagesCount || 0) > 0, muted: !!r.isMutedNotifications,
               hasUnreadTips: !!r.hasUnreadTips, unresponded: lastFromFan && !restricted, restricted: restricted};
     });
@@ -727,13 +936,17 @@ Fastt.ready(async function(){
       'filters that read the state (/api/of/v2/chats?filter=pinned|priority).');
   }
 
-  async function loadChatsAll(){
+  async function loadChatsAll(prefetchedRows){
     chatHasMore = false;   // aggregate feed isn't server-paginated here
     folderId = null; $id('folderChips').style.display = 'none';   // folders are per-creator
     var _scope = scopeSig();
-    var out = await Fastt.get('/admin/chats/recent', {limit: 100}, {noAccount:true});
-    if(scopeSig() !== _scope) return;   // scope moved mid-flight → drop this stale load
-    var rows = (out.list || []).filter(function(r){ return r.withUser && r.withUser.id; });
+    var rawList = prefetchedRows;
+    if(!rawList){
+      var out = await Fastt.get('/admin/chats/recent', {limit: 100}, {noAccount:true});
+      if(scopeSig() !== _scope) return;   // scope moved mid-flight → drop this stale load
+      rawList = out.list || [];
+    }
+    var rows = rawList.filter(function(r){ return r.withUser && r.withUser.id; });
     chats = rows.map(mapRecentRow);
     renderRows(); updateChipCounts();
     // spend chips per creator present (local DB, cheap) — names already ride the rows
@@ -799,7 +1012,7 @@ Fastt.ready(async function(){
   // Mark-unread, a new-inbound SSE): still paint the cache for instant feel, but
   // ALWAYS revalidate (never short-circuit on the TTL). force=false is the plain
   // scope swap, which may skip the refetch while the cache is fresh.
-  async function reloadList(force){
+  async function reloadList(force, prefetchedRecent){
     // Instant swap: paint the cached roster + restore scroll immediately, then
     // revalidate in the background (unless it's still fresh). No blank skeleton.
     var ck = listCacheKey(), cached = ck && CHATS_CACHE[ck];
@@ -813,7 +1026,7 @@ Fastt.ready(async function(){
       if(inboxMode !== 'all'){ loadFlagSets(activeAid); loadFolderChips(activeAid); }
       if(!force && Date.now() - cached.ts < LIST_TTL) return;   // fresh + not forced → no refetch
       try{
-        if(inboxMode === 'all') await loadChatsAll();
+        if(inboxMode === 'all') await loadChatsAll(prefetchedRecent);
         else await loadChatsOne();
         rowsEl.scrollTop = cached.scroll || 0;   // keep the operator where they were
       }catch(e){ /* keep the cached view on a failed revalidate */ }
@@ -821,7 +1034,7 @@ Fastt.ready(async function(){
     }
     setRowsLoading();
     try{
-      if(inboxMode === 'all') await loadChatsAll();
+      if(inboxMode === 'all') await loadChatsAll(prefetchedRecent);
       else await loadChatsOne();
     }catch(e){
       chats = [];
@@ -881,7 +1094,7 @@ Fastt.ready(async function(){
         '</span>';
     }
     if(price > 0){
-      var paid = !!m.isOpened;
+      var paid = isPaid(m);
       var title = text || ('📦 ' + (m.mediaCount || media.length || 0) + ' media');
       return '<div class="ppv-mini' + pin + '"' + mid + (out ? '' : ' style="align-self:flex-start"') + '>' + acts + thumb +
         '<div class="pm-title">' + esc(title) + '</div>' +
@@ -936,6 +1149,7 @@ Fastt.ready(async function(){
     }catch(e){ /* attribution is decoration — leave bubbles unlabelled */ }
   }
 
+  function isPaid(m){ return !!m.isOpened || !!SOLD_IDS[key(currentAid, m.id)]; }
   // Signature of the rendered thread — length + first/last id + the per-message
   // render-affecting state (paid / liked / pinned). Lets a background revalidate
   // skip the repaint when NOTHING that shows changed (no flicker, no scroll yank
@@ -946,7 +1160,7 @@ Fastt.ready(async function(){
     if(!msgs.length) return '0';
     var s = msgs.length + ':' + msgs[0].id + '-' + msgs[msgs.length - 1].id + '#';
     for(var i = 0; i < msgs.length; i++){ var m = msgs[i];
-      if(m.isOpened) s += 'o' + i + ';';
+      if(isPaid(m)) s += 'o' + i + ';';
       if(m.isLiked)  s += 'l' + i + ';';
       if(m.isPinned) s += 'p' + i + ';';
     }
@@ -958,6 +1172,24 @@ Fastt.ready(async function(){
   function cacheThread(fid, aid){
     if(fid == null) return;
     THREAD_CACHE[key(aid, fid)] = { msgs: threadMsgs.slice(), oldestMsgId: oldestMsgId, hasOlder: threadHasOlder };
+  }
+  function dropUnsent(list, aid){
+    return list.filter(function(m){ return m.id == null || !UNSENT_IDS[key(aid, m.id)]; });
+  }
+  function withMsg(list, m){
+    return m.id != null && list.some(function(x){ return String(x.id) === String(m.id); }) ? list : list.concat([m]);
+  }
+  function appendToOpenThread(m){
+    var next = withMsg(threadMsgs, m);
+    if(next === threadMsgs) return;
+    threadMsgs = next;
+    var wasSeed = threadBody._sig === SEED_SIG;
+    if(!(wasSeed && m.id != null && threadBody.querySelector('[data-mid="' + m.id + '"]'))){
+      if(threadBody.querySelector('.msg-meta')) threadBody.innerHTML = '';
+      threadBody.insertAdjacentHTML('beforeend', msgHtml(m));
+    }
+    if(!wasSeed){ threadBody._sig = threadSig(threadMsgs); cacheThread(currentFan, currentAid); }
+    threadBody.scrollTop = threadBody.scrollHeight;
   }
   function paintThread(msgs, hasOlder){
     threadMsgs = msgs;
@@ -975,7 +1207,22 @@ Fastt.ready(async function(){
     paintAttribution();    // attribution may already be loaded (revalidate / cached paint)
   }
 
-  async function loadThread(fid, aid, refresh){
+  // Repaint without moving the reader, unless they were at the bottom.
+  function repaintInPlace(msgs, hasOlder){
+    var nearBottom = (threadBody.scrollHeight - threadBody.clientHeight - threadBody.scrollTop) <= 80;
+    var savedTop = threadBody.scrollTop, bodyTop = threadBody.getBoundingClientRect().top;
+    var anchor = Array.prototype.find.call(threadBody.querySelectorAll('[data-mid]'), function(el){
+      return el.getBoundingClientRect().bottom > bodyTop;
+    });
+    var anchorTop = anchor && anchor.getBoundingClientRect().top;
+    paintThread(msgs, hasOlder);
+    if(nearBottom) return;
+    threadBody.scrollTop = savedTop;
+    var moved = anchor && threadBody.querySelector('[data-mid="' + anchor.getAttribute('data-mid') + '"]');
+    if(moved) threadBody.scrollTop += moved.getBoundingClientRect().top - anchorTop;
+  }
+
+  async function loadThread(fid, aid, refresh, startOver){
     try{
       var resp = await aget('/api/of/v2/chats/' + fid + '/messages',
                             {limit: 30, order: 'desc', refresh: refresh ? 'true' : undefined}, aid);
@@ -983,7 +1230,7 @@ Fastt.ready(async function(){
       // managed creators in 'all' mode, and a stale response must not paint the
       // wrong creator's thread.
       if(String(currentFan) !== String(fid) || String(currentAid) !== String(aid)) return;
-      var msgs = (resp.list || []).slice().reverse();
+      var msgs = dropUnsent((resp.list || []).slice().reverse(), aid);
       // Monotonicity guard: never let an OLDER server snapshot clobber a live
       // view that already advanced. If an SSE inbound or an optimistic send
       // landed while this GET was in flight, the on-screen last message is
@@ -993,25 +1240,46 @@ Fastt.ready(async function(){
       var curLast = threadMsgs.length ? threadMsgs[threadMsgs.length - 1] : null;
       var srvLastId = msgs.length ? msgs[msgs.length - 1].id : null;
       var viewAhead = !!curLast && (curLast.id == null || srvLastId == null || Number(curLast.id) > Number(srvLastId));
+      // Rows paged in above this page stay, unless there is a hole between them
+      // and it (a stale cached window) or the operator asked for a re-read: then
+      // the page starts over.
+      var firstSrvId = msgs.length ? Number(msgs[0].id) : null;
+      var joins = !startOver && threadMsgs.some(function(m){ return m.id != null && Number(m.id) === firstSrvId; });
+      var older = joins ? threadMsgs.filter(function(m){
+        return m.id != null && Number(m.id) < firstSrvId;
+      }) : [];
+      var ahead = [];
       if(viewAhead){
-        threadHasOlder = !!resp.hasMore;
-        // If a forced refresh replaced the DOM with a placeholder, restore the
-        // (ahead) live view over it; otherwise leave the DOM untouched.
-        if(threadBody._sig == null) paintThread(threadMsgs.slice(), threadHasOlder);
-        cacheThread(fid, aid);
-        return;
+        ahead = threadMsgs.filter(function(m){
+          if(m.id != null && srvLastId != null && Number(m.id) <= Number(srvLastId)) return false;
+          var nid = m.id != null ? Number(m.id) : NaN;
+          if(nid >= SEED_MASS_MIN && nid < SEED_MASS_END){
+            var mTxt = stripHtml(m.text), mAt = Fastt.parseUtc(m.createdAt);
+            var reconciled = msgs.some(function(x){
+              if(String((x.fromUser && x.fromUser.id) || '') !== String(aid)) return false;
+              if(stripHtml(x.text) !== mTxt) return false;
+              var xAt = Fastt.parseUtc(x.createdAt);
+              return !mAt || !xAt || xAt.getTime() >= mAt.getTime() - 60000;
+            });
+            if(reconciled) return false;
+          }
+          return true;
+        });
       }
+      var merged = dropUnsent(older.concat(msgs, ahead), aid);
+      var nextHasOlder = older.length ? threadHasOlder : !!resp.hasMore;
       // Background revalidate over an identical cached paint: refresh the model
       // + cache but leave the DOM untouched (the "instant swap" path). A forced
       // refresh always repaints so it can never get stuck on a placeholder.
-      if(!refresh && threadBody._sig === threadSig(msgs)){
-        threadMsgs = msgs;
-        oldestMsgId = msgs.length ? msgs[0].id : null;
-        threadHasOlder = !!resp.hasMore;
-        cacheThread(fid, aid);
-        return;
+      if(!refresh && threadBody._sig === threadSig(merged)){
+        threadMsgs = merged;
+        oldestMsgId = merged.length ? merged[0].id : null;
+        threadHasOlder = nextHasOlder;
+      }else if(refresh || viewAhead){
+        repaintInPlace(merged, nextHasOlder);
+      }else{
+        paintThread(merged, nextHasOlder);
       }
-      paintThread(msgs, resp.hasMore);
       cacheThread(fid, aid);
     }catch(e){
       // Only surface an error when nothing is on screen yet (cold load). A
@@ -1184,7 +1452,7 @@ Fastt.ready(async function(){
       var resp = await Fastt.get('/api/of/v2/chats/' + fid + '/messages',
                                  {limit: 30, order: 'desc'},
                                  {acct: aid || activeAid, priority: 'background'});
-      var msgs = (resp.list || []).slice().reverse();
+      var msgs = dropUnsent((resp.list || []).slice().reverse(), aid);
       THREAD_CACHE[k] = { msgs: msgs, oldestMsgId: msgs.length ? msgs[0].id : null, hasOlder: !!resp.hasMore };
     }catch(e){ /* prefetch is best-effort */ }
     finally{ delete THREAD_PREFETCHING[k]; }
@@ -1203,6 +1471,7 @@ Fastt.ready(async function(){
                             {limit: 30, order: 'desc', before_id: cursor}, aid);
       // fan switched mid-flight → drop this result, don't corrupt the open thread
       if(String(currentFan) !== String(fid) || String(currentAid) !== String(aid)) return;
+      if(oldestMsgId !== cursor) return;   // the thread started over: this page would leave a hole
       var older = (resp.list || []).slice().reverse();
       if(!older.length){
         if(btn){ btn.textContent = '— beginning of conversation —'; btn.removeAttribute('id'); btn.classList.remove('busy'); }
@@ -1211,12 +1480,34 @@ Fastt.ready(async function(){
         return;
       }
       var prevH = threadBody.scrollHeight, prevTop = threadBody.scrollTop;
-      threadMsgs = older.concat(threadMsgs);
+      var known = {}, wantN = threadMsgs.filter(function(m){ return m.id; }).length;
+      threadMsgs.forEach(function(m){ if(m.id != null) known[String(m.id)] = 1; });
       oldestMsgId = older[0].id;
-      // gate on the payload's hasMore (OF ignores our limit and may return < 30)
-      var html = (resp.hasMore ? '<div class="load-older" id="loadOlder">↑ Load older messages</div>' : '') +
-                 threadMsgs.map(msgHtml).join('');
-      threadBody.innerHTML = html;
+      older = dropUnsent(older, aid);
+      threadMsgs = older.concat(threadMsgs);
+      // Remove any seeded bubbles not in the authoritative model before prepending
+      // `older`, keeping all existing authoritative bubbles intact.
+      Array.prototype.forEach.call(threadBody.querySelectorAll('[data-mid]'), function(el){
+        if(!known[el.getAttribute('data-mid')]) el.remove();
+      });
+      var olderHtml = older.map(msgHtml).join('');
+      var curBtn = $id('loadOlder');
+      if(threadBody.querySelectorAll('[data-mid]').length !== wantN){
+        // Refresh swapped the thread for its placeholder mid-flight: prepending would leave the rest missing.
+        threadBody.innerHTML = (resp.hasMore ? '<div class="load-older" id="loadOlder">↑ Load older messages</div>' : '') +
+          threadMsgs.map(msgHtml).join('');
+      }else if(resp.hasMore){
+        if(curBtn){
+          curBtn.textContent = '↑ Load older messages';
+          curBtn.classList.remove('busy');
+          curBtn.insertAdjacentHTML('afterend', olderHtml);
+        }else{
+          threadBody.insertAdjacentHTML('afterbegin', '<div class="load-older" id="loadOlder">↑ Load older messages</div>' + olderHtml);
+        }
+      }else{
+        if(curBtn) curBtn.remove();
+        threadBody.insertAdjacentHTML('afterbegin', olderHtml);
+      }
       threadBody._sig = threadSig(threadMsgs);
       threadBody.scrollTop = threadBody.scrollHeight - prevH + prevTop;   // keep the anchor row in place
       renderPinBar();
@@ -1229,12 +1520,15 @@ Fastt.ready(async function(){
 
   async function loadChatMeta(fid, aid){
     try{
-      currentChatMeta = await aget('/api/of/v2/chats/' + fid, null, aid);
-      if(String(currentFan) !== String(fid)) return;
+      var meta = await aget('/api/of/v2/chats/' + fid, null, aid);
+      if(String(currentFan) !== String(fid) || String(currentAid) !== String(aid)) return;
+      currentChatMeta = meta;
       paintMuteBtn();
       renderPinBar();
       paintSeenReceipts();
-    }catch(e){ currentChatMeta = null; }
+    }catch(e){
+      if(String(currentFan) === String(fid) && String(currentAid) === String(aid)) currentChatMeta = null;
+    }
   }
   function paintMuteBtn(){
     var b = $id('tbMute');
@@ -1327,11 +1621,11 @@ Fastt.ready(async function(){
     var d;
     try{ d = await aget('/admin/fans/' + aid + '/' + fid + '/ai-status', null, aid); }
     catch(e){
-      if(String(currentFan) !== String(fid)) return;
+      if(String(currentFan) !== String(fid) || String(currentAid) !== String(aid)) return;
       aiStrip.innerHTML = '<span class="st-blocked">⚠ AI status unavailable (' + esc(String((e&&e.status)||'error')) + ')</span>';
       return;
     }
-    if(String(currentFan) !== String(fid)) return;
+    if(String(currentFan) !== String(fid) || String(currentAid) !== String(aid)) return;
     var engine = d.engine === 'ai_upseller' ? 'AI Upseller' : d.engine === 'ai_chatter' ? 'AI Chatter' : 'AI off';
     var parts = [];
     parts.push('<span>' + (d.engine === 'none' ? '⭘' : '🤖') + ' ' + esc(engine) + '</span>');
@@ -1378,6 +1672,7 @@ Fastt.ready(async function(){
     var w = $id('insSparkWrap'); if(w) w.style.display = 'none'; }
 
   var lastPpv = null, lastFan = null, lastOfUser = null, lastVaultHist = null;
+  var insightsLoadedFor = null;
 
   async function loadInsights(fid, aid){
     resetInsights();
@@ -1387,12 +1682,13 @@ Fastt.ready(async function(){
       aget('/admin/fans/' + aid + '/' + fid, null, aid),
       aget('/admin/vault/fan-history', {account_id: aid, fan_id: fid}, aid),
     ]);
-    if(String(currentFan) !== String(fid)) return;
+    if(String(currentFan) !== String(fid) || String(currentAid) !== String(aid)) return;
     var ofu = jobs[0].status === 'fulfilled' ? jobs[0].value : null;
     var ppv = jobs[1].status === 'fulfilled' ? jobs[1].value : null;
     var fan = jobs[2].status === 'fulfilled' ? jobs[2].value : null;
     lastVaultHist = jobs[3].status === 'fulfilled' ? jobs[3].value : null;
     lastPpv = ppv; lastFan = fan; lastOfUser = ofu;
+    insightsLoadedFor = key(aid, fid);
     renderInsightsSpark();   // surface the sales chart inline on the insights pane
     var sub = (ofu && ofu.subscribedOnData) || {};
     var sum = (ppv && ppv.summary) || {};
@@ -1508,6 +1804,10 @@ Fastt.ready(async function(){
   function renderSales(){
     var el = $id('paneSales');
     if(!currentFan){ el.innerHTML = honest('No conversation open', 'Pick a fan to see their purchase history.'); return; }
+    if(insightsLoadedFor !== key(currentAid, currentFan)){
+      el.innerHTML = '<div class="card"><div class="subtle">Loading sales…</div></div>';
+      return;
+    }
     var items = (lastPpv && lastPpv.items) || [];
     var sum = (lastPpv && lastPpv.summary) || {};
     if(!items.length){
@@ -1551,6 +1851,13 @@ Fastt.ready(async function(){
   function renderNotes(){
     var el = $id('paneNotes');
     if(!currentFan){ el.innerHTML = honest('No conversation open', 'Pick a fan to read or write their note.'); return; }
+    var fk = key(currentAid, currentFan);
+    if(insightsLoadedFor !== fk){
+      el.innerHTML = '<div class="card"><div class="subtle">Loading note…</div></div>';
+      return;
+    }
+    var prevTa = $id('noteTa');
+    if(prevTa && prevTa.dataset.fanKey === fk && prevTa.value !== prevTa.dataset.orig) return;
     var ofNote = (lastOfUser && lastOfUser.notice) || '';
     var localNote = (lastFan && lastFan.notes) || '';
     var rich = (lastFan && lastFan.profile && lastFan.profile.rich_note) || '';
@@ -1574,6 +1881,8 @@ Fastt.ready(async function(){
       '<div class="card" style="margin-top:12px"><div class="card-head"><span class="ct">Known facts</span></div>' +
         '<div class="subtle" style="white-space:pre-wrap">' + esc(factsLine()) + '</div></div>';
     Fastt.liveBadge(el.querySelector('.card-head'));
+    var ta = $id('noteTa');
+    if(ta){ ta.dataset.fanKey = fk; ta.dataset.orig = ta.value; }
     $id('noteSave').addEventListener('click', function(){ saveNote(true); });
     $id('noteLocal').addEventListener('click', function(){ saveNote(false); });
   }
@@ -1591,13 +1900,22 @@ Fastt.ready(async function(){
     return bits.length ? bits.join('\n') : 'gen_info has not profiled this fan yet.';
   }
   async function saveNote(toOF){
+    var fid = currentFan, aid = currentAid;
+    if(!fid) return;
     var txt = $id('noteTa').value;
     if(toOF && !confirm('Write this note to the fan\'s OnlyFans profile?\n\n(Only you can see it — it is not sent to the fan.)')) return;
     try{
-      if(toOF) await aput('/api/of/v2/subscriptions/' + currentFan + '/note', {note: txt}, currentAid);
-      await apatch('/admin/fans/' + currentAid + '/' + currentFan, {notes: txt}, currentAid);
-      if(lastFan) lastFan.notes = txt;
-      if(lastOfUser && toOF) lastOfUser.notice = txt;
+      if(toOF) await aput('/api/of/v2/subscriptions/' + fid + '/note', {note: txt}, aid);
+      await apatch('/admin/fans/' + aid + '/' + fid, {notes: txt}, aid);
+      if(String(currentFan) === String(fid) && String(currentAid) === String(aid)){
+        if(lastFan) lastFan.notes = txt;
+        if(lastOfUser && toOF) lastOfUser.notice = txt;
+        var ta = $id('noteTa');
+        if(ta && ta.dataset.fanKey === key(aid, fid)){
+          if(ta.value === ta.dataset.orig) ta.value = txt;
+          ta.dataset.orig = txt;
+        }
+      }
       Fastt.saved('Note saved');
     }catch(e){ Fastt.oops(e); }
   }
@@ -1637,16 +1955,25 @@ Fastt.ready(async function(){
   // SELECTION
   // ═══════════════════════════════════════════════════════════
   function markSelected(){
-    Array.prototype.forEach.call(document.querySelectorAll('.conv'), function(c){
-      c.classList.toggle('selected',
-        String(c.getAttribute('data-fan')) === String(currentFan) &&
-        String(c.getAttribute('data-acct')) === String(currentAid));
+    Array.prototype.forEach.call(rowsEl.querySelectorAll('.conv.selected'), function(c){
+      if(String(c.getAttribute('data-fan')) !== String(currentFan) ||
+         String(c.getAttribute('data-acct')) !== String(currentAid)){
+        c.classList.remove('selected');
+      }
     });
+    if(currentFan != null && currentAid != null){
+      Array.prototype.forEach.call(
+        rowsEl.querySelectorAll('.conv[data-fan="' + currentFan + '"][data-acct="' + currentAid + '"]'),
+        function(t){ t.classList.add('selected'); }
+      );
+    }
   }
   function clearSelection(){
     currentFan = null; currentAid = null; currentChatMeta = null; threadMsgs = []; attrMap = {};
     if(typeof renderTabStrip === 'function') renderTabStrip();   // drop the active-tab highlight
     lastPpv = lastFan = lastOfUser = lastVaultHist = null;
+    insightsLoadedFor = null;
+    closePops();
     markSelected();
     threadHead.style.display = 'none';
     aiStrip.style.display = 'none';
@@ -1663,6 +1990,11 @@ Fastt.ready(async function(){
     currentFan = fid; currentAid = String(aid);
     currentChatMeta = null;   // drop the prior chat's meta so seen-receipts never paint stale
     attrMap = {};             // drop prior chat's attribution so "sent by" never paints stale
+    lastPpv = lastFan = lastOfUser = lastVaultHist = null;
+    insightsLoadedFor = null;
+    closePops();
+    renderNotes();
+    if(rightTab === 'sales') renderSales();
     if(inboxMode === 'all' && String(aid) !== String(activeAid)){
       activeAid = String(aid); lsSet(LS_ACTIVE, activeAid); renderTabs(); loadNotifCount();
     }
@@ -1728,6 +2060,7 @@ Fastt.ready(async function(){
         el.querySelector('.conv-bot').insertAdjacentHTML('beforeend',
           '<span class="owe-dot" title="Read · awaiting your reply"></span>');
       }
+      el._rdyn = null;
     }
     var c = byAid[String(aid)]; if(c && c.unread > 0){ c.unread--; renderTabs(); }
     updateChipCounts();
@@ -1795,13 +2128,21 @@ Fastt.ready(async function(){
       return;
     }
     if(act === 'unsend'){
+      var fid = currentFan, aid = currentAid;
       if(!confirm('UNSEND this message for everyone on OnlyFans?\n\nThis retracts it from the fan and cannot be undone.')) return;
       try{
-        await Fastt.api('/api/of/v2/messages/' + mid, {method:'DELETE', body:{withUserId: Number(currentFan)},
-                        acct: currentAid});
-        bubble.remove();
-        threadMsgs = threadMsgs.filter(function(m){ return String(m.id) !== String(mid); });
-        threadBody._sig = threadSig(threadMsgs); cacheThread(currentFan, currentAid);
+        await Fastt.api('/api/of/v2/messages/' + mid, {method:'DELETE', body:{withUserId: Number(fid)},
+                        acct: aid});
+        UNSENT_IDS[key(aid, mid)] = 1;
+        if(String(currentFan) === String(fid) && String(currentAid) === String(aid)){
+          var liveBubble = threadBody.querySelector('[data-mid="' + mid + '"]');
+          if(liveBubble) liveBubble.remove();
+          threadMsgs = threadMsgs.filter(function(m){ return String(m.id) !== String(mid); });
+          threadBody._sig = threadSig(threadMsgs); cacheThread(fid, aid);
+        }else{
+          var cached = THREAD_CACHE[key(aid, fid)];
+          if(cached) cached.msgs = cached.msgs.filter(function(m){ return String(m.id) !== String(mid); });
+        }
         Fastt.saved('Unsent');
       }catch(err){ Fastt.oops(err); }
       return;
@@ -1864,21 +2205,23 @@ Fastt.ready(async function(){
 
   var sending = false;
   async function sendCurrent(){
+    var fid = currentFan, aid = currentAid;
     var text = input.value.trim();
     var price = Number($id('ppvPrice').value) || 0;
-    if((!text && !attachments.length && !giphyId) || !currentFan || sending) return;
-    var u = fanInfo[key(currentAid, currentFan)] || {};
-    var who = u.name || u.username || ('fan ' + currentFan);
-    var cre = (byAid[currentAid] || {}).name || currentAid;
+    if((!text && !attachments.length && !giphyId) || !fid || sending) return;
+    var u = fanInfo[key(aid, fid)] || {};
+    var who = u.name || u.username || ('fan ' + fid);
+    var cre = (byAid[aid] || {}).name || aid;
     var when = scheduleOn ? $id('schedAt').value : null;
     if(scheduleOn && !when){ Fastt.toast('Pick a date/time first', 'err'); return; }
+    var isSched = scheduleOn;
     var nFree = Math.min(freePreviews, attachments.length);
     var what = (price > 0 ? 'a $' + price.toFixed(2) + ' PPV' : 'this message') +
       (attachments.length ? ' with ' + attachments.length + ' vault item(s)' : '') +
       (price > 0 && nFree ? ' (' + nFree + ' free preview' + (nFree === 1 ? '' : 's') + ')' : '') +
       (giphyId ? ' with a GIF' : '') +
       (replyTo ? ' — as a reply' : '');
-    if(!confirm((scheduleOn ? 'SCHEDULE ' : 'SEND ') + what + ' to ' + who +
+    if(!confirm((isSched ? 'SCHEDULE ' : 'SEND ') + what + ' to ' + who +
                 ' on OnlyFans as ' + cre + '?\n\n"' + (text || '(no text)') + '"')) return;
     sending = true; sendBtn.disabled = true;
     var body = {text: text};
@@ -1892,23 +2235,30 @@ Fastt.ready(async function(){
     if(replyTo) body.reply_to_message_id = Number(replyTo.id);   // OF native quote-reply
     try{
       var r;
-      if(scheduleOn){
+      if(isSched){
         body.scheduled_date = new Date(when).toISOString();
-        r = await apost('/api/of/v2/chats/' + currentFan + '/messages/scheduled', body, currentAid);
+        r = await apost('/api/of/v2/chats/' + fid + '/messages/scheduled', body, aid);
         Fastt.saved('Scheduled ✓');
       }else{
-        r = await apost('/api/of/v2/chats/' + currentFan + '/messages', body, currentAid);
-        if(r && !r.fromUser) r.fromUser = {id: Number(currentAid)};
-        var sent = r || {text: text, createdAt: new Date().toISOString(), fromUser: {id: Number(currentAid)}, price: price};
-        threadMsgs.push(sent);   // keep in the model so load-older re-render + reply/unsend can resolve it
-        threadBody.insertAdjacentHTML('beforeend', msgHtml(sent));
-        threadBody._sig = threadSig(threadMsgs); cacheThread(currentFan, currentAid);
-        threadBody.scrollTop = threadBody.scrollHeight;
+        r = await apost('/api/of/v2/chats/' + fid + '/messages', body, aid);
+        if(r && !r.fromUser) r.fromUser = {id: Number(aid)};
+        var sent = r || {text: text, createdAt: new Date().toISOString(), fromUser: {id: Number(aid)}, price: price};
+        if(String(currentFan) === String(fid) && String(currentAid) === String(aid)){
+          appendToOpenThread(sent);
+        }else{
+          var cached = THREAD_CACHE[key(aid, fid)];
+          if(cached) cached.msgs = withMsg(cached.msgs, sent);
+        }
         Fastt.saved('Sent ✓');
       }
-      input.value = ''; sendBtn.classList.remove('active');
-      clearAttachments();
-      cancelReply();
+      if(String(currentFan) === String(fid) && String(currentAid) === String(aid)){
+        input.value = ''; sendBtn.classList.remove('active');
+        clearAttachments();
+        cancelReply();
+      }else if(input.value.trim() === text){
+        input.value = '';
+        renderAttachments();
+      }
     }catch(e){ Fastt.oops(e); }
     finally{ sending = false; sendBtn.disabled = false; }
   }
@@ -1937,11 +2287,13 @@ Fastt.ready(async function(){
   // ── AI pill → this fan's generated lines ──────────────────
   $id('cbAI').addEventListener('click', async function(e){
     e.stopPropagation();
-    if(!currentFan) return Fastt.toast('Open a conversation first');
+    var fid = currentFan, aid = currentAid;
+    if(!fid) return Fastt.toast('Open a conversation first');
     var btn = this;
     var d;
-    try{ d = await aget('/admin/fans/' + currentAid + '/' + currentFan + '/lines', null, currentAid); }
+    try{ d = await aget('/admin/fans/' + aid + '/' + fid + '/lines', null, aid); }
     catch(err){ return Fastt.oops(err); }
+    if(String(currentFan) !== String(fid) || String(currentAid) !== String(aid)) return;
     var qs = (d.questions || []), ts = (d.teases || []);
     var html = '<div class="phead">Questions grounded in his profile</div>' +
       (qs.length ? qs.map(function(x){ return '<div class="prow" data-t="' + esc(x.text) + '"><span class="ptxt">' + esc(x.text) + '</span></div>'; }).join('')
@@ -1951,10 +2303,11 @@ Fastt.ready(async function(){
                  : '<div class="prow dim">none generated yet</div>') +
       '<div class="pdiv"></div><div class="prow" data-gen="1">↻ Regenerate lines (costs one LLM call)</div>';
     popover(btn, html, async function(row){
+      if(String(currentFan) !== String(fid) || String(currentAid) !== String(aid)){ closePops(); return; }
       if(row.getAttribute('data-gen')){
         if(!confirm('Regenerate this fan\'s lines? This makes one LLM call. Nothing is sent to the fan.')) return;
         closePops();
-        try{ await apost('/admin/fans/' + currentAid + '/' + currentFan + '/lines/generate', {}, currentAid);
+        try{ await apost('/admin/fans/' + aid + '/' + fid + '/lines/generate', {}, aid);
              Fastt.saved('Lines regenerated'); }
         catch(err){ Fastt.oops(err); }
         return;
@@ -1967,12 +2320,14 @@ Fastt.ready(async function(){
   // ── Scripts pill → OF templates + saved replies + PPV sets ─
   $id('cbScripts').addEventListener('click', async function(e){
     e.stopPropagation();
+    var fid = currentFan, aid = currentAid || activeAid;
     var btn = this;
     var jobs = await Promise.allSettled([
-      Fastt.get('/api/of/v2/messages/templates', null, {acct: currentAid || activeAid}),
-      aget('/admin/saved-replies', null, currentAid || activeAid),
-      aget('/admin/scripts', null, currentAid || activeAid),
+      Fastt.get('/api/of/v2/messages/templates', null, {acct: aid}),
+      aget('/admin/saved-replies', null, aid),
+      aget('/admin/scripts', null, aid),
     ]);
+    if(String(currentFan) !== String(fid) || String(currentAid || activeAid) !== String(aid)) return;
     var tpl = jobs[0].status === 'fulfilled' ? (jobs[0].value || []) : [];
     var sr  = jobs[1].status === 'fulfilled' ? ((jobs[1].value || {}).list || []) : [];
     var sc  = jobs[2].status === 'fulfilled' ? (jobs[2].value || {}) : {};
@@ -1991,6 +2346,7 @@ Fastt.ready(async function(){
           '</span><span class="pmeta">' + money(s.price_cents||0) + ' · ' + (s.media_ids||[]).length + ' media</span></div>';
       }).join('') : '<div class="prow dim">no vault sets configured</div>');
     popover(btn, html, function(row){
+      if(String(currentFan) !== String(fid) || String(currentAid || activeAid) !== String(aid)){ closePops(); return; }
       var sid = row.getAttribute('data-single');
       if(sid){
         var s = singles.filter(function(x){ return String(x.id) === String(sid); })[0];
@@ -2502,6 +2858,7 @@ Fastt.ready(async function(){
   // ── translate the draft ───────────────────────────────────
   $id('cbTranslate').addEventListener('click', async function(e){
     e.stopPropagation();
+    var fid = currentFan, aid = currentAid || activeAid;
     var txt = input.value.trim();
     if(!txt) return Fastt.toast('Type something to translate first');
     var btn = this;
@@ -2511,9 +2868,12 @@ Fastt.ready(async function(){
       LANGS.map(function(l){ return '<div class="prow" data-l="' + l[0] + '">' + l[1] + '</div>'; }).join(''),
       async function(row){
         closePops();
+        if(String(currentFan) !== String(fid) || String(currentAid || activeAid) !== String(aid)) return;
         try{
           var out = await Fastt.post('/admin/translate', {texts: [txt], target: row.getAttribute('data-l')},
-                                     {acct: activeAid});
+                                     {acct: aid});
+          if(String(currentFan) !== String(fid) || String(currentAid || activeAid) !== String(aid)) return;
+          if(input.value.trim() !== txt) return;
           // /admin/translate → {results:[{text, lang}]}
           var t = (out.results || [])[0];
           if(t && typeof t === 'object') t = t.text;
@@ -2527,14 +2887,17 @@ Fastt.ready(async function(){
   // THREAD TOOLBAR
   // ═══════════════════════════════════════════════════════════
   $id('tbMute').addEventListener('click', async function(){
-    if(!currentFan) return;
+    var fid = currentFan, aid = currentAid;
+    if(!fid) return;
     var muted = !!(currentChatMeta && currentChatMeta.isMutedNotifications);
     if(!confirm((muted ? 'Unmute' : 'Mute') + ' OnlyFans notifications for this chat?')) return;
     try{
-      if(muted) await adel('/api/of/v2/chats/' + currentFan + '/mute', currentAid);
-      else await apost('/api/of/v2/chats/' + currentFan + '/mute', {}, currentAid);
-      if(currentChatMeta) currentChatMeta.isMutedNotifications = !muted;
-      paintMuteBtn();
+      if(muted) await adel('/api/of/v2/chats/' + fid + '/mute', aid);
+      else await apost('/api/of/v2/chats/' + fid + '/mute', {}, aid);
+      if(String(currentFan) === String(fid) && String(currentAid) === String(aid)){
+        if(currentChatMeta) currentChatMeta.isMutedNotifications = !muted;
+        paintMuteBtn();
+      }
       Fastt.saved(muted ? 'Unmuted' : 'Muted');
     }catch(e){ Fastt.oops(e); }
   });
@@ -2547,7 +2910,11 @@ Fastt.ready(async function(){
   function tabKey(aid, fid){ return String(aid) + ':' + String(fid); }
   function renderTabStrip(){
     var strip = $id('threadTabs');
-    if(!OPEN_TABS.length){ strip.style.display = 'none'; strip.innerHTML = ''; return; }
+    if(!OPEN_TABS.length){
+      if(strip.style.display !== 'none') strip.style.display = 'none';
+      if(strip.firstChild) strip.textContent = '';
+      return;
+    }
     strip.style.display = '';
     strip.innerHTML = OPEN_TABS.map(function(t){
       var active = String(t.aid) === String(currentAid) && String(t.fanId) === String(currentFan);
@@ -2598,7 +2965,7 @@ Fastt.ready(async function(){
     if(!currentFan) return;
     threadBody.innerHTML = '<div class="msg-meta">Refreshing from OnlyFans…</div>';
     threadBody._sig = null;   // placeholder isn't a real paint — let the forced revalidate always repaint
-    loadThread(currentFan, currentAid, true);
+    loadThread(currentFan, currentAid, true, true);
     loadAiStatus(currentFan, currentAid);
   });
   // Session cache so re-opening a fan's gallery is instant (non-blocking); a
@@ -2707,27 +3074,29 @@ Fastt.ready(async function(){
   // ── kebab: the real app's ChatActionsMenu ─────────────────
   $id('tbKebab').addEventListener('click', async function(e){
     e.stopPropagation();
-    if(!currentFan) return;
+    var fid = currentFan, aid = currentAid;
+    if(!fid) return;
     var btn = this;
     var muted = !!(currentChatMeta && currentChatMeta.isMutedNotifications);
     var restricted = !!(lastOfUser && lastOfUser.isRestricted);
     var autoR = null;
-    try{ autoR = await aget('/api/of/v2/automation-restrict/' + currentFan, null, currentAid); }catch(err){}
+    try{ autoR = await aget('/api/of/v2/automation-restrict/' + fid, null, aid); }catch(err){}
     var folders = [];
     try{
-      var fo = await Fastt.get('/api/of/v2/chats/folders', null, {acct: currentAid});
+      var fo = await Fastt.get('/api/of/v2/chats/folders', null, {acct: aid});
       folders = (fo.list || []).filter(function(f){ return f.type === 'custom'; });
     }catch(err){}
     var inList = {};
     folders.forEach(function(f){
-      inList[f.id] = (f.users || []).some(function(u){ return String(u.id) === String(currentFan); });
+      inList[f.id] = (f.users || []).some(function(u){ return String(u.id) === String(fid); });
     });
     // Mass-message opt-out state (MASSppvEXCLUDE / MASSdmEXCLUDE)
     var dnm = {ppv:false, dm:false};
     var jm = await Promise.allSettled([
-      Fastt.get('/admin/do-not-mass', {account_id: currentAid, fan_id: currentFan, kind:'ppv'}, {acct: currentAid}),
-      Fastt.get('/admin/do-not-mass', {account_id: currentAid, fan_id: currentFan, kind:'dm'}, {acct: currentAid})
+      Fastt.get('/admin/do-not-mass', {account_id: aid, fan_id: fid, kind:'ppv'}, {acct: aid}),
+      Fastt.get('/admin/do-not-mass', {account_id: aid, fan_id: fid, kind:'dm'}, {acct: aid})
     ]);
+    if(String(currentFan) !== String(fid) || String(currentAid) !== String(aid)) return;
     if(jm[0].status === 'fulfilled') dnm.ppv = !!jm[0].value.do_not_mass;
     if(jm[1].status === 'fulfilled') dnm.dm = !!jm[1].value.do_not_mass;
     var html =
@@ -2763,8 +3132,8 @@ Fastt.ready(async function(){
           if(!confirm((was ? 'Allow this fan back into' : 'Exclude this fan from') + ' ' +
                       dnmKind.toUpperCase() + ' blasts on OnlyFans?')) return;
           await Fastt.api('/admin/do-not-mass', {method: was ? 'DELETE' : 'POST',
-            params:{account_id: currentAid, fan_id: currentFan, kind: dnmKind},
-            acct: currentAid});
+            params:{account_id: aid, fan_id: fid, kind: dnmKind},
+            acct: aid});
           Fastt.saved(was ? ('Back in ' + dnmKind.toUpperCase() + ' blasts')
                           : ('Excluded from ' + dnmKind.toUpperCase() + ' blasts'));
           return;
@@ -2772,47 +3141,62 @@ Fastt.ready(async function(){
         if(listId){
           var isIn = !!row.getAttribute('data-in');
           if(!confirm((isIn ? 'Remove' : 'Add') + ' this fan ' + (isIn ? 'from' : 'to') + ' that OnlyFans list?')) return;
-          if(isIn) await adel('/api/of/v2/lists/' + listId + '/users/' + currentFan, currentAid);
-          else await apost('/api/of/v2/lists/' + listId + '/users/' + currentFan, {}, currentAid);
+          if(isIn) await adel('/api/of/v2/lists/' + listId + '/users/' + fid, aid);
+          else await apost('/api/of/v2/lists/' + listId + '/users/' + fid, {}, aid);
           Fastt.saved(isIn ? 'Removed from list' : 'Added to list');
           return;
         }
         if(a === 'unread'){
           if(!confirm('Mark this conversation as unread on OnlyFans?')) return;
-          await adel('/api/of/v2/chats/' + currentFan + '/mark-as-read', currentAid);
+          await adel('/api/of/v2/chats/' + fid + '/mark-as-read', aid);
           Fastt.saved('Marked unread'); reloadList(true); return;
         }
-        if(a === 'mute'){ $id('tbMute').click(); return; }
+        if(a === 'mute'){
+          if(!confirm((muted ? 'Unmute' : 'Mute') + ' OnlyFans notifications for this chat?')) return;
+          if(muted) await adel('/api/of/v2/chats/' + fid + '/mute', aid);
+          else await apost('/api/of/v2/chats/' + fid + '/mute', {}, aid);
+          if(String(currentFan) === String(fid) && String(currentAid) === String(aid)){
+            if(currentChatMeta) currentChatMeta.isMutedNotifications = !muted;
+            paintMuteBtn();
+          }
+          Fastt.saved(muted ? 'Unmuted' : 'Muted'); return;
+        }
         if(a === 'group'){
           // Open (or focus) the Group view with this chat appended.
-          window.open('group.html?add=' + encodeURIComponent(currentAid + ':' + currentFan), 'ft-group');
+          window.open('group.html?add=' + encodeURIComponent(aid + ':' + fid), 'ft-group');
           return;
         }
         if(a === 'rescrape'){
-          await Fastt.post('/admin/messages/' + currentAid + '/' + currentFan + '/rescrape-now', {},
-                           {acct: currentAid});
+          await Fastt.post('/admin/messages/' + aid + '/' + fid + '/rescrape-now', {},
+                           {acct: aid});
           Fastt.saved('Re-scrape queued — refreshing…');
-          setTimeout(function(){ if(currentFan) loadThread(currentFan, currentAid, true); }, 1500);
+          setTimeout(function(){
+            if(String(currentFan) === String(fid) && String(currentAid) === String(aid)) loadThread(fid, aid, true);
+          }, 1500);
           return;
         }
         if(a === 'hide'){
           if(!confirm('Hide this chat? It comes back on his next message.')) return;
-          await apost('/api/of/v2/chats/' + currentFan + '/hide', {}, currentAid);
-          Fastt.saved('Chat hidden'); clearSelection(); reloadList(true); return;
+          await apost('/api/of/v2/chats/' + fid + '/hide', {}, aid);
+          Fastt.saved('Chat hidden');
+          if(String(currentFan) === String(fid) && String(currentAid) === String(aid)) clearSelection();
+          reloadList(true); return;
         }
         if(a === 'restrict'){
           if(!confirm((restricted ? 'LIFT the OnlyFans restrict on' : 'RESTRICT') + ' this fan on OnlyFans?')) return;
-          if(restricted) await adel('/api/of/v2/users/' + currentFan + '/restrict', currentAid);
-          else await apost('/api/of/v2/users/' + currentFan + '/restrict', {}, currentAid);
-          if(lastOfUser) lastOfUser.isRestricted = !restricted;
+          if(restricted) await adel('/api/of/v2/users/' + fid + '/restrict', aid);
+          else await apost('/api/of/v2/users/' + fid + '/restrict', {}, aid);
+          if(String(currentFan) === String(fid) && String(currentAid) === String(aid) && lastOfUser){
+            lastOfUser.isRestricted = !restricted;
+          }
           Fastt.saved(restricted ? 'Restrict lifted' : 'Fan restricted'); return;
         }
         if(a === 'autorestrict'){
           var on = !!(autoR && autoR.restricted);
           if(!confirm(on ? 'Let automations message this fan again?'
                          : 'Stop ALL automations from messaging this fan?')) return;
-          if(on) await adel('/api/of/v2/automation-restrict/' + currentFan, currentAid);
-          else await apost('/api/of/v2/automation-restrict/' + currentFan, {}, currentAid);
+          if(on) await adel('/api/of/v2/automation-restrict/' + fid, aid);
+          else await apost('/api/of/v2/automation-restrict/' + fid, {}, aid);
           Fastt.saved(on ? 'Automations allowed' : 'Automations restricted'); return;
         }
       }catch(err){ Fastt.oops(err); }
@@ -2883,7 +3267,7 @@ Fastt.ready(async function(){
     chip.style.display = 'none'; schedForFan = [];
     try{
       var out = await Fastt.get('/api/of/v2/schedules', null, {acct: aid, priority: 'background'});
-      if(String(currentFan) !== String(fid)) return;
+      if(String(currentFan) !== String(fid) || String(currentAid) !== String(aid)) return;
       var list = (out && out.list) || [];
       schedForFan = list.filter(function(it){
         var e = it.entity || {};
@@ -3538,7 +3922,8 @@ Fastt.ready(async function(){
   // ── location edit (PATCH /admin/fans/{aid}/{fid}) ─────────
   document.querySelector('.loc-box').style.cursor = 'pointer';
   document.querySelector('.loc-box').addEventListener('click', async function(){
-    if(!currentFan) return;
+    var fid = currentFan, aid = currentAid;
+    if(!fid) return;
     var cur = (lastFan && [lastFan.home_city, lastFan.home_country].filter(Boolean).join(', ')) || '';
     var next = prompt('Location for this fan — "City, Country" (saved to fastt, not to OnlyFans):', cur);
     if(next === null) return;
@@ -3546,55 +3931,66 @@ Fastt.ready(async function(){
     var city = (parts[0] || '').trim();
     var country = (parts.slice(1).join(',') || '').trim();
     try{
-      await apatch('/admin/fans/' + currentAid + '/' + currentFan,
-                   {home_city: city || null, home_country: country || null}, currentAid);
-      if(lastFan){ lastFan.home_city = city; lastFan.home_country = country; }
-      $id('profLoc').textContent = [city, country].filter(Boolean).join(', ') || 'Unknown';
+      await apatch('/admin/fans/' + aid + '/' + fid,
+                   {home_city: city || null, home_country: country || null}, aid);
+      if(String(currentFan) === String(fid) && String(currentAid) === String(aid)){
+        if(lastFan){ lastFan.home_city = city; lastFan.home_country = country; }
+        $id('profLoc').textContent = [city, country].filter(Boolean).join(', ') || 'Unknown';
+      }
       Fastt.saved('Location saved');
     }catch(e){ Fastt.oops(e); }
   });
 
   // ── nickname edit (OF native custom-name) ─────────────────
   document.querySelector('.nick-edit').addEventListener('click', async function(){
-    if(!currentFan) return;
+    var fid = currentFan, aid = currentAid;
+    if(!fid) return;
     var cur = $id('profNick').textContent;
     var next = prompt('Custom nickname for this fan (saved to OnlyFans; empty clears):',
                       (cur === '—' || cur === '…') ? '' : cur);
     if(next === null) return;
     try{
-      await aput('/api/of/v2/subscriptions/' + currentFan + '/custom-name', {name: next.trim()}, currentAid);
-      $id('profNick').textContent = next.trim() || '—';
-      var k = key(currentAid, currentFan);
+      await aput('/api/of/v2/subscriptions/' + fid + '/custom-name', {name: next.trim()}, aid);
+      var k = key(aid, fid);
       if(fanInfo[k]) fanInfo[k].nickname = next.trim();
+      if(String(currentFan) === String(fid) && String(currentAid) === String(aid)){
+        $id('profNick').textContent = next.trim() || '—';
+      }
       Fastt.saved('Nickname saved');
     }catch(e){ Fastt.oops(e); }
   });
 
   // ── fan tags editor (VIP / whale markers) — PATCH /admin/fans ──
   $id('tagsEdit').addEventListener('click', async function(){
-    if(!currentFan) return;
+    var fid = currentFan, aid = currentAid;
+    if(!fid) return;
     var cur = $id('profTags').textContent;
     var next = prompt('Tags for this fan (comma-separated — e.g. VIP, whale, roleplay). Empty clears:',
                       (cur === '—' || cur === '…') ? '' : cur);
     if(next === null) return;
     var tags = next.split(',').map(function(t){ return t.trim(); }).filter(Boolean);
     try{
-      await apatch('/admin/fans/' + currentAid + '/' + currentFan, {tags: tags}, currentAid);
-      $id('profTags').textContent = tags.length ? tags.join(', ') : '—';
+      await apatch('/admin/fans/' + aid + '/' + fid, {tags: tags}, aid);
+      if(String(currentFan) === String(fid) && String(currentAid) === String(aid)){
+        $id('profTags').textContent = tags.length ? tags.join(', ') : '—';
+      }
       Fastt.saved('Tags saved');
     }catch(e){ Fastt.oops(e); }
   });
   // ── per-fan language override (ISO 639-1) — steers the AI's language ──
   $id('langEdit').addEventListener('click', async function(){
-    if(!currentFan) return;
+    var fid = currentFan, aid = currentAid;
+    if(!fid) return;
     var cur = $id('profLang').textContent;
     var next = prompt('Language override for this fan (ISO 639-1: en, es, sl, de, fr, it, pt, nl, tr…). Empty = auto:',
                       (cur === '—' || cur === '…') ? '' : cur);
     if(next === null) return;
     var lang = next.trim().toLowerCase();
     try{
-      await apatch('/admin/fans/' + currentAid + '/' + currentFan, {language: lang || null}, currentAid);
-      $id('profLang').textContent = lang || '—';
+      await apatch('/admin/fans/' + aid + '/' + fid, {language: lang || null}, aid);
+      if(String(currentFan) === String(fid) && String(currentAid) === String(aid)){
+        $id('profLang').textContent = lang || '—';
+      }
       Fastt.saved(lang ? ('Language set to ' + lang) : 'Language override cleared');
     }catch(e){ Fastt.oops(e); }
   });
@@ -3605,14 +4001,17 @@ Fastt.ready(async function(){
   var typingTimer = null;
   var listRefresh = Fastt.debounce(function(){ reloadList(true); }, 8000);
 
-  function bumpRow(aid, fanId, text, at, inbound){
+  function bumpRow(aid, fanId, text, at, inbound, msgId){
     var found = null;
     for(var i = 0; i < chats.length; i++){
       if(String(chats[i].fanId) === String(fanId) && String(chats[i].aid) === String(aid)){ found = chats[i]; break; }
     }
     var openHere = String(currentFan) === String(fanId) && String(currentAid) === String(aid);
     if(found){
-      found.text = text; found.at = at || new Date().toISOString();
+      var newAt = Fastt.parseUtc(at), oldAt = Fastt.parseUtc(found.at);
+      if(newAt && oldAt && newAt < oldAt){ if(inbound) listRefresh(); return; }   // replayed or backfilled: the server knows if it is unread
+      if(newAt && oldAt && +newAt === +oldAt && String(found.msgId) === String(msgId)) return;
+      found.text = text; found.msgId = msgId; found.at = at || new Date().toISOString();
       if(inbound && !openHere) found.unread = true;
       renderRows(); updateChipCounts();
     }else if(inboxMode === 'all' || String(aid) === String(activeAid)){
@@ -3635,16 +4034,22 @@ Fastt.ready(async function(){
     if(!isFinite(fanId)) return;
     var text = stripHtml(msg.text) || (msg.mediaCount ? msg.mediaCount + ' media' : '');
     if(String(currentFan) === String(fanId) && String(currentAid) === String(aid)){
-      threadMsgs.push(msg);
-      var empty = threadBody.querySelector('.msg-meta');
-      if(empty) threadBody.innerHTML = '';
-      threadBody.insertAdjacentHTML('beforeend', msgHtml(msg));
-      threadBody._sig = threadSig(threadMsgs); cacheThread(currentFan, currentAid);
-      threadBody.scrollTop = threadBody.scrollHeight;
+      appendToOpenThread(msg);
       typingLine.classList.add('hidden');
     }
-    bumpRow(String(aid), fanId, text, msg.createdAt, !outbound);
+    bumpRow(String(aid), fanId, text, msg.createdAt, !outbound, msg.id);
   }
+
+  var paidFans = {};
+  var purchaseRefresh = Fastt.debounce(function(){
+    var paid = paidFans; paidFans = {};
+    loadNotifCount();
+    if(!currentFan) return;
+    loadInsights(currentFan, currentAid).catch(function(){});
+    // a payment landed — if it's for the open fan, re-pull the thread so any
+    // now-paid PPV bubbles flip from "not paid" → "paid".
+    if(paid[key(currentAid, currentFan)] || paid[key('', currentFan)]) loadThread(currentFan, currentAid, true);
+  }, 400);
 
   // The stream is opened AFTER the first paint settles (see boot) so the initial
   // burst of roster/chat/insight fetches isn't competing with a connection that
@@ -3672,18 +4077,11 @@ Fastt.ready(async function(){
         typingTimer = setTimeout(function(){ typingLine.classList.add('hidden'); }, 4000);
       }
     }else if(name === 'purchase_notified' || name === 'toasts' || name === 'transaction_recorded'){
-      loadNotifCount();
-      if(currentFan){
-        loadInsights(currentFan, currentAid).catch(function(){});
-        // a payment landed — if it's for the open fan, re-pull the thread so any
-        // now-paid PPV bubbles flip from "not paid" → "paid".
-        var pf = (payload.transaction_recorded && payload.transaction_recorded.fan_id) ||
-                 payload.__fan_id || (payload.user && payload.user.id) || (payload.fan && payload.fan.id);
-        var pa = payload.__account_id;
-        if(String(pf) === String(currentFan) && (!pa || String(pa) === String(currentAid))){
-          loadThread(currentFan, currentAid, true);
-        }
-      }
+      var sale = payload.transaction_recorded || payload.purchase_notified;
+      var pf = (sale && sale.fan_id) || (payload.user && payload.user.id) || (payload.fan && payload.fan.id);
+      paidFans[key(payload.__account_id || '', pf)] = 1;
+      if(name === 'purchase_notified' && sale) SOLD_IDS[key(payload.__account_id, sale.message_id)] = 1;
+      purchaseRefresh();
     }
   }, ['transaction_recorded']);
   }
@@ -3729,6 +4127,10 @@ Fastt.ready(async function(){
   // give the list header an id we can repaint on creator switch
   document.querySelector('.list-head h1').id = 'listTitle';
 
+  // Start the local /admin/chats/recent read in parallel with buildRoster()'s
+  // per-creator /admin/session/status checks instead of waiting serially behind them.
+  var recentBootAt = Date.now();
+  var recentBootP = Fastt.get('/admin/chats/recent', {limit: 100}, {noAccount:true}).catch(function(){ return null; });
   await buildRoster();
   if(!CREATORS.length){
     ctabsEl.innerHTML = '<span class="ctabs-empty">No creators on this relay</span>';
@@ -3775,7 +4177,7 @@ Fastt.ready(async function(){
   // loadUnreadCounts returns the rows it fetched, seedListFromRecent below
   // turns them into a pre-warmed (stale) CHATS_CACHE entry. Awaiting is fine:
   // it is an indexed local read, ~1ms measured.
-  var recentRows = await loadUnreadCounts();
+  var recentRows = await loadUnreadCounts(await recentBootP);
   renderTabs();
   paintScopeChrome();
   clearSelection();
@@ -3791,13 +4193,23 @@ Fastt.ready(async function(){
   // thing holding the first message bubble behind a second OF round-trip.
   // Neither call marks anything read — that needs an explicit user click
   // (selectFan's `userOpen`), which no boot path passes.
-  var listLoaded = reloadList();
+  var prefetchedFresh = recentRows.length && (Date.now() - recentBootAt) <= 1000 ? recentRows : null;
+  var listLoaded = reloadList(false, prefetchedFresh);
   if(dlFan){ selectFan(String(dlFan), activeAid); }
   else if(chats.length) selectFan(chats[0].fanId, chats[0].aid);
   await listLoaded;
   // Nothing local to select from (a cold mirror) → fall back to the OF list.
   if(currentFan == null && chats.length) selectFan(chats[0].fanId, chats[0].aid);
-  setInterval(function(){ loadUnreadCounts().then(renderTabs); }, 60000);
+  var lastUnreadPoll = Date.now();
+  function pollUnreadIfVisible(){
+    if(document.hidden) return;
+    lastUnreadPoll = Date.now();
+    loadUnreadCounts().then(renderTabs);
+  }
+  setInterval(pollUnreadIfVisible, 60000);
+  document.addEventListener('visibilitychange', function(){
+    if(!document.hidden && (Date.now() - lastUnreadPoll) >= 60000) pollUnreadIfVisible();
+  });
   // The 3s this used to wait was sized for a boot that blocked on OF; the
   // seed now paints in well under a second, which turned the delay into a
   // window where the pane is live-looking but deaf to new messages. The

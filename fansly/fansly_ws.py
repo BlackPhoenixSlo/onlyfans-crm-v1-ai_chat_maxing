@@ -77,6 +77,7 @@ class FanslyWebSocket:
         self.client = client
         self._stop = asyncio.Event()
         self._live_ws = None
+        self.on_gap = None
         # Bounded (deque + set) dedupe on (serviceId, type, id).
         self._seen: set[tuple] = set()
         self._seen_order: deque[tuple] = deque()
@@ -236,6 +237,11 @@ class FanslyWebSocket:
                         {"t": T_AUTH, "d": json.dumps({"token": token, "v": 3})}
                     ))
                     self._live_ws = ws
+                    if self.on_gap is not None:
+                        try:
+                            self.on_gap()
+                        except Exception:
+                            log.debug("on_gap callback failed", exc_info=True)
                     if self._down_since is not None:
                         log.info("reconnected after %.1fs of realtime downtime",
                                  time.monotonic() - self._down_since)
@@ -273,6 +279,11 @@ class FanslyWebSocket:
                                 yield event
                     finally:
                         self._live_ws = None
+                        if self.on_gap is not None:
+                            try:
+                                self.on_gap()
+                            except Exception:
+                                log.debug("on_gap callback failed", exc_info=True)
                         pinger.cancel()
                         if not stop_waiter.done():
                             stop_waiter.cancel()

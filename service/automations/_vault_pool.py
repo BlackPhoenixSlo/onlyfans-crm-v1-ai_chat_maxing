@@ -154,9 +154,9 @@ async def denied_ids(account_id: str) -> frozenset[int]:
     return (await load_pool(account_id)).denied
 
 
-async def load_pool(account_id: str) -> VaultPool:
+async def load_pool(account_id: str, *, fresh: bool = False) -> VaultPool:
     key = str(account_id)
-    hit = _CACHE.get(key)
+    hit = None if fresh else _CACHE.get(key)
     if hit and time.monotonic() - hit[0] < CACHE_TTL_S:
         return hit[1]
     pool = await asyncio.to_thread(_build, await _items(key), await _sold(key))

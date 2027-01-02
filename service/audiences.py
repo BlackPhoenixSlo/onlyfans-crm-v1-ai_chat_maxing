@@ -17,15 +17,16 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Iterable
 
-from sqlalchemy import func, literal_column, select
+from sqlalchemy import func, literal_column, or_, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from db.engine import get_session
 from db.models import (
-    Blacklist, Fan, FunnelResponder, FunnelState, List as ListModel, ListMember,
+    Blacklist, Fan, FanLease, FunnelResponder, FunnelState, List as ListModel, ListMember,
     MassRun, Message, NudgeState, ScheduledJob,
 )
 from of_client import LIST_ADD_BATCH
+from of_list_ownership import BROADCAST_LIST_HOLD_WINDOW, leased_until as _leased_until
 
 log = logging.getLogger("of-relay.audiences")
 
@@ -143,6 +144,20 @@ async def _recent_nudged_ids(account_id: str, hours: float) -> set[int]:
     return {int(n) for n in nudged}
 
 
+async def _active_lease_ids(account_id: str) -> set[int]:
+    """Fan ids currently holding a live FanLease (e.g. 1:1 typing hold before
+    wire) so a concurrent blast never collides with an in-flight 1:1 send."""
+    now = datetime.utcnow()
+    async with get_session() as s:
+        rows = (await s.execute(
+            select(FanLease.fan_id).where(
+                FanLease.account_id == str(account_id),
+                FanLease.leased_until > now,
+            )
+        )).scalars().all()
+    return {int(r) for r in rows}
+
+
 async def contact_guard_excludes(
     account_id: str,
     *,
@@ -150,6 +165,7 @@ async def contact_guard_excludes(
     inbound_hours: float | None = None,
     either_hours: float | None = None,
     extra_ids: Iterable[int] | None = None,
+    include_leases: bool = False,
 ) -> set[int]:
     """Fan ids a PROACTIVE touch must skip — the cross-automation contact guard.
 
@@ -166,6 +182,8 @@ async def contact_guard_excludes(
         (the send-side `exclude_last_chat_hours`): a fan we OR they messaged
         recently, so a still-warm two-way chat isn't interrupted by a blast.
         Also folds in the nudge ledger (a nudge is an outbound contact),
+      • with `include_leases`, fans another sender holds right now — also when
+        every window is off,
       • any `extra_ids` (explicit excludes, exclude-list members, …).
 
     Bots/blacklisted are NOT filtered out here — this builds an EXCLUDE set,
@@ -193,7 +211,46 @@ async def contact_guard_excludes(
             exclude_bots=False, exclude_blacklisted=False,
         ))
         out |= await _recent_nudged_ids(account_id, float(either_hours))
+    if include_leases:
+        out |= await _active_lease_ids(account_id)
     return out
+
+
+def mid_funnel_fans(account_id: str, now: datetime):
+    """SELECT of the fans mid-funnel. A step overdue by more than a day is stuck, not a
+    conversation (#220)."""
+    return (select(FunnelState.fan_id)
+            .join(MassRun, FunnelState.mass_run_id == MassRun.id)
+            .where(MassRun.account_id == str(account_id), FunnelState.status == "pending",
+                   or_(FunnelState.next_check_at.is_(None),
+                       FunnelState.next_check_at >= now - timedelta(hours=24))))
+
+
+async def proactive_exclude_ids(account_id: str, *, for_of_list: bool = False) -> set[int]:
+    """Fans no PROACTIVE send may touch, whatever its contact windows: hard skips,
+    the global blacklist, paused, owed a custom, in a make-right, fresh mid-funnel.
+
+    `for_of_list`: the set is mirrored into an OF list for a "fans" broadcast, so
+    leave out blacklisted fans of other accounts and blacklisted/paused fans whose
+    sub has expired: that broadcast cannot reach them."""
+    from automations import _customs
+    from automations._common import load_hard_skip_ids, load_in_resolution_fan_ids
+    now = datetime.utcnow()
+    blacklisted = select(Blacklist.fan_id)
+    paused = select(Fan.fan_id).where(
+        Fan.account_id == str(account_id), Fan.automation_paused_until > now)
+    if for_of_list:
+        reachable = func.coalesce(Fan.subscription_status, "") != "expired"
+        blacklisted = blacklisted.join(Fan, Fan.fan_id == Blacklist.fan_id).where(
+            Fan.account_id == str(account_id), reachable)
+        paused = paused.where(reachable)
+    out: set[int] = set()
+    async with get_session() as s:
+        for q in (blacklisted, paused, mid_funnel_fans(account_id, now)):
+            out |= {int(x) for x in (await s.execute(q)).scalars().all()}
+    return (out | await load_hard_skip_ids(account_id)
+            | await load_in_resolution_fan_ids(account_id)
+            | await _customs.owed_fan_ids(account_id))
 
 
 # The two system exclude lists (kind='exclude'), applied by SEND TYPE:
@@ -419,6 +476,7 @@ async def resolve_mass_audience(
             outbound_hours=exclude_replied_hours,
             inbound_hours=exclude_inbound_hours,
             either_hours=exclude_last_chat_hours,
+            include_leases=True,
         )
         excluded += sorted(guard)
 
@@ -427,8 +485,10 @@ async def resolve_mass_audience(
     # `excluded` so they drop from the explicit userIds set below AND feed
     # `ensure_exclude_list` for list/online audiences. Caller passes the name by
     # send type; None → no list applied.
+    opt_out_excluded: list[int] = []
     if exclude_list_name:
-        excluded += sorted(await exclude_list_fan_ids(account_id, exclude_list_name))
+        opt_out_excluded = sorted(await exclude_list_fan_ids(account_id, exclude_list_name))
+        excluded += opt_out_excluded
 
     # Pending/queued sends the messages-based guards can't see yet: a ≤15-min
     # scheduled 1:1 or a drip/queued broadcast writes no `messages` row until it
@@ -466,6 +526,7 @@ async def resolve_mass_audience(
     return {
         "included_users": included,
         "excluded_users": excluded,
+        "opt_out_excluded": opt_out_excluded,
         # Precise "removed from THIS send" (responders ∩ explicit includes).
         "skipped_funnel_responders": skipped_responders,
         # All known answerers for the funnel (ALL are excluded, incl. via the
@@ -475,47 +536,373 @@ async def resolve_mass_audience(
     }
 
 
-# Two OF lists used in turn: each broadcast refills the one the previous
-# broadcast did NOT use, so a list a send relies on is never the one being emptied.
-AUTO_EXCLUDE_LIST_NAMES = ("Auto_Exclude", "Auto_Exclude_B")
+# A pool of OF lists WE created, one `lists` row (kind auto_exclude) each, found
+# by the recorded id only. A broadcast leases one until its send time + the lease
+# (OF may resolve `excludedLists` after the POST returns); a leased list is never
+# emptied. The lease is never shortened, so a failed or cancelled refill keeps it,
+# except one OF refused outright (`_release_exclude_list`).
 AUTO_EXCLUDE_KIND = "auto_exclude"
+AUTO_EXCLUDE_LEASE = BROADCAST_LIST_HOLD_WINDOW
+AUTO_EXCLUDE_POOL_CAP = 8
+# OF refuses a whole bulk add over one unlistable fan and names him. More than
+# this share refused is not stragglers: fail closed (PR #140 live: 97 of 695).
+_REFUSED_MAX_SHARE = 0.25
 
 
 _LIST_PAGE = 100
+_MAX_INT64 = (1 << 63) - 1
 
 
-def _page_all_checked(fetch) -> tuple[list[dict], bool]:
-    """`_page_all` plus an explicit truncation flag: (rows, hit_backstop).
-    The audience-fence / include-mirror paths must treat a truncated crawl as a
-    FAILED sync (loud), never as a complete snapshot — a silently short read
-    would drop every member past the ceiling and un-fence / un-admit them."""
+def _valid_pos_int(v) -> int | None:
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return v if 0 < v <= _MAX_INT64 else None
+    if isinstance(v, str) and v.isascii() and v.isdigit():
+        if len(v) > 20:
+            return None
+        iv = int(v)
+        return iv if 0 < iv <= _MAX_INT64 else None
+    return None
+
+
+def _valid_nonneg_int(v) -> int | None:
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return v if v >= 0 else None
+    if isinstance(v, str) and v.isascii() and v.isdigit():
+        return int(v)
+    return None
+
+
+def _valid_row_id(v) -> int | str | None:
+    pos = _valid_pos_int(v)
+    if pos is not None:
+        return pos
+    if isinstance(v, str):
+        s = v.strip()
+        if s:
+            return s
+    return None
+
+
+def _valid_int_id(v) -> int | None:
+    return _valid_pos_int(v)
+
+
+def _page_items_strict(r) -> tuple[list[dict] | None, bool | None]:
+    """Validate a single paged OF response. Returns (items, has_more) or (None, None)
+    if the page is malformed (None, error envelope, wrong type, non-dict items).
+    `has_more=None` means the response gave no pagination flag (bare list or dict
+    missing `hasMore`) so the pager MUST keep paging until an empty page."""
+    if isinstance(r, list):
+        items = r
+        has_more: bool | None = None
+    elif isinstance(r, dict):
+        if (
+            "error" in r
+            or "errors" in r
+            or ("success" in r and r["success"] is not True)
+            or ("skipped" in r and r["skipped"] is not False and r["skipped"] is not None)
+            or "list" not in r
+            or not isinstance(r["list"], list)
+        ):
+            return None, None
+        if "hasMore" in r:
+            hm = r["hasMore"]
+            if not isinstance(hm, bool):
+                return None, None
+            has_more = hm
+        else:
+            has_more = None
+        items = r["list"]
+    else:
+        return None, None
+    for it in items:
+        if not isinstance(it, dict):
+            return None, None
+    return items, has_more
+
+
+def _page_all_detailed(
+    fetch, *, require_int_ids: bool = False, require_row_ids: bool = False,
+    max_pages: int = 200,
+) -> tuple[list[dict], bool, str | None]:
+    """Paged OF reader returning `(rows, incomplete, reason)`.
+    `reason` is None when complete, or one of `malformed_page`, `invalid_id`,
+    `duplicate_in_page`, `empty_with_has_more`, `empty_after_has_more`,
+    `overlap`, `repeated_page`, `backstop`."""
+    import of_client as _ofc
+    start_epoch = _ofc.shutdown_epoch()
     out: list[dict] = []
     seen_ids: set = set()
     offset = 0
-    for _ in range(200):                              # backstop: 200 × 100 = 20k rows
+    prev_has_more: bool | None = None
+    for page in range(max_pages):   # backstop in PAGES: 200 is 20k rows at 100 a page, 10k at 50
+        if _ofc.was_shutdown_since(start_epoch):
+            return out, True, "shutdown"
         r = fetch(offset)
-        items = (r.get("list") or []) if isinstance(r, dict) else (r or [])
+        items, has_more = _page_items_strict(r)
+        if items is None:
+            log.warning("_page_all_checked: page %d (offset %d) malformed (%s) — marked incomplete",
+                        page, offset, type(r).__name__)
+            return out, True, "malformed_page"
+        prior_seen = set(seen_ids)
+        page_seen: set = set()
         added = 0
+        cross_page_dup = False
         for it in items:
-            if not isinstance(it, dict):
-                continue
-            iid = it.get("id")
+            raw_iid = it.get("id")
+            if require_int_ids:
+                iid = _valid_pos_int(raw_iid)
+                if iid is None:
+                    log.warning("_page_all_checked: page %d (offset %d) invalid row id=%r — marked incomplete",
+                                page, offset, raw_iid)
+                    return out, True, "invalid_id"
+            elif require_row_ids:
+                iid = _valid_row_id(raw_iid)
+                if iid is None:
+                    log.warning("_page_all_checked: page %d (offset %d) missing/invalid list id=%r — marked incomplete",
+                                page, offset, raw_iid)
+                    return out, True, "invalid_id"
+            else:
+                iid = raw_iid
             if iid is not None:
-                if iid in seen_ids:
+                if iid in page_seen:
+                    if require_int_ids or require_row_ids:
+                        log.warning("_page_all_checked: page %d (offset %d) duplicate id=%r within page — marked incomplete",
+                                    page, offset, iid)
+                        return out, True, "duplicate_in_page"
+                    continue
+                page_seen.add(iid)
+                if iid in prior_seen:
+                    cross_page_dup = True
                     continue
                 seen_ids.add(iid)
             out.append(it)
             added += 1
-        if not items or added == 0:                   # exhausted / repeated page
-            break
-        if isinstance(r, dict) and not r.get("hasMore"):
-            break
+        if not items:
+            if has_more is True:
+                log.warning("_page_all_checked: page %d (offset %d) empty with hasMore "
+                            "(%d rows read) — marked incomplete", page, offset, len(out))
+                return out, True, "empty_with_has_more"
+            if prev_has_more is True:
+                log.warning("_page_all_checked: page %d (offset %d) empty after prior hasMore=True "
+                            "(%d rows read) — marked incomplete", page, offset, len(out))
+                return out, True, "empty_after_has_more"
+            return out, False, None
+        if added == 0:
+            log.warning("_page_all_checked: page %d (offset %d) added nothing new "
+                        "(%d rows read) — repeated page, marked incomplete", page, offset, len(out))
+            return out, True, "repeated_page"
+        if cross_page_dup:
+            log.warning("_page_all_checked: page %d (offset %d) overlapped earlier page while adding "
+                        "%d row(s) — shifting pagination, marked incomplete", page, offset, added)
+            return out, True, "overlap"
+        if has_more is False:
+            return out, False, None
+        prev_has_more = has_more
         offset += len(items)
-    else:
-        log.warning("_page_all hit the 200-page backstop (%d rows) — repeated-page "
-                    "guard never fired; result may be truncated", len(out))
-        return out, True
-    return out, False
+    log.warning("_page_all hit the %d-page backstop (%d rows) — repeated-page "
+                "guard never fired; result may be truncated", max_pages, len(out))
+    return out, True, "backstop"
+
+
+def _page_all_checked(
+    fetch, *, require_int_ids: bool = False, require_row_ids: bool = False,
+) -> tuple[list[dict], bool]:
+    """`_page_all` plus an explicit truncation/incomplete flag: (rows, incomplete).
+    Callers acting on exclusions/rosters/list-creation must treat an incomplete
+    crawl as a FAILED read, never as a complete snapshot."""
+    rows, incomplete, _ = _page_all_detailed(
+        fetch, require_int_ids=require_int_ids, require_row_ids=require_row_ids,
+    )
+    return rows, incomplete
+
+
+def read_all_of_lists(client) -> tuple[list[dict], bool]:
+    """Every OF list of the account: (rows, incomplete). Blocking. Create a list only
+    after a complete read, or it may be a duplicate."""
+    return _page_all_checked(
+        lambda off: client.get_lists(limit=_LIST_PAGE, offset=off),
+        require_row_ids=True,
+    )
+
+
+class AudienceUnknown(ValueError):
+    """Fail-closed error when an exclude/include list cannot be read completely."""
+
+
+class _RefillRefused(RuntimeError):
+    """OF answered every write of a refill, but the guard list is not usable."""
+
+
+_BROADCAST_LISTS = frozenset({"fans", "following"})
+
+
+def split_excluded_lists(user_lists, excluded_lists) -> tuple[list, list[str], list[str]]:
+    """Validate and split `excluded_lists` into `(kept_user_lists, custom_ids, builtins)`.
+    Rejects blank entries and invalid numeric ids (`0`, `000`) in either list
+    and unknown entries in `excluded_lists`. Canonicalizes numeric list ids
+    (e.g. `"0123"` -> `"123"`) so identical include/exclude pairs always cancel.
+    OF silently drops built-in names in `excludedLists`, so built-ins are stripped
+    from `user_lists` and returned separately for member-level mirroring."""
+    norm_user_lists: list[str] = []
+    for raw in (user_lists or ()):
+        s = str(raw).strip()
+        if not s:
+            raise AudienceUnknown("user_lists cannot contain blank entries — nothing was sent.")
+        if s.isascii() and s.isdigit():
+            pos = _valid_pos_int(s)
+            if pos is None:
+                raise AudienceUnknown(f"Invalid list id {raw!r} in user_lists — nothing was sent.")
+            norm_user_lists.append(str(pos))
+        else:
+            norm_user_lists.append(s)
+
+    custom: list[str] = []
+    builtins: list[str] = []
+    seen_custom: set[str] = set()
+    seen_builtins: set[str] = set()
+    for raw in (excluded_lists or ()):
+        s = str(raw).strip()
+        if not s:
+            raise AudienceUnknown("excluded_user_lists cannot contain blank entries — nothing was sent.")
+        low = s.lower()
+        if low in _BROADCAST_LISTS:
+            if low not in seen_builtins:
+                seen_builtins.add(low)
+                builtins.append(low)
+        elif s.isascii() and s.isdigit():
+            pos = _valid_pos_int(s)
+            if pos is None:
+                raise AudienceUnknown(f"Invalid excluded list id {raw!r} — nothing was sent.")
+            canon = str(pos)
+            if canon not in seen_custom:
+                seen_custom.add(canon)
+                custom.append(canon)
+        else:
+            raise AudienceUnknown(
+                f"Unknown excluded list {raw!r} — audience can't be resolved. Nothing was sent.")
+    kept = [
+        u for u in norm_user_lists
+        if u.lower() not in seen_builtins and u not in seen_custom
+    ]
+    return kept, custom, builtins
+
+
+def nobody_left_refusal(asked: int, listed_out: int) -> str:
+    if listed_out:
+        return (f"nobody left to send to: the excluded lists hold all {listed_out} fan(s) "
+                "left after exclude checks; nothing was sent")
+    if asked:
+        return (f"nobody left to send to: {asked} of {asked} fan(s) skipped "
+                "(excluded, opted out, or already queued); nothing was sent")
+    return "nobody left to send to: no fan, list or online audience picked; nothing was sent"
+
+
+def list_member_ids_blocking(client, list_id: int) -> tuple[set[int], bool]:
+    """Read custom OF list members; tolerates OF's tail-repeat quirk ONLY when
+    the crawl stopped strictly on a clean repeated page AND `get_list(list_id)`
+    returns valid non-error metadata for this exact `list_id` whose `usersCount`
+    matches the exact number of unique ids read."""
+    import of_client as _ofc
+    start_epoch = _ofc.shutdown_epoch()
+    pages: list[list[int]] = []
+
+    def fetch(off):
+        r = client.list_users_in(list_id, limit=_LIST_PAGE, offset=off)
+        items, _ = _page_items_strict(r)
+        if items is not None:
+            parsed = [_valid_pos_int(it.get("id")) for it in items]
+            if all(p is not None for p in parsed):
+                pages[:] = [*pages[-1:], [int(p) for p in parsed if p is not None]]
+        return r
+
+    rows, incomplete, reason = _page_all_detailed(fetch, require_int_ids=True)
+    ids: set[int] = set()
+    for u in rows:
+        uid = _valid_pos_int(u.get("id"))
+        if uid is None:
+            return ids, True
+        ids.add(uid)
+
+    tail_repeat = (
+        reason == "repeated_page"
+        and len(pages) == 2
+        and bool(pages[1])
+        and pages[0] == pages[1]
+    )
+    if (
+        incomplete
+        and tail_repeat
+        and not _ofc.was_shutdown_since(start_epoch)
+        and callable(getattr(client, "get_list", None))
+    ):
+        # Propagate upstream errors (429, 404, 401/dead session) identically to
+        # `list_users_in` so callers classify rate limits, missing lists, and
+        # dead sessions instead of silently downgrading them to incomplete.
+        meta = client.get_list(list_id)
+        if (
+            isinstance(meta, dict)
+            and "error" not in meta
+            and "errors" not in meta
+            and ("success" not in meta or meta["success"] is True)
+            and ("skipped" not in meta or meta["skipped"] is False or meta["skipped"] is None)
+            and _valid_pos_int(meta.get("id")) == int(list_id)
+        ):
+            count = _valid_nonneg_int(meta.get("usersCount"))
+            if count is not None and count == len(ids):
+                incomplete = False
+    return ids, incomplete
+
+
+def _read_exclude_list_members_blocking(client, names: list[str]) -> set[int]:
+    drop: set[int] = set()
+    for raw in names:
+        name = str(raw).strip().lower()
+        try:
+            if name == "fans":
+                got, incomplete = _ids_from_pages(
+                    lambda off: client.subscribers(type="active", limit=_ROSTER_PAGE, offset=off))
+            elif name == "following":
+                got, incomplete = _ids_from_pages(
+                    lambda off: client.following(type="active", limit=_ROSTER_PAGE, offset=off))
+            elif name.isascii() and name.isdigit():
+                got, incomplete = list_member_ids_blocking(client, int(name))
+            else:
+                raise AudienceUnknown(
+                    f"Unknown excluded list {raw!r} — audience can't be resolved. Nothing was sent.")
+        except AudienceUnknown:
+            raise
+        except Exception as e:
+            raise AudienceUnknown(
+                f"Couldn't read who is on excluded list {raw!r} ({e}) — nothing was sent."
+            ) from e
+        if incomplete:
+            raise AudienceUnknown(
+                f"Couldn't read excluded list {raw!r} in full (incomplete crawl) — nothing was sent.")
+        drop |= got
+    return drop
+
+
+async def read_exclude_list_members(client, excluded_lists) -> set[int]:
+    excl = [str(n).strip() for n in (excluded_lists or []) if str(n).strip()]
+    if not excl:
+        return set()
+    return await asyncio.to_thread(_read_exclude_list_members_blocking, client, excl)
+
+
+async def drop_exclude_list_members(client, ids: Iterable, excluded_lists) -> list[int]:
+    """Subtract members of `excluded_lists` from explicit `ids`, fail-closed.
+    OF's `excludedLists` is verified on list audiences only, not explicit `userIds`."""
+    id_list = [int(i) for i in ids]
+    excl = [str(n).strip() for n in (excluded_lists or []) if str(n).strip()]
+    if not excl or not id_list:
+        return id_list
+    drop = await read_exclude_list_members(client, excl)
+    return [i for i in id_list if i not in drop]
 
 
 def _page_all(fetch):
@@ -541,22 +928,16 @@ _ROSTER_PAGE = 50            # OF caps subscriber pages low; offset math is len-
 
 
 def _ids_from_pages(fetch) -> tuple[set[int], bool]:
-    """(user ids, hit_backstop) for any paged OF user list. Blocking.
-
-    The same two lines `audience_include._crawl_list_ids_blocking` and
-    `audience_sync._scan_roster_blocking` each carry for their own endpoint —
-    kept local rather than imported because both of those live ABOVE this module
-    in the import order (audience_include imports audiences, never the reverse)."""
-    rows, truncated = _page_all_checked(fetch)
+    """(user ids, incomplete) for any paged OF user list. Blocking.
+    Marks incomplete immediately if the pager reports truncation/malformed shape
+    OR if any returned row lacks a valid integer `id`."""
+    rows, truncated = _page_all_checked(fetch, require_int_ids=True)
     ids: set[int] = set()
     for u in rows:
-        uid = u.get("id")
+        uid = _valid_int_id(u.get("id"))
         if uid is None:
-            continue
-        try:
-            ids.add(int(uid))
-        except (TypeError, ValueError):
-            continue
+            return ids, True
+        ids.add(uid)
     return ids, truncated
 
 
@@ -622,9 +1003,7 @@ def resolve_recipients_blocking(
                         type="active", limit=_ROSTER_PAGE, offset=off))
             elif name.isdigit():
                 # A custom OF list id passed straight through to `userLists`.
-                got, truncated = _ids_from_pages(
-                    lambda off, _lid=int(name): client.list_users_in(
-                        _lid, limit=_LIST_PAGE, offset=off))
+                got, truncated = list_member_ids_blocking(client, int(name))
             else:
                 log.warning("resolve_recipients: unknown user_list %r — audience "
                             "not recorded", raw)
@@ -641,9 +1020,7 @@ def resolve_recipients_blocking(
         # per-user exclusion field, see `ensure_exclude_list`).
         excl: set[int] = {int(x) for x in (excluded_users or []) if x is not None}
         for lid in (excluded_user_lists or []):
-            got, truncated = _ids_from_pages(
-                lambda off, _lid=lid: client.list_users_in(
-                    _lid, limit=_LIST_PAGE, offset=off))
+            got, truncated = list_member_ids_blocking(client, int(lid))
             if truncated:
                 log.warning("resolve_recipients: exclude list %r crawl hit the "
                             "paging backstop — audience not recorded", lid)
@@ -659,58 +1036,181 @@ def resolve_recipients_blocking(
         return None
 
 
-def _refused_ids(e: Exception, list_id: int) -> set[int]:
-    """Fan ids OF named in a refused bulk add: 400 {errors: {list: {fan: [why]}}}."""
+def _refused_ids(e: Exception, list_id: int) -> dict[int, str]:
+    """Fan ids OF named in a refused bulk add, with its reason:
+    400 {errors: {list: {fan: [why]}}}."""
     resp = getattr(e, "response", None)
     if getattr(resp, "status_code", None) != 400:
-        return set()
+        return {}
     try:
-        return {int(x) for x in resp.json()["errors"][str(list_id)]}
-    except (ValueError, TypeError, KeyError):
-        return set()
+        named = resp.json()["errors"][str(list_id)]
+        return {int(k): str(v)[:120] for k, v in named.items()}
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return {}
 
 
-def _refill_exclude_list_blocking(client, name: str, ids: set[int]) -> int:
-    """Empty the OF list called `name` and fill it with `ids`. Returns its id.
+def _name_ids(ids: list[int]) -> str:
+    more = f" and {len(ids) - 20} more" if len(ids) > 20 else ""
+    return ", ".join(map(str, ids[:20])) + more
+
+
+def _refill_exclude_list_blocking(
+    client, list_id: int, ids: set[int], *, strict_ids: set[int] | None = None,
+) -> None:
+    """Empty OF list `list_id` (one WE created) and fill it with `ids`.
     Blocking (sync OF client), call via asyncio.to_thread.
 
     A bulk add is all-or-nothing: one fan OF will not list (deleted, blocked, the
     creator herself) refuses the whole chunk, and the 400 names him (verified live
-    2026-12-27). Those are dropped and the chunk resent: ONE such fan must not sink
-    the broadcast. Any other failure raises, as does an empty result, because the
-    broadcast would then go out without its guard."""
-    lists = _page_all(lambda off: client.get_lists(limit=_LIST_PAGE, offset=off))
-    list_id = next((it.get("id") for it in lists if it.get("name") == name), None)
-    if list_id is None:
-        list_id = client.create_list(name).get("id")
+    2026-12-27). Soft background guard stragglers are dropped and the chunk resent,
+    subject to _REFUSED_MAX_SHARE. Any id in `strict_ids` (operator-selected
+    exclusions such as Smart List excludes or built-in list excludes) MUST land
+    on the exclude list — if OF refuses one, fail closed with AudienceUnknown."""
     list_id = int(list_id)
+    strict = {int(x) for x in (strict_ids or ())}
     client.clear_list(list_id)
 
     todo = sorted(ids)
-    refused: set[int] = set()
+    refused: dict[int, str] = {}
     for i in range(0, len(todo), LIST_ADD_BATCH):
         chunk = todo[i:i + LIST_ADD_BATCH]
         while chunk:
             try:
                 added = client.add_users_to_list(list_id, chunk)
             except Exception as e:  # noqa: BLE001 — re-raised unless OF named the fans
-                bad = _refused_ids(e, list_id) & set(chunk)
+                bad = {u: why for u, why in _refused_ids(e, list_id).items() if u in chunk}
                 if not bad:
                     raise
-                refused |= bad
+                strict_bad = sorted(strict & set(bad))
+                if strict_bad:
+                    raise AudienceUnknown(
+                        f"OnlyFans will not list excluded fan(s) {_name_ids(strict_bad)} "
+                        f"({bad[strict_bad[0]]}). Remove them from the exclude list and "
+                        "send again. Nothing was sent."
+                    ) from e
+                refused.update(bad)
+                if len(refused) > max(5, _REFUSED_MAX_SHARE * len(ids)):
+                    raise _RefillRefused(
+                        f"auto_exclude: OF refused {len(refused)} of {len(ids)} ids "
+                        f"(e.g. {next(iter(refused.values()))!r}) — guard not trusted") from e
                 chunk = [u for u in chunk if u not in bad]
                 continue
             missing = set(chunk) - added
             if missing:
-                raise RuntimeError(
+                strict_miss = sorted(strict & missing)
+                if strict_miss:
+                    raise AudienceUnknown(
+                        f"OnlyFans did not confirm excluded fan(s) {_name_ids(strict_miss)}. If this "
+                        "repeats, remove them from the exclude list. Nothing was sent."
+                    )
+                raise _RefillRefused(
                     f"auto_exclude: OF did not confirm {len(missing)} of {len(chunk)} adds")
             break
     if len(refused) == len(ids):
-        raise RuntimeError("auto_exclude: no ids could be listed — exclude guard is empty")
+        raise _RefillRefused("auto_exclude: no ids could be listed — exclude guard is empty")
     if refused:
-        log.warning("auto_exclude partial of-list=%s added=%d refused=%d",
-                    list_id, len(ids) - len(refused), len(refused))
-    return list_id
+        log.warning("auto_exclude partial of-list=%s added=%d refused=%d reasons=%s",
+                    list_id, len(ids) - len(refused), len(refused),
+                    sorted(set(refused.values()))[:5])
+
+
+def _list_gone(e: Exception) -> bool:
+    return getattr(getattr(e, "response", None), "status_code", None) == 404
+
+
+async def hold_exclude_lists(account_id: str, list_ids: Iterable,
+                             *, hold_until: datetime | None = None) -> datetime:
+    """Extend the lease of every pool list among `list_ids` (OF ids; names and
+    other lists are ignored) to max(now, hold_until) + AUTO_EXCLUDE_LEASE, never
+    shortening it. A send that picks a pool list itself (user_lists /
+    excluded_user_lists) calls this under broadcast_lock, or the next broadcast
+    refills that list before OF resolves the send. Returns the lease end."""
+    until = max(datetime.utcnow(), hold_until or datetime.min) + AUTO_EXCLUDE_LEASE
+    ids = {int(x) for x in (list_ids or []) if str(x).strip().isdigit()}
+    if ids:
+        meta = json.dumps({"leased_until": until.isoformat()})
+        async with get_session() as s:
+            for r in (await s.execute(select(ListModel).where(
+                    ListModel.account_id == str(account_id),
+                    ListModel.kind == AUTO_EXCLUDE_KIND,
+                    ListModel.of_list_id.in_(ids)))).scalars():
+                if (cur := _leased_until(r)) is not None and cur < until:
+                    r.sync_meta_json = meta
+    return until
+
+
+async def _lease_exclude_list(account_id: str, client, until: datetime) -> tuple[int, int]:
+    """Lease a free pool list until `until` and COMMIT that before it is touched.
+    Returns (row id, OF list id). Callers hold broadcast_lock(account_id).
+    synced_at is stamped on the claim so a list whose refill keeps failing goes
+    behind the other free ones."""
+    import of_list_ownership as _ownership
+
+    now = datetime.utcnow()
+    meta = json.dumps({"leased_until": until.isoformat()})
+    async with get_session() as s:
+        await _ownership.lock_account_of_lists(s, str(account_id))
+        rows = (await s.execute(select(ListModel).where(
+            ListModel.account_id == str(account_id),
+            ListModel.kind == AUTO_EXCLUDE_KIND,
+            ListModel.of_list_id.isnot(None)))).scalars().all()
+        pool = [r for r in rows if _leased_until(r) is not None]
+        free = sorted((r for r in pool if _leased_until(r) <= now),
+                      key=lambda r: r.synced_at or datetime.min)
+        for cand in free:
+            conflict = await _ownership.of_list_ownership_conflict(
+                s,
+                str(account_id),
+                int(cand.of_list_id),
+                caller_kind=AUTO_EXCLUDE_KIND,
+                exclude_list_row_id=int(cand.id),
+            )
+            if conflict is not None:
+                log.error(
+                    "auto_exclude: skipping conflicting pool row %s (%s) — %s",
+                    cand.id, cand.name, conflict,
+                )
+                continue
+            cand.sync_meta_json, cand.synced_at = meta, now
+            return cand.id, int(cand.of_list_id)
+        if len(pool) >= AUTO_EXCLUDE_POOL_CAP:
+            raise RuntimeError(f"auto_exclude: all {len(pool)} exclude lists are leased")
+        names = {r.name for r in rows}
+        name = next(n for i in range(1, len(rows) + 2) if (n := f"Auto_Exclude_{i}") not in names)
+    created = await asyncio.to_thread(client.create_list, name)
+    of_id = _valid_pos_int(created.get("id") if isinstance(created, dict) else None)
+    if of_id is None:
+        raise RuntimeError(f"auto_exclude: OF create_list({name!r}) returned invalid list id")
+    async with get_session() as s:
+        await _ownership.lock_account_of_lists(s, str(account_id))
+        conflict = await _ownership.of_list_ownership_conflict(
+            s, str(account_id), of_id, caller_kind=AUTO_EXCLUDE_KIND,
+        )
+        if conflict is not None:
+            raise RuntimeError(f"auto_exclude: refusing to claim {conflict}")
+        row = ListModel(account_id=str(account_id), kind=AUTO_EXCLUDE_KIND, is_system=True,
+                        name=name, of_list_id=of_id, sync_meta_json=meta, synced_at=now)
+        s.add(row)
+        await s.flush()
+        post_conflict = await _ownership.of_list_ownership_conflict(
+            s, str(account_id), of_id, caller_kind=AUTO_EXCLUDE_KIND,
+            exclude_list_row_id=int(row.id),
+        )
+        if post_conflict is not None:
+            raise RuntimeError(f"auto_exclude: refusing to claim {post_conflict}")
+        return row.id, of_id
+
+
+async def _release_exclude_list(row_id: int) -> None:
+    """End the lease of a list no send will use: kept 30 min, eight refused tries
+    would lease the whole pool."""
+    try:
+        async with get_session() as s:
+            row = await s.get(ListModel, row_id)
+            if row is not None:
+                row.sync_meta_json = json.dumps({"leased_until": datetime.utcnow().isoformat()})
+    except Exception:
+        log.warning("auto_exclude: lease release failed row=%s", row_id, exc_info=True)
 
 
 async def ensure_exclude_list(
@@ -718,40 +1218,58 @@ async def ensure_exclude_list(
     ids: Iterable[int],
     *,
     client=None,
+    hold_until: datetime | None = None,
+    strict_ids: Iterable[int] | None = None,
 ) -> int | None:
-    """Put exactly `ids` on the account's spare Auto_Exclude OF list and return
-    its id — the ONLY way to exclude individual fans from a `userLists`/online
+    """Put exactly `ids` on a leased Auto_Exclude OF list and return its id —
+    the ONLY way to exclude individual fans from a `userLists`/online
     broadcast. OF's queue endpoint has no per-user exclusion field (verified
     live 2026-06-12: `excludedUsers` is silently dropped) but DOES honor
     `excludedLists`, so callers pass the returned id via `excluded_user_lists`.
 
+    `hold_until` (naive UTC) is a scheduled send's fire time: the list stays
+    leased until then + AUTO_EXCLUDE_LEASE. Call under broadcast_lock.
+
     Returns None for an empty `ids` (nothing to exclude — don't attach the
     list, it may hold stale members from a previous run). Raises on OF
-    errors: callers decide whether to fail the broadcast (recommended — a
-    blast without its guard is exactly the bug this exists to fix) or warn.
+    errors and when every pool list is leased: callers decide whether to fail
+    the broadcast (recommended — a blast without its guard is exactly the bug
+    this exists to fix) or warn.
     """
     idset = {int(x) for x in (ids or set())}
     if not idset:
         return None
+    import automation_executor as ax
     c = client
     if c is None:
-        import automation_executor as ax
         c = await asyncio.to_thread(ax._make_client, account_id)
-    async with get_session() as s:
-        row = (await s.execute(select(ListModel).where(
-            ListModel.account_id == str(account_id),
-            ListModel.kind == AUTO_EXCLUDE_KIND))).scalars().first()
-        first, second = AUTO_EXCLUDE_LIST_NAMES
-        name = first if row is not None and row.name == second else second
-    list_id = await asyncio.to_thread(_refill_exclude_list_blocking, c, name, idset)
-    async with get_session() as s:
-        if row is None:
-            row = ListModel(account_id=str(account_id), kind=AUTO_EXCLUDE_KIND, is_system=True)
-        row.name, row.of_list_id, row.synced_at = name, list_id, datetime.utcnow()
-        await s.merge(row)
-    log.info("auto_exclude synced account=%s list=%s ids=%d",
-             account_id, list_id, len(idset))
-    return list_id
+    until = max(datetime.utcnow(), hold_until or datetime.min) + AUTO_EXCLUDE_LEASE
+    strict_set = {int(x) for x in (strict_ids or ())}
+    for retry in (False, True):
+        row_id, of_id = await _lease_exclude_list(account_id, c, until)
+        try:
+            await asyncio.to_thread(
+                _refill_exclude_list_blocking, c, of_id, idset, strict_ids=strict_set,
+            )
+            # A long refill can outlast the claim-time lease: restart it from now.
+            until = await hold_exclude_lists(account_id, [of_id], hold_until=hold_until)
+            break
+        except Exception as e:
+            if retry or not _list_gone(e):
+                # Only when OF answered every write: after a timeout or a 5xx an add
+                # may still land on this list, so it keeps its lease.
+                if isinstance(e, (AudienceUnknown, _RefillRefused)) or ax.is_refused_send(e):
+                    await _release_exclude_list(row_id)
+                raise
+            # Deleted on OF: retire the row, or it stays oldest-free and fails every send.
+            log.warning("auto_exclude list %s gone on OF (account=%s) — retired", of_id, account_id)
+            async with get_session() as s:
+                row = await s.get(ListModel, row_id)
+                if row is not None:
+                    await s.delete(row)
+    log.info("auto_exclude synced account=%s list=%s ids=%d leased_until=%s",
+             account_id, of_id, len(idset), until.isoformat())
+    return of_id
 
 
 async def stamp_broadcast_touch(
@@ -771,13 +1289,9 @@ async def stamp_broadcast_touch(
     OF's resolution gets stamped anyway) — over-broad on a cooldown is the
     safe direction. Returns the number of fans stamped.
 
-    COUPLING (online_blast only caller today): seeding NudgeState rows makes
-    nudge_online's `_account_warmed` (which returns True if ANY row exists) see
-    the account as warmed, so if online_blast runs before nudge_online's first
-    tick, nudge_online skips its silent warm-up seeding. The 12h last_nudged_at
-    cap still protects the blasted fans; only relevant when BOTH automations run
-    on one account. Insert sets last_seen_online_at=NULL (we don't claim a live
-    sighting) — a stamped fan re-qualifies for nudge_online's online diff."""
+    COUPLING: insert leaves last_seen_online_at NULL (we don't claim a live
+    sighting), so nudge_online's `_account_warmed` still runs its silent warm-up
+    and a stamped fan re-qualifies for its online diff."""
     ids = sorted({int(x) for x in (fan_ids or [])})
     if not ids:
         return 0

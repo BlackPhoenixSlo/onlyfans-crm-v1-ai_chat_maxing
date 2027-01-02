@@ -108,4 +108,18 @@ describe("useUnsendMessage", () => {
       { withUserId: FAN },
     );
   });
+
+  it("puts only the refused row back, keeping a message that arrived during the DELETE", async () => {
+    const at = (id: number, sec: number) => ({ ...msg(id), createdAt: `2026-08-27T11:03:0${sec}.000Z` }) as OFMessage;
+    client.setQueryData(["messages", ACCT, FAN], [at(1, 1), at(MID, 2), at(3, 3)]);
+    let refuse!: (e: Error) => void;
+    relayDelete.mockReturnValue(new Promise((_, r) => { refuse = r; }));
+    const { result } = renderHook(() => useUnsendMessage(ACCT, FAN), { wrapper });
+    let done!: Promise<unknown>;
+    act(() => { done = result.current.unsendOne(at(MID, 2)).catch(() => {}); });
+    client.setQueryData<OFMessage[]>(["messages", ACCT, FAN], (prev) => [...prev!, at(4, 4)]);
+    await act(async () => { refuse(new Error("older than 24h")); await done; });
+
+    expect(client.getQueryData<OFMessage[]>(["messages", ACCT, FAN])?.map((m) => Number(m.id))).toEqual([1, MID, 3, 4]);
+  });
 });

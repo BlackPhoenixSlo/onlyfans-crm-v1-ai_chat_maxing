@@ -39,22 +39,24 @@ export interface UseRosterOptions {
   includeDisabled?: boolean;
   /** Keep auto-created chatter-mirror rows in `rows` (default false). */
   includeChatterMirrors?: boolean;
+  /** Caller has a chatter session (chatters may read /admin/employees), so
+   *  fetch even without an owner user. */
+  chatterSession?: boolean;
 }
 
 export function useRoster(opts: UseRosterOptions = {}) {
-  const { includeDisabled = true, includeChatterMirrors = false } = opts;
+  const { includeDisabled = true, includeChatterMirrors = false, chatterSession = false } = opts;
   const { user, loading: userLoading } = useUser();
 
   const query = useQuery<EmployeesResp>({
     // The variant belongs in the key: a `false` caller sharing the `all`
-    // entry would silently truncate every other consumer's roster (see
-    // MessagesFilters, which already keys its active-only copy this way).
+    // entry would silently truncate every other consumer's roster.
     queryKey: ["employees", includeDisabled ? "all" : "active"],
     queryFn: () =>
       relay.get<EmployeesResp>(
         `/admin/employees?include_disabled=${includeDisabled ? "true" : "false"}`,
       ),
-    enabled: !!user,
+    enabled: !!user || chatterSession,
     staleTime: 10_000,
     // The picker gates the entire app, so a transient relay hiccup is worth
     // a second attempt — but a 401/403 (expired session, chatter principal)

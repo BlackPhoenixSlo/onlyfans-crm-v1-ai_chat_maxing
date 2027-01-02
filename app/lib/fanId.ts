@@ -8,7 +8,7 @@
  * quietly converting the other:
  *
  *   • `Number(id)` — a Fansly snowflake is larger than Number.MAX_SAFE_INTEGER,
- *     so `Number("900404711209099264")` is 900404711209099300, a fan that does
+ *     so `Number("951404711209099264")` is 951404711209099300, a fan that does
  *     not exist. This is what made "↗ pop out" open an empty thread.
  *   • `a === b` across the split — a string id can never `===` a number one,
  *     so "did we reply?" answered "no" forever and pinned the owe-a-reply dot.
@@ -97,6 +97,75 @@ export function fanIdFromParam(param: string | null | undefined): FanId | null {
   // The round trip is the test: if String(Number(raw)) !== raw the value does
   // not fit float64 exactly, so the string is the only faithful form.
   return Number.isSafeInteger(n) && String(n) === raw ? n : raw;
+}
+
+const MAX_INT64 = BigInt("9223372036854775807");
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
+const JSON_STRING_OR_NUMBER_RE =
+  /("(?:\\.|[^"\\])*")|(-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)/g;
+
+/** Parse JSON without letting IEEE-754 float64 round unsafe integer literals
+ *  (> 2^53 - 1 or < -(2^53 - 1), e.g. 19-digit Fansly IDs from older exports
+ *  or raw JSON input). Validates JSON syntax first, quotes unsafe pure-integer
+ *  tokens outside strings, and rejects decimal/exponent literals whose
+ *  magnitude exceeds Number.MAX_SAFE_INTEGER (which float64 would round). */
+export function parseJsonPreservingUnsafeInts(text: string): unknown {
+  JSON.parse(text);
+  const safeText = text.replace(
+    JSON_STRING_OR_NUMBER_RE,
+    (match, strTok: string | undefined, numTok: string | undefined) => {
+      if (strTok !== undefined || numTok === undefined) return match;
+      if (/^-?(?:0|[1-9]\d*)$/.test(numTok)) {
+        const digits = numTok.startsWith("-") ? numTok.length - 1 : numTok.length;
+        if (digits < 16) return match;
+        const bi = BigInt(numTok);
+        if (bi > MAX_SAFE_BIGINT || bi < MIN_SAFE_BIGINT) {
+          return `"${numTok}"`;
+        }
+        return match;
+      }
+      const n = Number(numTok);
+      if (!Number.isFinite(n) || Math.abs(n) > Number.MAX_SAFE_INTEGER) {
+        throw new Error(
+          `Unsafe high-precision numeric literal ${numTok} cannot be represented losslessly; quote large IDs as strings`,
+        );
+      }
+      return match;
+    },
+  );
+  return JSON.parse(safeText);
+}
+
+/** Strictly parse a wire-encoded fan id (OnlyFans safe integer or Fansly
+ *  19-digit snowflake string) without float64 precision loss. Rejects 0,
+ *  negatives, booleans, unsafe JS numbers (> 2^53 - 1), leading-zero strings,
+ *  whitespace, and values past signed int64 max. */
+export function parseWireFanId(v: unknown): FanId | null {
+  if (typeof v === "number") {
+    return Number.isSafeInteger(v) && v > 0 ? v : null;
+  }
+  if (typeof v === "string") {
+    if (!/^[1-9]\d{0,18}$/.test(v)) return null;
+    try {
+      if (BigInt(v) > MAX_INT64) return null;
+    } catch {
+      return null;
+    }
+    return v;
+  }
+  return null;
+}
+
+/** Order-preserving deduplication across mixed number/string FanIds without
+ *  collapsing adjacent 19-digit snowflakes onto one float64. */
+export function dedupeFanIds(ids: Iterable<FanId>): FanId[] {
+  const seen = new Map<string, FanId>();
+  for (const id of ids) {
+    const key = String(id);
+    if (!seen.has(key)) seen.set(key, id);
+  }
+  return Array.from(seen.values());
 }
 
 /** The inbox's "ball is in our court" rule, in ONE place: the thread's newest

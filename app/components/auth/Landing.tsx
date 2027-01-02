@@ -22,12 +22,29 @@ import { useChatter } from "@/contexts/ChatterContext";
 
 type Mode = "login" | "register";
 
+export function safeNextHref(raw: string | null): string {
+  if (!raw || !raw.startsWith("/") || raw.startsWith("//") || raw.startsWith("/\\")) {
+    return "/inbox";
+  }
+  if (/[\u0000-\u001f\u007f\\]/.test(raw)) {
+    return "/inbox";
+  }
+  try {
+    const parsed = new URL(raw, "https://chatterly.invalid");
+    if (parsed.origin !== "https://chatterly.invalid") return "/inbox";
+    if (parsed.pathname.startsWith("//")) return "/inbox";
+  } catch {
+    return "/inbox";
+  }
+  return raw;
+}
+
 export default function Landing() {
   const { login, register } = useUser();
   const { login: chatterLogin } = useChatter();
   const router = useRouter();
   const sp = useSearchParams();
-  const nextHref = sp.get("next") || "/inbox";
+  const nextHref = safeNextHref(sp.get("next"));
 
   const [mode, setMode] = useState<Mode>("login");
   const [username, setUsername] = useState("");

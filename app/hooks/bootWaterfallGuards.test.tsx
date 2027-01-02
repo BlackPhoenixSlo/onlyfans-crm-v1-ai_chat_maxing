@@ -47,4 +47,28 @@ describe("AuthGate boot guard", () => {
     );
     expect(container).toBeEmptyDOMElement();
   });
+
+  const renderGate = () => render(<AuthGate><div>AppShell</div></AuthGate>);
+
+  it("renders Landing once both probes settle signed out", () => {
+    chatterState.loading = false;
+    renderGate();
+    expect(screen.getByText("Landing")).toBeInTheDocument();
+    expect(screen.queryByText("AppShell")).toBeNull();
+  });
+
+  it("opens for a chatter-only principal", () => {
+    chatterState.loading = false;
+    chatterState.chatter = { chatter_id: "c1" };
+    renderGate();
+    expect(screen.getByText("AppShell")).toBeInTheDocument();
+  });
+
+  it("renders nothing while the user probe is loading, even with /chatter/me settled", () => {
+    userState.loading = true;
+    chatterState.loading = false;
+    chatterState.chatter = { chatter_id: "c1" };
+    const { container } = renderGate();
+    expect(container).toBeEmptyDOMElement();
+  });
 });

@@ -459,8 +459,9 @@ on Growth → ❤️ Auto-follow for the follow and like-messages actions. Lists
 per model, and the composer only offers them when you have a single model
 selected. They live in Fastt and are never pushed to OnlyFans as a list. On a send
 they are resolved to fan ids against live spend at that moment — and for an
-*exclude*, those ids are written into one of two per-account OnlyFans lists
-(`Auto_Exclude` and `Auto_Exclude_B`, used in turn), because OnlyFans has no per-fan exclusion on a broadcast.
+*exclude*, those ids are written into a per-account OnlyFans list the app
+created (`Auto_Exclude_1`, `Auto_Exclude_2`, …), held for that broadcast until
+it has gone out, because OnlyFans has no per-fan exclusion on a broadcast.
 
 **🎟️ Trial Links** — mint OnlyFans free-trial links. Set a **Name**, **Free
 days** and **Max claims (0 = unlimited)**, press **Create trial link**; the table
@@ -1067,8 +1068,8 @@ and excluded OnlyFans lists · auto-unsend after 1 hour · record up to 5,000
 recipients so the other nudges know not to hit them.
 
 **Prerequisites:** a working OnlyFans session and lines for the current slot. The
-bot must be able to maintain the OnlyFans custom lists `Auto_Exclude` and
-`Auto_Exclude_B` (used in turn) — they are how "don't hit these people" is enforced.
+bot must be able to create and maintain its own OnlyFans custom lists
+`Auto_Exclude_1`, `Auto_Exclude_2`, … — they are how "don't hit these people" is enforced.
 
 **Caveats:**
 - **Its per-fan cooldown is thinner than Mass Nudge's, so cadence is the

@@ -42,7 +42,7 @@ Actions:
     goes through /resubscribe, a fresh one through /subscribe.
 
     `money_gate: false` (default TRUE) REMOVES that check and follows blind —
-    no profile read, every priced fan BOUGHT. Measured on live 337749380:
+    no profile read, every priced fan BOUGHT. Measured on live ACCOUNT_ID_4:
     ~3% of stored fans are priced, ≈$177 to backfill 711 of them. Opt-in per
     rule so the rules already in prod keep gating.
 
@@ -127,6 +127,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import func, or_, select
 
 import automation_executor as ax
+import subscriber_roster
 from automation_registry import register
 from db.engine import get_session
 from db.models import Fan, FollowPingState, Message
@@ -386,47 +387,196 @@ async def _recent_expired_fan_ids(client) -> list[int]:
     return out
 
 
-async def _resolve_smart_list(smart_list_id: int, account_id: str) -> list[int]:
-    """Expand a saved Smart List to its current fan-id set. Lazy import so the
-    executor's plugin scan never pulls the FastAPI/pydantic router module.
+async def _roster_refreshed(account_id: str) -> bool:
+    client = await _client_or_none(account_id)
+    if client is None:
+        return False
+    try:
+        res = await subscriber_roster.refresh_roster(account_id, client)
+    except Exception:
+        log.warning("auto_follow roster refresh failed account=%s", account_id,
+                    exc_info=True)
+        return False
+    return res.get("roster") in ("crawled", "fresh")
 
-    Scoped to `account_id`: a list id is a bare integer in steps_json, so a typo
-    (or a list deleted and its id reused) would otherwise resolve ANOTHER
-    creator's segment and spend this account's like budget on fans it has no
-    relationship with.
+
+async def _resolve_smart_list_with_meta(
+    smart_list_id: Any,
+    account_id: str,
+    *,
+    allow_org_scope: bool = True,
+    expected_uid: Any = None,
+) -> tuple[list[int], bool, str | None]:
+    """Expand a saved Smart List via `smart_list_service` and return
+    `(fan_ids, uses_org_scope, refusal_reason)`.
+
+    Scoped to `account_id`: rejects missing, foreign, deleting, uid-mismatched,
+    corrupt, unauthorized-org, or platform-refused lists fail-closed.
     """
-    from smart_lists_api import _load_normalised_fans, _rules_of, resolve
-    from db.models import SmartList
-    async with get_session() as s:
-        row = await s.get(SmartList, int(smart_list_id))
-        if row is None:
-            return []
-        if str(row.account_id) != str(account_id):
-            log.warning("auto_follow smart_list=%s belongs to account=%s, not %s — ignoring",
-                        smart_list_id, row.account_id, account_id)
-            return []
-        rules = _rules_of(row)
-    fans = await _load_normalised_fans(account_id, rules)
-    return resolve(rules, fans)
+    from smart_list_service import (
+        MAX_INT64,
+        SmartListConcurrentError,
+        SmartListError,
+        SmartListStaleRosterError,
+        resolve_saved,
+    )
+    if isinstance(smart_list_id, bool) or not isinstance(smart_list_id, int) or smart_list_id <= 0 or smart_list_id > MAX_INT64:
+        return [], False, "invalid_smart_list_id"
+    uid_clean: str | None = None
+    if expected_uid is not None:
+        if not isinstance(expected_uid, str) or not expected_uid.strip():
+            return [], False, "invalid_smart_list_uid"
+        uid_clean = expected_uid.strip()
+    async def _resolve():
+        return await resolve_saved(
+            str(account_id),
+            smart_list_id,
+            allow_org_scope=allow_org_scope,
+            expected_uid=uid_clean,
+        )
+
+    try:
+        try:
+            res = await _resolve()
+        except SmartListStaleRosterError:
+            # Without a synced list nothing else refreshes this roster.
+            if not await _roster_refreshed(str(account_id)):
+                raise
+            res = await _resolve()
+    except SmartListConcurrentError:
+        raise
+    except SmartListError as e:
+        log.warning(
+            "auto_follow smart_list=%s account=%s refused (%s) — ignoring",
+            smart_list_id, account_id, e,
+        )
+        return [], False, str(e)
+    return list(res.fan_ids), bool(res.uses_org_scope), None
 
 
-async def _resolve_targets(account_id: str, targets: dict, cap: int) -> list[int]:
+async def _resolve_smart_list(
+    smart_list_id: Any,
+    account_id: str,
+    *,
+    allow_org_scope: bool = True,
+    expected_uid: Any = None,
+) -> list[int]:
+    ids, _, _ = await _resolve_smart_list_with_meta(
+        smart_list_id,
+        account_id,
+        allow_org_scope=allow_org_scope,
+        expected_uid=expected_uid,
+    )
+    return ids
+
+
+def _source_names(raw: str | list[str]) -> list[str]:
+    """`targets.source` as names in order, no repeats. The shape and the names
+    are `validate_auto_follow_targets`' job; `run()` calls it first."""
+    return list(dict.fromkeys(
+        n.strip() for n in ([raw] if isinstance(raw, str) else raw)))
+
+
+async def _pre_resolve_smart_list(
+    account_id: str,
+    targets: dict,
+    *,
+    allow_org_scope: bool = True,
+    org_scoped_out: list[bool] | None = None,
+    refused_out: list[str] | None = None,
+) -> list[int] | None:
+    """Resolve a Smart List target once before any pool merge. Returns `None` on
+    permanent Smart List refusal (after recording the reason in `refused_out`)
+    so callers abort fail-closed instead of broadening onto other pools.
+    Requires a verified `smart_list_uid` so unpinned/reused IDs fail closed.
+    Unexpected/transient resolver exceptions propagate so the run fails and the
+    job stays retryable without falling back to other pools."""
+    uid = targets.get("smart_list_uid")
+    if not uid:
+        if refused_out is not None:
+            refused_out.append("missing_smart_list_uid")
+        return None
+    ids, used_org, refused = await _resolve_smart_list_with_meta(
+        targets.get("smart_list_id"),
+        account_id,
+        allow_org_scope=allow_org_scope,
+        expected_uid=uid,
+    )
+    if used_org and org_scoped_out is not None:
+        org_scoped_out.append(True)
+    if refused is not None:
+        if refused_out is not None:
+            refused_out.append(refused)
+        return None
+    return ids
+
+
+async def _resolve_targets(
+    account_id: str,
+    targets: dict,
+    cap: int,
+    *,
+    allow_org_scope: bool = True,
+    org_scoped_out: list[bool] | None = None,
+    refused_out: list[str] | None = None,
+) -> list[int]:
     """Fan-id list for the message/follow actions. `targets`:
       {"source":"recent_active", "days":7}          (default)
       {"source":"fan_ids", "fan_ids":[...]}
-      {"source":"smart_list", "smart_list_id": N}
+      {"source":"smart_list", "smart_list_id": N, "smart_list_uid": "..."}
     """
-    targets = targets or {}
-    source = str(targets.get("source") or "recent_active")
+    raw_src = targets.get("source")
+    if isinstance(raw_src, (list, tuple)):
+        sources = _source_names(raw_src)
+        pre_sl: list[int] | None = None
+        if "smart_list" in sources:
+            pre_sl = await _pre_resolve_smart_list(
+                account_id,
+                targets,
+                allow_org_scope=allow_org_scope,
+                org_scoped_out=org_scoped_out,
+                refused_out=refused_out,
+            )
+            if pre_sl is None:
+                return []
+        merged: list[int] = []
+        seen: set[int] = set()
+        for name in sources:
+            part = (
+                pre_sl[:cap]
+                if name == "smart_list" and pre_sl is not None
+                else await _resolve_targets(
+                    account_id,
+                    {**targets, "source": name},
+                    cap,
+                    allow_org_scope=allow_org_scope,
+                    org_scoped_out=org_scoped_out,
+                    refused_out=refused_out,
+                )
+            )
+            for fid in part:
+                if fid not in seen:
+                    seen.add(fid)
+                    merged.append(fid)
+                    if len(merged) >= cap:
+                        return merged
+        return merged
+
+    source = str(targets.get("source") or "recent_active").strip()
     if source == "fan_ids":
-        raw = targets.get("fan_ids") or []
-        return [int(x) for x in raw if str(x).lstrip("-").isdigit()][:cap]
+        from smart_list_service import parse_auto_follow_fan_ids
+        return parse_auto_follow_fan_ids(targets.get("fan_ids"))[:cap]
     if source == "smart_list":
-        sid = targets.get("smart_list_id")
-        if sid is None:
-            return []
-        return (await _resolve_smart_list(int(sid), account_id))[:cap]
-    # default: recently-active fans
+        ids = await _pre_resolve_smart_list(
+            account_id,
+            targets,
+            allow_org_scope=allow_org_scope,
+            org_scoped_out=org_scoped_out,
+            refused_out=refused_out,
+        )
+        return [] if ids is None else ids[:cap]
+    if source != "recent_active":
+        raise ValueError(f"unsupported auto_follow targets.source {source!r}")
     days = int(targets.get("days") or _DEFAULT_RECENT_DAYS)
     return await _recent_active_fan_ids(account_id, days, cap)
 
@@ -437,8 +587,7 @@ def _source_list(targets: dict) -> list[str]:
     `source` takes a single name OR a list, so a rule can stack pools:
         {"source": "all_stored"}                        → the backfill
         {"source": ["expired", "recent_active"]}        → two pools, in order
-    Unknown names fall through to _resolve_targets, which treats anything it
-    doesn't recognise as recent_active — the pre-existing behaviour.
+    `validate_auto_follow_targets` refuses unknown names before this runs.
 
     Default is `all_stored`: "follow back everyone" is what the operator asked
     for (2026-09-06), so the no-config rule does the widest useful thing rather
@@ -451,20 +600,17 @@ def _source_list(targets: dict) -> list[str]:
     now go through is a real, deliberate change to them — see the module
     docstring's BEHAVIOR CHANGE note.
     """
-    raw = (targets or {}).get("source") or "all_stored"
-    names = raw if isinstance(raw, (list, tuple)) else [raw]
-    out: list[str] = []
-    for n in names:
-        n = str(n).strip()
-        if n and n not in out:      # order-preserving dedup
-            out.append(n)
-    return out or ["all_stored"]
+    return _source_names(targets.get("source") or "all_stored")
 
 
 async def _merge_pools(account_id: str, client, sources: list[str],
                        targets: dict, headroom: int,
                        exclude: set[int] | None = None,
-                       examined_before: datetime | None = None) -> list[int]:
+                       examined_before: datetime | None = None,
+                       *,
+                       allow_org_scope: bool = True,
+                       org_scoped_out: list[bool] | None = None,
+                       refused_out: list[str] | None = None) -> list[int]:
     """Concatenate every source's pool into ONE candidate list, first-seen
     order, no duplicates — a fan in two pools is still followed once.
 
@@ -492,8 +638,7 @@ async def _merge_pools(account_id: str, client, sources: list[str],
     two-name list is the wrong answer. The exemption is the READ only — those
     follows still STAMP the ledger (`_follow_batch`), which is what keeps the
     automatic sources from re-notifying a fan an operator just reached by hand.
-    Exactly `fan_ids` and nothing else: every unrecognised name falls through
-    `_resolve_targets` to recent_active, which stays filtered.
+    Exactly `fan_ids` and nothing else.
 
     ⚠️ The price of the exemption, stated plainly: with `money_gate: false`
     there is no profile read either, and then a recurring `fan_ids` rule has
@@ -506,6 +651,21 @@ async def _merge_pools(account_id: str, client, sources: list[str],
     ⚠️ RECURRING CHARGE note in the module docstring.
     """
     exclude = exclude or set()
+    pre_sl_ids: list[int] | None = None
+    if "smart_list" in sources:
+        # Validate and resolve the Smart List ONCE before touching any earlier
+        # pool so headroom saturation can never hide a broken/deleting/foreign
+        # Smart List and no resolver failure can fall through to stacked pools.
+        pre_sl_ids = await _pre_resolve_smart_list(
+            account_id,
+            targets,
+            allow_org_scope=allow_org_scope,
+            org_scoped_out=org_scoped_out,
+            refused_out=refused_out,
+        )
+        if pre_sl_ids is None:
+            return []
+
     seen: set[int] = set()
     pool: list[int] = []
     for name in sources:
@@ -514,7 +674,9 @@ async def _merge_pools(account_id: str, client, sources: list[str],
         # AND no profile read means a recurring fan_ids rule pays every tick.
         skip = set() if name == "fan_ids" else exclude
         try:
-            if name == "expired":
+            if name == "smart_list":
+                ids = [fid for fid in (pre_sl_ids or []) if fid not in skip][:headroom]
+            elif name == "expired":
                 ids = await _recent_expired_fan_ids(client)
             elif name == "all_stored":
                 # `examined_before` only here: this is the one source that is a
@@ -524,8 +686,14 @@ async def _merge_pools(account_id: str, client, sources: list[str],
                                                 exclude=exclude,
                                                 examined_before=examined_before)
             else:
-                ids = await _resolve_targets(account_id, {**targets, "source": name},
-                                             headroom)
+                ids = await _resolve_targets(
+                    account_id,
+                    {**targets, "source": name},
+                    headroom,
+                    allow_org_scope=allow_org_scope,
+                    org_scoped_out=org_scoped_out,
+                    refused_out=refused_out,
+                )
         except Exception:
             if name == "all_stored":
                 # Our own DB, not a third party's list — see the docstring.
@@ -622,8 +790,8 @@ async def gated_follow(client, fan_id: int, *, account_id: str,
     ⚠️ `money_gate=False` REMOVES the paid-profile check and follows blind, with
     no get_user read at all. OF's /subscribe PAYS whenever the target's own
     subscribePrice is non-zero, so this WILL buy subscriptions: measured on the
-    live 337749380 pool, ~3% of stored fans are priced, ≈$177 for a 711-fan
-    backfill (peers like littlelexi @ $5 and elfbat @ $15 sit in that 3%).
+    live ACCOUNT_ID_4 pool, ~3% of stored fans are priced, ≈$177 for a 711-fan
+    backfill (peers at $5 and $15 sit in that 3%).
     Opt-in per rule and never the default — the three rules live in prod today
     all run gated, and adding a knob must not change what they already do.
 
@@ -722,8 +890,8 @@ async def _follow_batch(
 async def _client_or_none(account_id: str):
     """The OF client, or None when this account has no usable session.
 
-    Only the DRY-RUN previews use this. A preview must reach OF to run the
-    gate, but "no session" is an ordinary, recurring state here — and a plan
+    Only the DRY-RUN previews and the roster refresh use this. A preview must
+    reach OF to run the gate, but "no session" is an ordinary, recurring state here — and a plan
     that hard-errors is worse than one that says it could not look. The live
     paths keep raising, so a real run still surfaces a dead session loudly.
     """
@@ -955,9 +1123,22 @@ async def _run_follow(account_id: str, payload: dict, *, cap: int, dry_run: bool
     # touching again" — and the same 365-day clamp, so the window can be widened
     # but never turned into a permanent exclusion by a typo.
     examined_before = datetime.utcnow() - timedelta(days=gap_days)
+    allow_org = not bool(payload.get("_smart_list_org_denied"))
+    org_scoped_flags: list[bool] = []
+    refused_reasons: list[str] = []
     pool = await _merge_pools(account_id, client, sources, targets, headroom,
                               exclude=recently,
-                              examined_before=examined_before)
+                              examined_before=examined_before,
+                              allow_org_scope=allow_org,
+                              org_scoped_out=org_scoped_flags,
+                              refused_out=refused_reasons)
+    org_meta: dict[str, Any] = {}
+    if org_scoped_flags:
+        org_meta["org_scoped"] = True
+    if refused_reasons:
+        # A refusal empties the pool whatever the other sources hold.
+        org_meta.update(status="skipped", reason=refused_reasons[0],
+                        smart_list_refused=refused_reasons[0])
     source = ",".join(sources)
     pool = [f for f in pool if f not in hard_skip][:headroom]
 
@@ -1008,6 +1189,7 @@ async def _run_follow(account_id: str, payload: dict, *, cap: int, dry_run: bool
                     "money_gate": False, "would_follow": would,
                     "candidates": len(pool), "examined": len(would),
                     **({"eligible": eligible} if eligible is not None else {}),
+                    **org_meta,
                     "unpriced_follows": len(would), "cap": cap,
                     "warning": "money_gate off — paid profiles WILL be charged"}
         counts, would, errors = await _preview_batch(client, pool, cap,
@@ -1016,6 +1198,7 @@ async def _run_follow(account_id: str, payload: dict, *, cap: int, dry_run: bool
         return {"action": "follow", "dry_run": True, "source": source,
                 "would_follow": would,
                 **({"eligible": eligible} if eligible is not None else {}),
+                **org_meta,
                 **_preview_result(pool, cap, counts, errors, action="follow")}
 
     counts, _, errors = await _follow_batch(account_id, client, pool, cap,
@@ -1049,6 +1232,7 @@ async def _run_follow(account_id: str, payload: dict, *, cap: int, dry_run: bool
             # draining the pool — `drainHint` was unreachable on every live rule
             # while this was inside the `if dry_run:` above.
             **({"eligible": eligible} if eligible is not None else {}),
+            **org_meta,
             "errors": errors, "cap": cap}
 
 
@@ -1131,14 +1315,31 @@ async def _run_like_posts(account_id: str, payload: dict, *, cap: int, dry_run: 
 async def _run_like_messages(account_id: str, payload: dict, *, cap: int, dry_run: bool,
                              targets: dict, hard_skip: set) -> dict:
     headroom = _headroom(cap)
-    pool = [f for f in await _resolve_targets(account_id, targets, headroom)
-            if f not in hard_skip]
+    allow_org = not bool(payload.get("_smart_list_org_denied"))
+    org_scoped_flags: list[bool] = []
+    refused_reasons: list[str] = []
+    pool = [
+        f for f in await _resolve_targets(
+            account_id, targets, headroom,
+            allow_org_scope=allow_org,
+            org_scoped_out=org_scoped_flags,
+            refused_out=refused_reasons,
+        )
+        if f not in hard_skip
+    ]
+    org_meta: dict[str, Any] = {}
+    if org_scoped_flags:
+        org_meta["org_scoped"] = True
+    if refused_reasons:
+        # A refusal empties the pool whatever the other sources hold.
+        org_meta.update(status="skipped", reason=refused_reasons[0],
+                        smart_list_refused=refused_reasons[0])
     if not pool:
-        return {"action": "like_messages", "dry_run": dry_run, "candidates": 0, "liked": 0}
+        return {"action": "like_messages", "dry_run": dry_run, "candidates": 0, "liked": 0, **org_meta}
 
     if dry_run:
         return {"action": "like_messages", "dry_run": True,
-                "candidates": len(pool), "would_like_fans": pool[:cap]}
+                "candidates": len(pool), "would_like_fans": pool[:cap], **org_meta}
 
     client = await asyncio.to_thread(ax._make_client, account_id)
     liked = errors = no_message = already = 0
@@ -1167,7 +1368,7 @@ async def _run_like_messages(account_id: str, payload: dict, *, cap: int, dry_ru
                         account_id, fid, mid, exc_info=True)
     return {"action": "like_messages", "dry_run": False, "candidates": len(pool),
             "liked": liked, "no_message": no_message, "already_liked": already,
-            "errors": errors, "cap": cap}
+            "errors": errors, "cap": cap, **org_meta}
 
 
 # Dispatch table IS the action registry — validation is dict membership.
@@ -1181,11 +1382,20 @@ _ACTIONS = {
 
 @register("auto_follow")
 async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
-    payload = payload or {}
+    if payload is None:
+        payload = {}
+    if not isinstance(payload, dict):
+        raise ValueError("auto_follow payload must be a JSON object")
     action = str(payload.get("action") or "like_messages")
     runner = _ACTIONS.get(action)
     if runner is None:
         return {"skipped": "bad_action", "action": action}
+    from smart_list_service import SmartListRuleError, validate_auto_follow_targets
+    try:
+        validate_auto_follow_targets(payload)
+    except SmartListRuleError as e:
+        raise ValueError(str(e)) from e
+    raw_targets = payload.get("targets")
     return await runner(
         account_id, payload,
         cap=_int_knob(payload, "daily_cap", _DEFAULT_DAILY_CAP, lo=0, hi=_MAX_DAILY_CAP),
@@ -1194,6 +1404,6 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
         # the toast and `app/lib/runStats.tsx`'s `isDryRun` all still read it as
         # a dry run.
         dry_run=bool_knob(payload, "dry_run", True),
-        targets=payload.get("targets") or {},
+        targets=raw_targets if isinstance(raw_targets, dict) else {},
         hard_skip=await load_hard_skip_ids(account_id),
     )

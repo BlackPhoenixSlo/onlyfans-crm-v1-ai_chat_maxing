@@ -105,10 +105,12 @@ _HISTORY = _PATH.with_name("lane_config_history.jsonl")
 _lock = threading.Lock()
 _stored_cache: dict[str, int] | None = None
 
-# Filled by `resolve()`. See the module docstring: these are the registry, and
-# nothing else declares one.
+# Filled by `resolve()` / `resolve_live()`. See the module docstring: these are
+# the registry, and nothing else declares one.
 _defaults: dict[str, int] = {}   # env var -> the default its owner passed
 _live: dict[str, int] = {}       # env var -> what this process is enforcing
+_bounds: dict[str, tuple[int, int | None]] = {}  # env var -> (min, max|None)
+_read_at_use: set[str] = set()   # knobs read live on every use (pending=False)
 
 
 def _clamp(value: Any) -> int:
@@ -120,7 +122,21 @@ def _clamp(value: Any) -> int:
     upper bound on purpose: the operator asked for the ceiling to be theirs to
     set, and a silent clamp would be a cap wearing a text box's clothes.
     """
+    if isinstance(value, bool):
+        raise ValueError(f"bool is not a valid integer knob value: {value!r}")
     return max(1, int(value))
+
+
+def _clamp_for(env_var: str, value: Any) -> int:
+    """Per-knob clamp: honors optional `(min, max)` bounds registered by
+    `resolve_live()`, while leaving ordinary `resolve()` knobs unbounded."""
+    if isinstance(value, bool):
+        raise ValueError(f"{env_var} must be an integer, got {value!r}")
+    lo, hi = _bounds.get(env_var, (1, None))
+    v = max(lo, int(value))
+    if hi is not None:
+        v = min(hi, v)
+    return v
 
 
 def _load() -> dict[str, int]:
@@ -174,7 +190,7 @@ def _from_env(env_var: str) -> int | None:
     if raw is None or not str(raw).strip():
         return None
     try:
-        return _clamp(raw)
+        return _clamp_for(env_var, raw)
     except (TypeError, ValueError):
         log.warning("%s=%r is not an int — falling through to stored/default",
                     env_var, raw)
@@ -189,8 +205,8 @@ def _current(env_var: str, default: int) -> tuple[int, str]:
         return from_env, "env"
     from_store = stored().get(env_var)
     if from_store is not None:
-        return _clamp(from_store), "stored"
-    return _clamp(default), "default"
+        return _clamp_for(env_var, from_store), "stored"
+    return _clamp_for(env_var, default), "default"
 
 
 def resolve(env_var: str, default: int) -> int:
@@ -202,8 +218,28 @@ def resolve(env_var: str, default: int) -> int:
     re-reading, a test) recompute freely without disturbing that.
     """
     value, _ = _current(env_var, default)
-    _defaults[env_var] = _clamp(default)
+    _defaults[env_var] = _clamp_for(env_var, default)
     _live.setdefault(env_var, value)
+    return value
+
+
+def resolve_live(
+    env_var: str,
+    default: int,
+    *,
+    min_value: int = 1,
+    max_value: int | None = None,
+) -> int:
+    """Resolve a knob that callers re-read on every use (no restart required)
+    with optional safety bounds enforced across env, stored overrides, and API
+    writes (e.g. `SMART_LIST_MAX_ACTIVE` clamped to `1..50`)."""
+    lo = max(1, int(min_value))
+    hi = None if max_value is None else max(lo, int(max_value))
+    _bounds[env_var] = (lo, hi)
+    _read_at_use.add(env_var)
+    _defaults[env_var] = _clamp_for(env_var, default)
+    value, _ = _current(env_var, default)
+    _live[env_var] = value
     return value
 
 
@@ -249,7 +285,7 @@ def set_many(values: dict[str, Any]) -> dict[str, int]:
             clean[name] = None
             continue
         try:
-            clean[name] = _clamp(value)
+            clean[name] = _clamp_for(name, value)
         except (TypeError, ValueError):
             raise ValueError(f"{name} must be an integer, got {value!r}")
 
@@ -367,16 +403,22 @@ def describe() -> list[dict[str, Any]]:
     for env_var in sorted(_defaults):
         default = _defaults[env_var]
         value, src = _current(env_var, default)
-        live = _live.get(env_var)
+        if env_var in _read_at_use:
+            live = value
+            pending = False
+        else:
+            live = _live.get(env_var)
+            pending = live is not None and live != value
+        raw_saved = saved.get(env_var)
         rows.append({
             "name": env_var,
             "value": value,
             "default": default,
-            "stored": saved.get(env_var),
+            "stored": _clamp_for(env_var, raw_saved) if raw_saved is not None else None,
             "source": src,
             "env_locked": src == "env",
             "live": live,
-            "pending": live is not None and live != value,
+            "pending": pending,
         })
     return rows
 

@@ -24,19 +24,20 @@ sweep around them.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from collections import Counter
 from datetime import datetime, timedelta
 from random import Random
 from typing import NamedTuple, Protocol
 
-from sqlalchemy import String, func, or_, select, type_coerce
+from sqlalchemy import String, case, func, or_, select, type_coerce
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from db.engine import get_session
 from db.models import ContentOffer, Message, QuotaAudit, Transaction, parse_ts
 
-from ._common import CONTENT_ASK_RE, ESCALATION_RE, recent_payer_fans
+from ._common import CONTENT_ASK_RE, ESCALATION_RE, RECENT_PAYER_HOURS, recent_payer_fans
 
 log = logging.getLogger("of-relay.automations.leash")
 
@@ -149,7 +150,7 @@ def _cadence_gate(c: LeashCand, *, pending: ContentOffer | None, recent_payer: b
     return (bool(cap and c.session_out_n >= cap), tier, cap)
 
 
-async def _last_money_at(account_id: str, fan_ids) -> dict[int, datetime]:
+async def _last_money_at(account_id: str, fan_ids, *, session=None) -> dict[int, datetime]:
     """{fan_id: newest money-event time} — the later of an inbound tip (is_tip, so
     the event time is created_at) and a PPV unlock (purchased_at). Drives the
     post-purchase talk window (item 17) AND the quota day's reopen (`_quota_gate`,
@@ -169,7 +170,8 @@ async def _last_money_at(account_id: str, fan_ids) -> dict[int, datetime]:
     ids = [int(x) for x in fan_ids]
     if not ids:
         return {}
-    async with get_session() as s:
+    cm = contextlib.nullcontext(session) if session is not None else get_session()
+    async with cm as s:
         rows = (await s.execute(
             select(Message.fan_id,
                    func.max(func.coalesce(
@@ -188,47 +190,68 @@ async def _last_money_at(account_id: str, fan_ids) -> dict[int, datetime]:
 # ── Spend windows ───────────────────────────────────────────────────────────────
 
 async def _paid_spend_by_window(account_id: str, fan_ids, windows: list[int],
-                                now: datetime) -> dict[int, dict[int, int]]:
+                                now: datetime, *, session=None) -> dict[int, dict[int, int]]:
     """{days: {fan_id: PAID cents in the trailing `days`}} — the shared engine under
     both spend-driven leashes (`_spend_caps` and `_daily_quotas`), so "spend" can
     only ever mean one thing.
 
     Spend = PPV unlocks (paid outbound, priced by purchased_at/created_at) PLUS tips
     (the transactions ledger, by occurred_at) — the same two sources `_buyer_facts`
-    and `_paid_cents_7d` trust. One batched group-by per DISTINCT window, so cost is
-    flat in fans and in rules."""
+    and `_paid_cents_7d` trust. One batched group-by over the widest window covers
+    every distinct window in two SQL queries total."""
     ids = [int(x) for x in fan_ids]
-    spend_by_window: dict[int, dict[int, int]] = {}
-    async with get_session() as s:
-        for days in windows:
-            since = now - timedelta(days=days)
-            ppv = (await s.execute(
-                select(Message.fan_id,
-                       func.coalesce(func.sum(Message.price_cents), 0))
-                .where(Message.account_id == str(account_id),
-                       Message.fan_id.in_(ids),
-                       Message.direction == "out",
-                       Message.is_paid.is_(True),
-                       Message.price_cents > 0,
-                       func.coalesce(Message.purchased_at, Message.created_at) >= since)
-                .group_by(Message.fan_id)
-            )).all()
-            tips = (await s.execute(
-                select(Transaction.fan_id,
-                       func.coalesce(func.sum(Transaction.amount_cents), 0))
-                .where(Transaction.account_id == str(account_id),
-                       Transaction.fan_id.in_(ids),
-                       Transaction.kind.in_(_TIP_KINDS),
-                       Transaction.status.in_(("cleared", "pending")),
-                       Transaction.occurred_at >= since)
-                .group_by(Transaction.fan_id)
-            )).all()
-            tot: dict[int, int] = {}
-            for fid, cents in ppv:
-                tot[int(fid)] = tot.get(int(fid), 0) + int(cents or 0)
-            for fid, cents in tips:
-                tot[int(fid)] = tot.get(int(fid), 0) + int(cents or 0)
-            spend_by_window[days] = tot
+    if not ids or not windows:
+        return {days: {} for days in windows}
+    uniq_windows = sorted({int(d) for d in windows if int(d) > 0})
+    spend_by_window: dict[int, dict[int, int]] = {d: {} for d in windows}
+    if not uniq_windows:
+        return spend_by_window
+
+    cutoffs = [(d, now - timedelta(days=d)) for d in uniq_windows]
+    oldest = now - timedelta(days=max(uniq_windows))
+    msg_ts = func.coalesce(Message.purchased_at, Message.created_at)
+    ppv_cols = [
+        func.coalesce(func.sum(case((msg_ts >= since, Message.price_cents), else_=0)), 0)
+        for _, since in cutoffs
+    ]
+    tip_cols = [
+        func.coalesce(func.sum(case((Transaction.occurred_at >= since, Transaction.amount_cents), else_=0)), 0)
+        for _, since in cutoffs
+    ]
+    cm = contextlib.nullcontext(session) if session is not None else get_session()
+    async with cm as s:
+        ppv_rows = (await s.execute(
+            select(Message.fan_id, *ppv_cols)
+            .where(Message.account_id == str(account_id),
+                   Message.fan_id.in_(ids),
+                   Message.direction == "out",
+                   Message.is_paid.is_(True),
+                   Message.price_cents > 0,
+                   msg_ts >= oldest)
+            .group_by(Message.fan_id)
+        )).all()
+        tip_rows = (await s.execute(
+            select(Transaction.fan_id, *tip_cols)
+            .where(Transaction.account_id == str(account_id),
+                   Transaction.fan_id.is_not(None),
+                   Transaction.fan_id.in_(ids),
+                   Transaction.kind.in_(_TIP_KINDS),
+                   Transaction.status.in_(("cleared", "pending")),
+                   Transaction.occurred_at >= oldest)
+            .group_by(Transaction.fan_id)
+        )).all()
+    for row in ppv_rows:
+        fid = int(row[0])
+        for idx, (d, _) in enumerate(cutoffs):
+            cents = int(row[idx + 1] or 0)
+            if cents:
+                spend_by_window[d][fid] = spend_by_window[d].get(fid, 0) + cents
+    for row in tip_rows:
+        fid = int(row[0])
+        for idx, (d, _) in enumerate(cutoffs):
+            cents = int(row[idx + 1] or 0)
+            if cents:
+                spend_by_window[d][fid] = spend_by_window[d].get(fid, 0) + cents
     return spend_by_window
 
 
@@ -753,7 +776,8 @@ class LeashReading(NamedTuple):
 
 async def read_leash(account_id: str, fan_id: int, c: LeashCand, *,
                      cfg: dict, now: datetime,
-                     pending: ContentOffer | None) -> LeashReading:
+                     pending: ContentOffer | None,
+                     session=None) -> LeashReading:
     """Run the burst cap and the daily ceiling for ONE fan and report the verdict.
 
     The order is the engine's and is load-bearing: `_cadence_gate` classifies the
@@ -768,21 +792,24 @@ async def read_leash(account_id: str, fan_id: int, c: LeashCand, *,
     caller's `_gather` result for the same reason — that scan is the expensive part
     and the endpoint already needs it for the offer gate.
     """
-    payers = await recent_payer_fans(account_id, [int(fan_id)])
-    money = (await _last_money_at(account_id, [int(fan_id)])).get(int(fan_id))
-
-    # Item 21b's proven-spender floor and 21c's spend lift come off ONE scan over the
-    # union of their windows — two awaits over the same fan and overlapping windows
-    # was two sessions and eight group-bys on a 15s poll.
     quota_on = bool(cfg.get("daily_quota_enabled"))
     cap_rules = cfg.get("msg_limits_by_spend") or []
     quota_rules = (cfg.get("daily_quota_by_spend") or []) if quota_on else []
     windows = spend_windows(cap_rules, quota_rules)
-    spend_by_window = (await _paid_spend_by_window(
-        account_id, [int(fan_id)], windows, now) if windows else {})
+
+    cm = contextlib.nullcontext(session) if session is not None else get_session()
+    async with cm as s:
+        money = (await _last_money_at(account_id, [int(fan_id)], session=s)).get(int(fan_id))
+        spend_by_window = (await _paid_spend_by_window(
+            account_id, [int(fan_id)], windows, now, session=s) if windows else {})
+
+    recent_payer = (
+        money is not None
+        and (now - money) <= timedelta(hours=RECENT_PAYER_HOURS)
+    )
 
     stop, tier, cap = _cadence_gate(
-        c, pending=pending, recent_payer=int(fan_id) in payers, money_at=money,
+        c, pending=pending, recent_payer=recent_payer, money_at=money,
         pic=bool(c.pic_sent), now=now, cad=cfg,
         spend_cap=spend_caps(spend_by_window, cap_rules).get(int(fan_id), 0))
 

@@ -17,14 +17,18 @@
  */
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { usePathname } from "next/navigation";
 import { eventBus, type Scope as EventScope } from "@/lib/events";
 import { setErrorReportAccount } from "@/lib/errorReporter";
 import { useChatter } from "@/contexts/ChatterContext";
 import { useUser } from "@/contexts/UserContext";
+import { setBoundedStorageItem } from "@/lib/boundedStorage";
 
 const LS_KEY = "chatterly:scope";
+const LS_PREFIX = `${LS_KEY}:`;
+const MAX_SCOPE_KEYS = 16;
 const ALL: Scope = { kind: "all" };
-const lsKey = (principal: string) => `${LS_KEY}:${principal}`;
+const lsKey = (principal: string) => `${LS_PREFIX}${principal}`;
 
 export type Scope =
   | { kind: "all" }
@@ -53,9 +57,23 @@ function parse(raw: string | null): Scope {
   return { kind: "all" };
 }
 
+/** The stream a route needs. A popout (/chat/<aid>/…) for another model than
+ *  the persisted one, or /group (panes across models), must not ride that
+ *  model's stream: its pings would keep polls slow while the route's events
+ *  never arrive. Widening is per tab and never persisted. */
+function streamScope(s: Scope, pathname: string | null): EventScope {
+  if (s.kind === "model" && pathname) {
+    if (pathname === "/group" || pathname.startsWith("/group/")) return "all";
+    const m = /^\/chat\/([^/]+)\//.exec(pathname);
+    if (m && decodeURIComponent(m[1]) !== s.accountId) return "all";
+  }
+  return serialize(s) as EventScope;
+}
+
 export function ScopeProvider({ children }: { children: React.ReactNode }) {
   const { user } = useUser();
   const { chatter } = useChatter();
+  const pathname = usePathname();
   // Same precedence as the relay: user, else chatter.
   const principal = user ? `user:${user.user_id}`
     : chatter ? `chatter:${chatter.chatter_id}` : null;
@@ -81,8 +99,8 @@ export function ScopeProvider({ children }: { children: React.ReactNode }) {
   // Gated on the read for THIS principal so we never push a placeholder.
   useEffect(() => {
     if (!current) return;
-    eventBus.setScope(serialize(current) as EventScope, principal);
-  }, [current, principal]);
+    eventBus.setScope(streamScope(current, pathname), principal);
+  }, [current, principal, pathname]);
 
   useEffect(() => {
     setErrorReportAccount(current?.kind === "model" ? current.accountId : null);
@@ -90,7 +108,9 @@ export function ScopeProvider({ children }: { children: React.ReactNode }) {
 
   const setScope = useCallback((s: Scope) => {
     setState((prev) => {
-      try { if (prev?.owner) window.localStorage.setItem(lsKey(prev.owner), serialize(s)); } catch {}
+      if (prev?.owner) {
+        setBoundedStorageItem(LS_PREFIX, lsKey(prev.owner), serialize(s), MAX_SCOPE_KEYS);
+      }
       return { owner: prev?.owner ?? null, scope: s };
     });
   }, []);

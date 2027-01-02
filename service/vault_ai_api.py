@@ -24,7 +24,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Body, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from sqlalchemy import case, delete, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
@@ -42,14 +42,104 @@ import vault_sweep
 # here — `vault_frames` owns "which url in a payload is the picture" now, and this
 # module reaches them through it.
 from auth import assert_account_owned
+from chatters import (
+    allowed_folder_ids_for_chatter, assert_whole_vault_access, current_actor,
+)
 from db.engine import get_session
 from db.models import (
-    VaultCacheRun, VaultFolder, VaultFolderItem, VaultItem, VaultOfQueryLog,
+    VaultCacheRun, VaultFolder, VaultFolderItem, VaultItem,
+    VaultOfQueryLog,
 )
 
 log = logging.getLogger("of-relay.vault_ai_api")
 
-router = APIRouter()
+_FOLDER_SCOPED_VAULT_AI_GET_PATHS = frozenset({
+    "/admin/vault-ai/items",
+    "/admin/vault-ai/of-folders",
+    "/admin/vault-ai/folders",
+    "/admin/vault-ai/thumb",
+    "/admin/vault-ai/image",
+    "/admin/vault-ai/poster",
+    "/admin/vault-ai/cache/summary",
+})
+
+
+def _item_folder_ids(item: VaultItem) -> set[int]:
+    out: set[int] = set()
+    if item.folder_id is not None:
+        out.add(int(item.folder_id))
+    if item.of_folder_ids is not None:
+        for fid in (load_json(item.of_folder_ids, []) or []):
+            try:
+                out.add(int(fid))
+            except (TypeError, ValueError):
+                pass
+    elif not out and item.raw_json:
+        raw = load_json(item.raw_json, {}) or {}
+        for ls in (raw.get("listStates") or []):
+            if isinstance(ls, dict) and ls.get("hasMedia") and ls.get("id") is not None:
+                try:
+                    out.add(int(ls["id"]))
+                except (TypeError, ValueError):
+                    pass
+    return out
+
+
+async def _assert_media_allowed_for_chatter(account_id: str, media_id: int) -> None:
+    allowed = await allowed_folder_ids_for_chatter(account_id)
+    if allowed is None:
+        return
+    async with get_session() as s:
+        item = await s.get(VaultItem, (account_id, int(media_id)))
+    if item is None:
+        # Uncollected account: ask OF which folders the media belongs to without
+        # soft-deleting missing rows; fail closed on session/fetch error.
+        try:
+            client = await asyncio.to_thread(ax._make_client, account_id)
+            fresh = await vault_stills.resolve_fresh(
+                account_id, int(media_id), client, mark_gone=False,
+            )
+            states = (fresh.media or {}).get("listStates") or []
+        except Exception:  # noqa: BLE001
+            states = []
+        for ls in states:
+            if isinstance(ls, dict) and ls.get("hasMedia") and ls.get("id") is not None:
+                try:
+                    if int(ls["id"]) in allowed:
+                        return
+                except (TypeError, ValueError):
+                    pass
+    if item is None or item.removed_at is not None or not (_item_folder_ids(item) & allowed):
+        raise HTTPException(status_code=403, detail="media not in allowed vault folders")
+
+
+async def _enforce_vault_ai_folder_gate(request: Request) -> None:
+    actor = current_actor()
+    if actor is None or actor.kind != "chatter":
+        return
+    path = request.url.path.rstrip("/")
+    if not path.startswith("/admin/vault-ai/"):
+        return
+    if request.method == "GET" and path in _FOLDER_SCOPED_VAULT_AI_GET_PATHS:
+        return
+    aids: set[str] = set()
+    for val in (request.query_params.get("account_id"), request.headers.get("x-account-id")):
+        if val:
+            aids.add(str(val))
+    if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        try:
+            raw = await request.body()
+            if raw:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict) and parsed.get("account_id"):
+                    aids.add(str(parsed["account_id"]))
+        except Exception:
+            pass
+    for aid in aids or {None}:
+        await assert_whole_vault_access(aid)
+
+
+router = APIRouter(dependencies=[Depends(_enforce_vault_ai_folder_gate)])
 
 _PAGE = 100                # OF vault/media caps limit at 100
 _MAX_PAGES = 200          # 20k-item backstop so a stuck hasMore can't loop forever
@@ -353,6 +443,24 @@ async def collect_status(account_id: str = Query(...)) -> dict[str, Any]:
 @router.get("/admin/vault-ai/cache/summary")
 async def cache_summary(account_id: str = Query(...)) -> dict[str, Any]:
     assert_account_owned(account_id)
+    allowed_folders = await allowed_folder_ids_for_chatter(account_id)
+    if allowed_folders is not None:
+        async with get_session() as s:
+            rows = (
+                await s.execute(
+                    select(VaultItem).where(
+                        VaultItem.account_id == account_id,
+                        VaultItem.removed_at.is_(None),
+                    )
+                )
+            ).scalars().all()
+        allowed_count = sum(1 for item in rows if _item_folder_ids(item) & allowed_folders)
+        return {
+            "account_id": account_id,
+            "count": allowed_count,
+            "running": account_id in _running,
+            "last_run": None,
+        }
     async with get_session() as s:
         count = (
             await s.execute(
@@ -390,16 +498,27 @@ async def cache_summary(account_id: str = Query(...)) -> dict[str, Any]:
 # re-signed one, so the two can't disagree.
 
 @router.get("/admin/vault-ai/thumb")
-async def vault_thumb(account_id: str = Query(...), media_id: int = Query(...)):
-    """The 300px square — the grid + picker tile."""
+async def vault_thumb(
+    account_id: str = Query(...),
+    media_id: int = Query(...),
+    w: int | None = Query(None, ge=32, le=2048),
+    fit: str = Query("contain", pattern="^(contain|cover)$"),
+):
+    """The 300px square — the grid + picker tile (optionally downscaled to w)."""
     assert_account_owned(account_id)
+    await _assert_media_allowed_for_chatter(account_id, media_id)
     return await vault_stills.serve(
         account_id, media_id, vault_stills.thumb_path(account_id, media_id),
-        vault_frames.pick_thumb)
+        vault_frames.pick_thumb, max_dim=w, fit=fit)
 
 
 @router.get("/admin/vault-ai/image")
-async def vault_image(account_id: str = Query(...), media_id: int = Query(...)):
+async def vault_image(
+    account_id: str = Query(...),
+    media_id: int = Query(...),
+    w: int | None = Query(None, ge=32, le=2048),
+    fit: str = Query("contain", pattern="^(contain|cover)$"),
+):
     """The FULL-FRAME image (~960x1280) — the review UI shows THIS, never the
     /thumb crop.
 
@@ -411,9 +530,175 @@ async def vault_image(account_id: str = Query(...), media_id: int = Query(...)):
     `_describe_image_of` picks the same variant the model was given, so the
     reviewer sees precisely the frame the reading was made on."""
     assert_account_owned(account_id)
+    await _assert_media_allowed_for_chatter(account_id, media_id)
     return await vault_stills.serve(
         account_id, media_id, vault_stills.image_path(account_id, media_id),
-        vault_frames.pick_image)
+        vault_frames.pick_image, max_dim=w, fit=fit)
+
+
+class _ThumbTooLarge(Exception):
+    """Raised when an upstream still exceeds the thumbnail fetch byte cap."""
+
+
+def _fetch_img_bounded_sync(aid: str, u: str) -> tuple[bytes, str, str]:
+    """Fetch full image bytes sharing /img's single-flight + IMG_FETCH lane + byte cap."""
+    import threading
+    import admission
+    import server as _srv
+
+    hit = _srv._img_cache_lookup(aid, u)
+    if hit is not None:
+        bin_p, ct = hit
+        _srv._img_cache_touch(*_srv._img_cache_paths(_srv._img_cache_key(aid, u)))
+        return bin_p.read_bytes(), ct, "HIT"
+
+    key = _srv._img_cache_key(aid, u)
+    sf_key: str | None = None
+    sf_ev: threading.Event | None = None
+    with _srv._img_inflight_lock:
+        existing_ev = _srv._img_inflight.get(key)
+        if existing_ev is None:
+            sf_ev = threading.Event()
+            _srv._img_inflight[key] = sf_ev
+            sf_key = key
+    if existing_ev is not None:
+        existing_ev.wait(timeout=admission.IMG_FETCH.wait_s)
+        hit = _srv._img_cache_lookup(aid, u)
+        if hit is not None:
+            bin_p, ct = hit
+            return bin_p.read_bytes(), ct, "COLLAPSED"
+
+    held = admission.IMG_FETCH
+    held_acquired = False
+    r = None
+    try:
+        if not held.enter(u[:80]):
+            raise HTTPException(
+                status_code=503,
+                detail=f"too many {held.name} requests in flight; retry shortly",
+            )
+        held_acquired = True
+
+        hit = _srv._img_cache_lookup(aid, u)
+        if hit is not None:
+            bin_p, ct = hit
+            return bin_p.read_bytes(), ct, "COLLAPSED"
+
+        client = _srv._load_client(aid)
+        try:
+            r = client.http.get(u, timeout=client.timeout_s, stream=True)
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"upstream fetch failed: {e}")
+
+        if r.status_code != 200:
+            raise HTTPException(status_code=r.status_code, detail="upstream non-2xx")
+
+        ct = r.headers.get("Content-Type", "image/jpeg")
+        ct_low = ct.split(";")[0].strip().lower()
+        if ct_low.startswith(("video/", "audio/")):
+            raise HTTPException(status_code=415, detail="non-image media")
+
+        max_fetch_bytes = vault_stills._MAX_STILL_BYTES
+        advertised = 0
+        try:
+            advertised = int(r.headers.get("Content-Length") or 0)
+        except ValueError:
+            advertised = 0
+        if advertised > max_fetch_bytes:
+            raise _ThumbTooLarge()
+
+        buf = bytearray()
+        try:
+            for chunk in r.iter_content(chunk_size=64 * 1024):
+                if not chunk:
+                    continue
+                if len(buf) + len(chunk) > max_fetch_bytes:
+                    raise _ThumbTooLarge()
+                buf.extend(chunk)
+        except _ThumbTooLarge:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"upstream read failed: {e}")
+
+        raw = bytes(buf)
+        if not raw or not vault_stills._looks_like_an_image(raw):
+            raise HTTPException(status_code=415, detail="upstream body is not an image")
+
+        # Keep /img's 2 MB cap for caching the original bytes; larger pictures
+        # (up to _MAX_STILL_BYTES = 8 MB) still resize and cache the small thumb.
+        if len(raw) <= _srv._IMG_CACHE_MAX_BYTES and (not advertised or len(raw) == advertised):
+            _srv._img_cache_write(aid, u, ct, raw)
+        return raw, ct, "MISS"
+    finally:
+        if r is not None:
+            try:
+                r.close()
+            except Exception:
+                pass
+        if held_acquired:
+            held.exit()
+        if sf_key is not None and sf_ev is not None:
+            _srv._img_inflight_release(sf_key, sf_ev)
+
+
+@router.get("/admin/img/thumb")
+async def img_thumb(
+    request: Request,
+    u: str = Query(..., description="Absolute OF CDN URL"),
+    account_id: str | None = Query(None),
+    w: int = Query(256, ge=32, le=2048),
+    fit: str = Query("contain", pattern="^(contain|cover)$"),
+):
+    """Right-sized thumbnail proxy for chat media tiles and avatars."""
+    from urllib.parse import urlencode, urlparse
+    import anyio
+    from fastapi.responses import FileResponse, RedirectResponse, Response
+    import server as _srv
+
+    _srv.assert_principal()
+    aid = account_id or request.headers.get("x-account-id") or _srv._resolve_account_id(request)
+    assert_account_owned(aid)
+    parsed = urlparse(u)
+    if parsed.scheme not in ("http", "https"):
+        raise HTTPException(status_code=400, detail="bad scheme")
+    host = (parsed.hostname or "").lower()
+    if not any(host.endswith(s) for s in _srv._ALLOWED_CDN_SUFFIXES):
+        raise HTTPException(status_code=400, detail="host not allowed")
+
+    bucket = vault_stills.snap_width(w)
+    fit_tag = "_c" if fit == "cover" else ""
+    cache_key = _srv._img_cache_key(aid, u)
+    thumbs_dir = _srv._IMG_CACHE_DIR / "thumbs"
+    resized_p = thumbs_dir / f"{cache_key}_w{bucket}{fit_tag}.jpg"
+    headers = {
+        "Cache-Control": "public, max-age=604800, stale-while-revalidate=86400, immutable",
+    }
+    if resized_p.is_file():
+        vault_stills.touch_file(resized_p)
+        return FileResponse(str(resized_p), media_type="image/jpeg", headers={**headers, "X-Img-Cache": "HIT"})
+
+    # Run on AnyIO's 200-thread pool (matching /img), not asyncio's shared
+    # 64-thread executor, so cold thumb bursts never stall sends or _proxy.
+    try:
+        raw, ct, cache_label = await anyio.to_thread.run_sync(_fetch_img_bounded_sync, aid, u)
+    except _ThumbTooLarge:
+        qs: dict[str, str] = {"u": u, "account_id": aid}
+        tok = request.query_params.get("t")
+        if tok:
+            qs["t"] = tok
+        return RedirectResponse(url=f"/img?{urlencode(qs)}", status_code=307)
+
+    loop = asyncio.get_running_loop()
+    out = await loop.run_in_executor(
+        vault_stills._RESIZE_POOL, lambda: vault_stills.resize_jpeg_bytes(raw, bucket, fit=fit)
+    )
+    if out is not raw:
+        wrote = await loop.run_in_executor(vault_stills._RESIZE_POOL, vault_stills.write, resized_p, out)
+        if wrote:
+            await loop.run_in_executor(vault_stills._RESIZE_POOL, vault_stills.evict_resized_thumbs, thumbs_dir)
+            return FileResponse(str(resized_p), media_type="image/jpeg", headers={**headers, "X-Img-Cache": cache_label})
+        return Response(content=out, media_type="image/jpeg", headers={**headers, "X-Img-Cache": cache_label})
+    return Response(content=raw, media_type=ct, headers={**headers, "X-Img-Cache": cache_label})
 
 
 @router.get("/admin/vault-ai/poster")
@@ -431,6 +716,7 @@ async def vault_poster(
     already resolves an unknown media by id straight from OF, which is both the
     safe source and the one that survives an expired signature."""
     assert_account_owned(account_id)
+    await _assert_media_allowed_for_chatter(account_id, media_id)
     return await vault_stills.serve(
         account_id, media_id, vault_stills.poster_path(account_id, media_id, i),
         vault_frames.pick_poster(i))
@@ -476,7 +762,11 @@ def _slim_raw_media(raw: dict[str, Any], media_id: int, kind: str) -> dict[str, 
     return out
 
 
-def _overlay(item: VaultItem, manual_order: int | None = None) -> dict[str, Any]:
+def _overlay(
+    item: VaultItem,
+    manual_order: int | None = None,
+    allowed_folders: frozenset[int] | None = None,
+) -> dict[str, Any]:
     try:
         raw = json.loads(item.raw_json) if item.raw_json else None
     except Exception:  # noqa: BLE001
@@ -485,6 +775,18 @@ def _overlay(item: VaultItem, manual_order: int | None = None) -> dict[str, Any]
         base = _slim_raw_media(raw, item.media_id, item.kind)
     else:
         base = {"id": item.media_id, "type": item.kind}
+    if allowed_folders is not None and "listStates" in base:
+        kept_ls = []
+        for ls in base["listStates"]:
+            try:
+                if ls.get("id") is not None and int(ls["id"]) in allowed_folders:
+                    kept_ls.append(ls)
+            except (TypeError, ValueError):
+                pass
+        if kept_ls:
+            base["listStates"] = kept_ls
+        else:
+            base.pop("listStates", None)
     base["_ai"] = {
         "describe_status": item.describe_status,
         "description": item.description,
@@ -543,6 +845,9 @@ async def local_items(
     its per-folder manual_order: 0 first, 1,2,3… from front, then unpinned by
     date, then …-3,-2,-1 (so -1 is dead last)."""
     assert_account_owned(account_id)
+    allowed_folders = await allowed_folder_ids_for_chatter(account_id)
+    if allowed_folders is not None and of_folder_id is not None and of_folder_id not in allowed_folders:
+        return {"list": [], "hasMore": False, "source": "mirror"}
     q = (query or "").strip().lower()
 
     def _apply_common(st):
@@ -563,6 +868,14 @@ async def local_items(
             )
         return st
 
+    def _item_permitted(item: VaultItem) -> bool:
+        if allowed_folders is None:
+            return True
+        fids = _item_folder_ids(item)
+        if of_folder_id is not None:
+            return int(of_folder_id) in fids
+        return bool(fids & allowed_folders)
+
     out: list[dict[str, Any]] = []
     async with get_session() as s:
         if internal_folder_id is not None:
@@ -582,11 +895,18 @@ async def local_items(
                 )
             )
             stmt = _apply_common(stmt)
-            stmt = stmt.order_by(bucket, mo, VaultItem.created_at.desc()).limit(limit + 1).offset(offset)
-            pairs = (await s.execute(stmt)).all()
-            has_more = len(pairs) > limit
-            for item, m_ord in pairs[:limit]:
-                out.append(_overlay(item, m_ord))
+            stmt = stmt.order_by(bucket, mo, VaultItem.created_at.desc())
+            if allowed_folders is None:
+                pairs = (await s.execute(stmt.limit(limit + 1).offset(offset))).all()
+                has_more = len(pairs) > limit
+                for item, m_ord in pairs[:limit]:
+                    out.append(_overlay(item, m_ord))
+            else:
+                pairs = [(it, m_ord) for it, m_ord in (await s.execute(stmt)).all() if _item_permitted(it)]
+                page = pairs[offset : offset + limit + 1]
+                has_more = len(page) > limit
+                for item, m_ord in page[:limit]:
+                    out.append(_overlay(item, m_ord, allowed_folders=allowed_folders))
         elif of_folder_id is not None:
             # An OF folder, served from the mirror. Membership = of_folder_ids
             # (parsed from listStates); manual_order via a LEFT join on
@@ -608,11 +928,18 @@ async def local_items(
                 )
             )
             stmt = _apply_common(stmt)
-            stmt = stmt.order_by(bucket, mo, VaultItem.created_at.desc()).limit(limit + 1).offset(offset)
-            pairs = (await s.execute(stmt)).all()
-            has_more = len(pairs) > limit
-            for item, m_ord in pairs[:limit]:
-                out.append(_overlay(item, m_ord))
+            stmt = stmt.order_by(bucket, mo, VaultItem.created_at.desc())
+            if allowed_folders is None:
+                pairs = (await s.execute(stmt.limit(limit + 1).offset(offset))).all()
+                has_more = len(pairs) > limit
+                for item, m_ord in pairs[:limit]:
+                    out.append(_overlay(item, m_ord))
+            else:
+                pairs = [(it, m_ord) for it, m_ord in (await s.execute(stmt)).all() if _item_permitted(it)]
+                page = pairs[offset : offset + limit + 1]
+                has_more = len(page) > limit
+                for item, m_ord in page[:limit]:
+                    out.append(_overlay(item, m_ord, allowed_folders=allowed_folders))
         else:
             stmt = select(VaultItem).where(
                 VaultItem.account_id == account_id, VaultItem.removed_at.is_(None)
@@ -620,11 +947,18 @@ async def local_items(
             stmt = _apply_common(stmt)
             stmt = stmt.order_by(
                 VaultItem.created_at.asc() if sort == "oldest" else VaultItem.created_at.desc()
-            ).limit(limit + 1).offset(offset)
-            rows = (await s.execute(stmt)).scalars().all()
-            has_more = len(rows) > limit
-            for item in rows[:limit]:
-                out.append(_overlay(item))
+            )
+            if allowed_folders is None:
+                rows = (await s.execute(stmt.limit(limit + 1).offset(offset))).scalars().all()
+                has_more = len(rows) > limit
+                for item in rows[:limit]:
+                    out.append(_overlay(item))
+            else:
+                rows = [it for it in (await s.execute(stmt)).scalars().all() if _item_permitted(it)]
+                page = rows[offset : offset + limit + 1]
+                has_more = len(page) > limit
+                for item in page[:limit]:
+                    out.append(_overlay(item, allowed_folders=allowed_folders))
     return {"list": out, "hasMore": has_more, "source": "mirror"}
 
 
@@ -649,6 +983,7 @@ async def list_of_folders_from_mirror(account_id: str = Query(...)) -> dict[str,
     """OF folders derived from the mirror's per-item listStates — accurate
     counts (incl. folders the live vault/lists endpoint drops) with no OF call."""
     assert_account_owned(account_id)
+    allowed_folders = await allowed_folder_ids_for_chatter(account_id)
     kind_key = {
         "photo": "photosCount", "video": "videosCount",
         "gif": "gifsCount", "audio": "audiosCount",
@@ -671,6 +1006,12 @@ async def list_of_folders_from_mirror(account_id: str = Query(...)) -> dict[str,
             fid = ls.get("id")
             if fid is None:
                 continue
+            if allowed_folders is not None:
+                try:
+                    if int(fid) not in allowed_folders:
+                        continue
+                except (TypeError, ValueError):
+                    continue
             f = folders.get(fid)
             if f is None:
                 f = folders[fid] = {
@@ -700,6 +1041,8 @@ async def list_of_folders_from_mirror(account_id: str = Query(...)) -> dict[str,
 async def list_folders(account_id: str = Query(...)) -> dict[str, Any]:
     """Internal folders + their media counts."""
     assert_account_owned(account_id)
+    if await allowed_folder_ids_for_chatter(account_id) is not None:
+        return {"account_id": account_id, "folders": []}
     async with get_session() as s:
         folders = (
             await s.execute(

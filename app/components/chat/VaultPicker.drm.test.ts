@@ -1,3 +1,4 @@
+// @vitest-environment node
 // Source-resolution rules for vault videos, locked against the real OF
 // shapes captured from one account's vault (account ACCOUNT_ID, 2026-06-04):
 //   • Old uploads ship a progressive mp4 under videoSources/files.full.
@@ -13,7 +14,7 @@ import type { VaultMedia } from "@/lib/relay";
 import { progressiveVideoSrc, videoPosterFrames, isDrmVideo, isDrmOnlyVideo, evenFrameIndex } from "./VaultPicker";
 
 const drmVideo: VaultMedia = {
-  id: 4340233385,
+  id: 4000000000,
   type: "video",
   duration: 14,
   videoSources: { "720": null, "240": null },
@@ -41,7 +42,7 @@ const progressiveVideo: VaultMedia = {
 };
 
 const photo: VaultMedia = {
-  id: 4489341126,
+  id: 4000000000,
   type: "photo",
   files: { full: { url: "https://cdn2.onlyfans.com/.../1852x746.jpg" } },
 };

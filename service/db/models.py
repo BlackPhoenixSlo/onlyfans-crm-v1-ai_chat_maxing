@@ -27,6 +27,7 @@ flavors against the same `metadata` so Alembic sees the whole schema.
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
+from uuid import uuid4
 
 from sqlalchemy import (
     BigInteger,
@@ -35,6 +36,7 @@ from sqlalchemy import (
     case,
     Date,
     DateTime,
+    false as sa_false,
     Float,
     ForeignKey,
     ForeignKeyConstraint,
@@ -48,7 +50,7 @@ from sqlalchemy import (
     text,
     type_coerce,
 )
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, validates
 
 
 # Shared metadata + base. Naming convention so Alembic-generated
@@ -584,6 +586,37 @@ class Message(Base):
         # account, no fan filter) — see 18_stats_per_fan_csv.md §SQL impact
         # and migration 0017_phase_g_messages_dir_index.
         Index("ix_messages_dir_created", "account_id", "direction", "created_at"),
+        # Keyset-ordered newest-first scans for GET /admin/paid-messages
+        # (All-Messages across all/single accounts, Paid-Messages, and
+        # collapsed mass summaries) without full-account scans or temp B-trees.
+        # The literal `message_id > 0` keeps these two invisible to every query
+        # that does not spell it out (service/messages.py KEYSET_HINT): without it
+        # SQLite picks them for per-fan reads and walks the whole account.
+        Index(
+            "ix_messages_acct_created_msg",
+            "account_id",
+            "created_at",
+            "message_id",
+            sqlite_where=text("message_id > 0"),
+            postgresql_where=text("message_id > 0"),
+        ),
+        Index(
+            "ix_messages_paid_created_msg",
+            "account_id",
+            "direction",
+            "created_at",
+            "message_id",
+            sqlite_where=text("price_cents > 0 AND message_id > 0"),
+            postgresql_where=text("price_cents > 0 AND message_id > 0"),
+        ),
+        Index(
+            "ix_messages_mass_created",
+            "created_at",
+            "account_id",
+            "mass_run_id",
+            sqlite_where=text("mass_run_id IS NOT NULL"),
+            postgresql_where=text("mass_run_id IS NOT NULL"),
+        ),
         # Partial index — only the rows with active temp_ids participate
         # in the reconcile lookup. Tiny on most DBs because rare.
         Index(
@@ -743,7 +776,7 @@ class Transaction(Base):
     # Phase F (0013_phase_f_transaction_ingest): OF payouts/transactions
     # ledger fields. `source` distinguishes WS-pump rows (provider_id
     # NULL) from ingest-written rows (provider_id set). `status` is a
-    # soft string — stats filter `WHERE status='cleared'` is the contract.
+    # soft string — stats count revenue as `status IN ('cleared','pending')`.
     provider_transaction_id: Mapped[str | None] = mapped_column(String(64))
     status: Mapped[str] = mapped_column(
         String(24), nullable=False, server_default=text("'cleared'")
@@ -787,9 +820,24 @@ class Transaction(Base):
             postgresql_where=text("provider_transaction_id IS NOT NULL"),
         ),
         # Leading column is `status` (not account_id) because the pending_q
-        # in /admin/stats/per-model filters status != 'cleared' WITHOUT an
-        # account_id equality (cross-account aggregate).
+        # in /admin/stats/per-model filters status == 'pending', often WITHOUT
+        # an account_id equality (cross-account aggregate).
         Index("ix_tx_status_occurred", "status", "occurred_at"),
+        # Partial covering index for /admin/top-tippers and /admin/tips-list:
+        # indexes only tip rows (~15% of ledger) so leaderboard + tip feeds
+        # avoid scanning PPV/subscription/rebill transactions and table lookups.
+        Index(
+            "ix_tx_tips_status_occurred",
+            "status",
+            "occurred_at",
+            "account_id",
+            "fan_id",
+            "amount_cents",
+            "message_id",
+            "kind",
+            sqlite_where=text("kind IN ('tip', 'tip_post', 'tip_stream')"),
+            postgresql_where=text("kind IN ('tip', 'tip_post', 'tip_stream')"),
+        ),
         # Covering index for revenue / per-model rollups scoped by status + date.
         # Leading on (status, occurred_at) and omitting fan_id keeps per-fan
         # lookups (gen_info recent-spend, single-fan money checks) on
@@ -803,6 +851,20 @@ class Transaction(Base):
             "kind",
             "amount_cents",
             "net_cents",
+        ),
+        # Covering index for Smart List scoped ledger aggregations per account.
+        # Partial on literal status IN ('cleared', 'pending') so parameterized
+        # single-fan/stats queries (`status = ?`) keep their existing index plans.
+        Index(
+            "ix_tx_acct_occ_stats",
+            "account_id",
+            "occurred_at",
+            "status",
+            "kind",
+            "fan_id",
+            "amount_cents",
+            sqlite_where=text("fan_id IS NOT NULL AND status IN ('cleared', 'pending')"),
+            postgresql_where=text("fan_id IS NOT NULL AND status IN ('cleared', 'pending')"),
         ),
         # Phase F (0014): cross-writer dedup target. WS pump and the
         # Phase F PPV writer race for the same (account, fan, message_id)
@@ -1266,9 +1328,11 @@ class List(Base):
                             members), attached to enforce-mode broadcasts via
                             `excludedLists`. Membership lives OF-side; the row
                             pins the stable id + fence health in sync_meta_json.
-       auto_exclude       — which of the account's two Auto_Exclude OF lists the
-                            last broadcast used (name + of_list_id); the next one
-                            refills the other. Membership lives OF-side."""
+       auto_exclude       — one per Auto_Exclude OF list WE created (of_list_id,
+                            never matched by name); sync_meta_json
+                            {"leased_until"} holds it for the broadcast that
+                            uses it, synced_at = last refill. Membership lives
+                            OF-side."""
     __tablename__ = "lists"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -1691,6 +1755,12 @@ class AccountAiConfig(Base):
     # The handle to tag, stored without the '@' (media_cotag folds it the way OF
     # stores usernames). NULL → OF_COTAG_USERNAME → the built-in 'jakabasej'.
     cotag_username: Mapped[str | None] = mapped_column(String)
+    # NULL preserves legacy routing; 'split' | 'script' | 'draining' | 'off'.
+    reply_owner: Mapped[str | None] = mapped_column(String)
+    reply_epoch: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    script_chatter_config_json: Mapped[str | None] = mapped_column(Text)
     updated_at: Mapped[datetime] = _ts_now()
 
 
@@ -1891,20 +1961,27 @@ class CatalogScript(Base):
     theme: Mapped[str | None] = mapped_column(Text)
     # draft → not offered; enabled → ai_chatter may sell it; disabled → retired.
     status: Mapped[str] = mapped_column(String, nullable=False, default="draft")
+    series_key: Mapped[str | None] = mapped_column(String)
+    version: Mapped[int | None] = mapped_column(Integer)
+    plan_json: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = _ts_now()
     updated_at: Mapped[datetime] = _ts_now()
 
     __table_args__ = (
         Index("ix_catalog_scripts_account", "account_id", "name", unique=True),
+        Index(
+            "ix_catalog_scripts_series_version",
+            "account_id", "series_key", "version",
+            unique=True,
+        ),
     )
 
 
 class CatalogItem(Base):
     """One sellable unit: a video, an image, or an image set (N media sold as one
-    bundle). SINGLES (`script_id IS NULL`) are the whole catalog since the
-    2026-08-19 script-ladder removal; rows with `script_id` set are legacy data
-    — never offered again, kept because their open offers must still deliver
-    and deleting them cascades into content_offers.
+    bundle). Legacy `ai_chatter` reads ONLY SINGLES (`script_id IS NULL`, enforced
+    via `CATALOG_IS_SINGLE`); `script_chatter` writes and reads chaptered revision
+    items scoped to immutable `CatalogScript` rows (`script_id IS NOT NULL`).
 
     `description_for_ai` is the contract: what the fan actually SEES, 1-2
     sentences, present tense. The LLM may only tease/claim what's written here —
@@ -1915,9 +1992,8 @@ class CatalogItem(Base):
     account_id: Mapped[str] = mapped_column(
         String, ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False
     )
-    # LEGACY pair (retired 2026-08-19 with the script ladders): both default
-    # NULL, nothing writes anything else, and `position` has no reader. Kept
-    # for the legacy script rows; see CATALOG_IS_SINGLE below.
+    # NULL for ai_chatter singles (CATALOG_IS_SINGLE); set for script_chatter
+    # chaptered revisions and pre-2026-08-19 legacy script rows.
     script_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("catalog_scripts.id", ondelete="CASCADE")
     )
@@ -1960,9 +2036,9 @@ CATALOG_IS_SINGLE = CatalogItem.script_id.is_(None)
 
 
 class CatalogProgress(Base):
-    """LEGACY (retired 2026-08-19 with the script ladders): per-(account, fan,
-    script) position pin. Nothing writes or reads these rows anymore; the table
-    stays mapped because prod rows exist."""
+    """Per-(account, fan, script) monotonic step checkpoint. Written by
+    `script_chatter` to preserve chaptered progress across >4h session resets
+    and immutable script revisions (never used by legacy `ai_chatter` singles)."""
     __tablename__ = "catalog_progress"
 
     account_id: Mapped[str] = mapped_column(String, primary_key=True)
@@ -2006,6 +2082,8 @@ class ContentOffer(Base):
     resolved_by: Mapped[str | None] = mapped_column(String)  # tip|ppv_ledger|ppv_fastpath|manual
     tips_accum_cents: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     delivery_message_id: Mapped[int | None] = mapped_column(BigInteger)
+    # Immutable issuing engine ('ai_chatter' | 'script_chatter'); NULL = legacy ai_chatter.
+    issuer_kind: Mapped[str | None] = mapped_column(String)
     offered_at: Mapped[datetime] = _ts_now()
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime)
     updated_at: Mapped[datetime] = _ts_now()
@@ -2138,6 +2216,7 @@ class FanLease(Base):
     account_id: Mapped[str] = mapped_column(String, primary_key=True)
     fan_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     automation_kind: Mapped[str] = mapped_column(String, nullable=False)
+    holder_token: Mapped[str | None] = mapped_column(String)
     leased_until: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     acquired_at: Mapped[datetime] = _ts_now()
 
@@ -3166,27 +3245,91 @@ class TranslationCache(Base):
 # existing table is touched. See GAP_FEATURES_SPEC.md.
 
 class SmartList(Base):
-    """A saved dynamic fan segment. `rules_json` is a small DSL over per-fan
-    facts (lifetime_spend / recent_spend(days) / last_active_days / status /
-    tag) resolved by smart_lists_api.resolve() into a fan-id set. Consumed as a
-    named audience in the mass composer (include/exclude). Internal — never
-    round-tripped to OnlyFans."""
+    """A saved dynamic fan segment. `rules_json` is a 26-field DSL resolved by
+    smart_list_service into a fan-id set. Optional background sync mirrors an
+    active list to a managed OnlyFans custom list (`of_list_id`). `uid` gives
+    every row a globally unique identity that survives SQLite primary-key reuse
+    on upgraded v1 databases."""
     __tablename__ = "smart_lists"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    uid: Mapped[str | None] = mapped_column(String(36), default=lambda: str(uuid4()))
     account_id: Mapped[str] = mapped_column(
         String, ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False
     )
     name: Mapped[str] = mapped_column(String, nullable=False)
-    # JSON: {"match": "all"|"any", "rules": [{"field","op","value"}, ...]}
     rules_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
     created_at: Mapped[datetime] = _ts_now()
     updated_at: Mapped[datetime] = _ts_now()
+    of_list_id: Mapped[int | None] = mapped_column(BigInteger)
+    of_list_name: Mapped[str | None] = mapped_column(String)
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=sa_false(), default=False
+    )
+    sync_state: Mapped[str | None] = mapped_column(String)
+    sync_error: Mapped[str | None] = mapped_column(Text)
+    synced_at: Mapped[datetime | None] = mapped_column(DateTime)
+    member_count: Mapped[int | None] = mapped_column(Integer)
+
+    @validates("uid")
+    def _validate_uid(self, _key: str, value: str | None) -> str:
+        if value is None:
+            return str(uuid4())
+        s = str(value).strip()
+        if not s:
+            raise ValueError("smart_lists.uid cannot be blank")
+        return s
 
     __table_args__ = (
         Index("ix_smart_lists_account", "account_id"),
+        Index("ix_smart_lists_account_active", "account_id", "is_active"),
+        Index(
+            "uq_smart_lists_uid",
+            "uid",
+            unique=True,
+            sqlite_where=text("uid IS NOT NULL"),
+            postgresql_where=text("uid IS NOT NULL"),
+        ),
         UniqueConstraint("account_id", "name", name="uq_smart_lists_account_name"),
+        {"sqlite_autoincrement": True},
     )
+
+
+class SubscriberSnapshot(Base):
+    """Per-fan active/expired subscriber facts refreshed by subscriber_roster."""
+    __tablename__ = "subscriber_snapshot"
+
+    account_id: Mapped[str] = mapped_column(
+        String, ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True
+    )
+    fan_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    subscribe_at: Mapped[datetime | None] = mapped_column(DateTime)
+    expired_at: Mapped[datetime | None] = mapped_column(DateTime)
+    renew_on: Mapped[bool | None] = mapped_column(Boolean)
+    seen_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    resubscribed_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+    __table_args__ = (
+        Index(
+            "ix_sub_snap_account_sub_at",
+            "account_id",
+            "subscribe_at",
+            "fan_id",
+            sqlite_where=text("subscribe_at IS NOT NULL"),
+            postgresql_where=text("subscribe_at IS NOT NULL"),
+        ),
+        Index("ix_sub_snap_account_seen", "account_id", "seen_at", "fan_id"),
+    )
+
+
+class SubscriberCrawl(Base):
+    """Timestamp of the last complete subscriber roster crawl per account."""
+    __tablename__ = "subscriber_crawl"
+
+    account_id: Mapped[str] = mapped_column(
+        String, ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True
+    )
+    crawled_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
 
 
 class TrialLinkMirror(Base):
@@ -3296,6 +3439,150 @@ class PromoCampaign(Base):
 
     __table_args__ = (
         Index("ix_promo_campaigns_account", "account_id", "of_promo_id"),
+    )
+
+
+class ReplyOwnerAssignment(Base):
+    """Sticky per-fan experiment assignment for reply_owner='split'."""
+    __tablename__ = "reply_owner_assignments"
+
+    experiment_id: Mapped[str] = mapped_column(String, primary_key=True)
+    account_id: Mapped[str] = mapped_column(
+        String, ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True
+    )
+    fan_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    arm: Mapped[str] = mapped_column(String, nullable=False)
+    cohort: Mapped[str | None] = mapped_column(String)
+    assigned_at: Mapped[datetime] = _ts_now()
+
+    __table_args__ = (
+        Index("ix_reply_owner_assign_acct_fan", "account_id", "fan_id"),
+    )
+
+
+class ScriptFanState(Base):
+    """Durable per-fan state machine row for script_chatter."""
+    __tablename__ = "script_fan_state"
+
+    account_id: Mapped[str] = mapped_column(
+        String, ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True
+    )
+    fan_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    revision: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    phase: Mapped[str] = mapped_column(
+        String, nullable=False, default="QUALIFY", server_default=text("'QUALIFY'")
+    )
+    active_script_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("catalog_scripts.id", ondelete="SET NULL")
+    )
+    open_offer_id: Mapped[int | None] = mapped_column(Integer)
+    last_in_id: Mapped[int | None] = mapped_column(BigInteger)
+    last_out_id: Mapped[int | None] = mapped_column(BigInteger)
+    last_paid_offer_id: Mapped[int | None] = mapped_column(Integer)
+    last_paid_at: Mapped[datetime | None] = mapped_column(DateTime)
+    last_activity_at: Mapped[datetime | None] = mapped_column(DateTime)
+    session_peak_cents: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    prior_peak_cents: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    budget_cents: Mapped[int | None] = mapped_column(Integer)
+    budget_from: Mapped[datetime | None] = mapped_column(DateTime)
+    budget_until: Mapped[datetime | None] = mapped_column(DateTime)
+    consent_scope: Mapped[str | None] = mapped_column(String)
+    consent_until: Mapped[datetime | None] = mapped_column(DateTime)
+    hold_reason: Mapped[str | None] = mapped_column(String)
+    resume_after: Mapped[datetime | None] = mapped_column(DateTime)
+    state_json: Mapped[str | None] = mapped_column(Text)
+    updated_at: Mapped[datetime] = _ts_now()
+
+    __table_args__ = (
+        Index("ix_script_fan_state_phase", "account_id", "phase"),
+    )
+
+
+class ScriptEffectReservation(Base):
+    """Unique pre-send / cross-lane effect reservation for crash-safe idempotency."""
+    __tablename__ = "script_effect_reservations"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    account_id: Mapped[str] = mapped_column(
+        String, ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False
+    )
+    fan_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    source_event: Mapped[str] = mapped_column(String, nullable=False)
+    action: Mapped[str] = mapped_column(String, nullable=False)
+    part: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    engine: Mapped[str] = mapped_column(String, nullable=False)
+    reply_epoch: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    state_revision: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    item_id: Mapped[int | None] = mapped_column(Integer)
+    media_ids_json: Mapped[str | None] = mapped_column(Text)
+    price_cents: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    status: Mapped[str] = mapped_column(
+        String, nullable=False, default="reserved", server_default=text("'reserved'")
+    )
+    provider_message_id: Mapped[int | None] = mapped_column(BigInteger)
+    meta_json: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = _ts_now()
+    updated_at: Mapped[datetime] = _ts_now()
+
+    __table_args__ = (
+        Index(
+            "uq_script_effect_res",
+            "account_id", "fan_id", "source_event", "action", "part",
+            unique=True,
+        ),
+        Index("ix_script_effect_acct_fan_action", "account_id", "fan_id", "action", "status"),
+    )
+
+
+class ScriptDecisionJournal(Base):
+    """Persistent engine decision audit log (engine, version, action, send, matched tx)."""
+    __tablename__ = "script_decision_journal"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    account_id: Mapped[str] = mapped_column(
+        String, ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False
+    )
+    fan_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    run_id: Mapped[int | None] = mapped_column(Integer)
+    engine: Mapped[str] = mapped_column(String, nullable=False)
+    engine_version: Mapped[str | None] = mapped_column(String)
+    reply_owner: Mapped[str | None] = mapped_column(String)
+    reply_epoch: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    event_type: Mapped[str] = mapped_column(String, nullable=False)
+    source_event_id: Mapped[str | None] = mapped_column(String)
+    phase_before: Mapped[str | None] = mapped_column(String)
+    phase_after: Mapped[str | None] = mapped_column(String)
+    action: Mapped[str] = mapped_column(String, nullable=False)
+    reason: Mapped[str | None] = mapped_column(String)
+    gate_blocked: Mapped[str | None] = mapped_column(String)
+    script_id: Mapped[int | None] = mapped_column(Integer)
+    item_id: Mapped[int | None] = mapped_column(Integer)
+    offer_id: Mapped[int | None] = mapped_column(Integer)
+    sent_message_id: Mapped[int | None] = mapped_column(BigInteger)
+    matched_tx_id: Mapped[int | None] = mapped_column(Integer)
+    price_cents: Mapped[int | None] = mapped_column(Integer)
+    details_json: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = _ts_now()
+
+    __table_args__ = (
+        Index("ix_script_decision_acct_fan", "account_id", "fan_id", "created_at"),
+        Index("ix_script_decision_acct_eng", "account_id", "engine", "created_at"),
     )
 
 

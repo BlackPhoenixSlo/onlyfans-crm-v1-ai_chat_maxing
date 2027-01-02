@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * lib/ofMedia — the browser half of the still-picking rule.
  *

@@ -22,7 +22,7 @@
  * Closes on outside-click + Esc, mirroring ChatActionsMenu.
  */
 
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 
 import { useAccountConfig } from "@/hooks/useAccountConfig";
 import { useAccountLabel } from "@/hooks/useAccounts";
@@ -97,7 +97,7 @@ function todLabel(hour: number): string {
   return "night";
 }
 
-export function ModelInfoButton({ accountId }: Props) {
+export const ModelInfoButton = memo(function ModelInfoButton({ accountId }: Props) {
   const [open, setOpen] = useState(false);
   const [showDay, setShowDay] = useState(false);
   // Latch: once opened we keep the query enabled so the cached config
@@ -267,4 +267,4 @@ export function ModelInfoButton({ accountId }: Props) {
       )}
     </div>
   );
-}
+});

@@ -13,7 +13,9 @@ The SCALE sibling of mass_nudge. The two are deliberately different tools:
 Dedup is the shared cross-automation contact guard
 (`audiences.contact_guard_excludes` — fans we DMed or nudged inside the window
 ∪ fans who messaged us, NudgeState included so mass_nudge / nudge_online
-recipients are skipped too) plus any explicit `excluded_users` ids. OF has NO
+recipients are skipped too ∪ fans another sender holds a lease on) plus
+`audiences.proactive_exclude_ids` (its docstring names the set), the MASSdmEXCLUDE
+list and any explicit `excluded_users` ids. OF has NO
 per-user exclusion field on broadcasts (`excludedUsers` is silently dropped —
 verified live 2026-06-12), so the guard set is mirrored into the per-account
 Auto_Exclude OF list and excluded server-side via `excludedLists` — together
@@ -48,11 +50,12 @@ from audiences import (
     MASSDMEXCLUDE_LIST,
     contact_guard_excludes,
     exclude_list_fan_ids,
+    proactive_exclude_ids,
     resolve_window_hours,
 )
 from automation_registry import register
 from event_transcoder import _parse_iso   # OF's createdAt → naive UTC
-from ._common import bool_knob, load_hard_skip_ids
+from ._common import bool_knob, load_voice_blocks
 from . import mass_nudge   # reuse slot composition + the default pools
 from . import welcome_compose  # _model_hour / _model_weekday / _slot_key
 
@@ -68,7 +71,8 @@ async def _excluded_ids(account_id: str, cfg: dict) -> list[int]:
     """Fan ids to exclude (mirrored into the Auto_Exclude OF list — OF has no
     per-user exclusion field on broadcasts): the shared cross-automation
     contact guard — recent OUTBOUND/nudges ∪ recent INBOUND, each window
-    absent → 8h default, explicit 0 = off — plus explicit `excluded_users`."""
+    absent → 8h default, explicit 0 = off, ∪ live leases — plus
+    `proactive_exclude_ids`, MASSdmEXCLUDE and explicit `excluded_users`."""
     out_h = resolve_window_hours(
         cfg.get("exclude_replied_hours"), _DEFAULT_WINDOW_H)
     in_h = resolve_window_hours(
@@ -76,10 +80,9 @@ async def _excluded_ids(account_id: str, cfg: dict) -> list[int]:
     extra = [int(x) for x in (cfg.get("excluded_users") or [])
              if str(x).lstrip("-").isdigit()]
     excl = await contact_guard_excludes(
-        account_id, outbound_hours=out_h, inbound_hours=in_h, extra_ids=extra)
-    # Durably restricted fans (muted peer-creator / hand-restricted) — mirrored into
-    # the Auto_Exclude OF list with the rest so the broadcast skips them too.
-    excl |= await load_hard_skip_ids(account_id)
+        account_id, outbound_hours=out_h, inbound_hours=in_h, extra_ids=extra,
+        include_leases=True)
+    excl |= await proactive_exclude_ids(account_id, for_of_list=True)
     # MASSDMEXCLUDE members — online_blast is a mass DM broadcast, so it honors
     # the DM opt-out list (its own exclude path bypasses resolve_mass_audience).
     excl |= await exclude_list_fan_ids(account_id, MASSDMEXCLUDE_LIST)
@@ -94,7 +97,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     slot = welcome_compose._slot_key(hour)
     weekday = welcome_compose._model_weekday(off)
 
-    slots = cfg.get("slots") or mass_nudge._DEFAULT_SLOTS
+    slots = mass_nudge._slots_for(cfg, (await load_voice_blocks(account_id)).voice)
     pool = mass_nudge._pick(slots, slot, weekday)
     texts = pool.get("text") or []
     if not texts:
@@ -122,16 +125,46 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 "image_attached": bool(media), "excluded": len(excluded),
                 "excluded_lists": len(excluded_lists)}
 
-    from audiences import broadcast_lock, ensure_exclude_list, stamp_broadcast_touch
+    from audiences import (broadcast_lock, ensure_exclude_list, hold_exclude_lists,
+                           stamp_broadcast_touch)
     import audience_include as _audiences
     client = await asyncio.to_thread(ax._make_client, account_id)
+
+    async def _stamp() -> int:
+        # Feed the cross-automation contact guard: stamp the online fans we just
+        # blasted into NudgeState (the SAME ledger mass_nudge/nudge_online use) so
+        # the next proactive touch skips them. OF resolves "online" server-side and
+        # echoes no ids, so we re-fetch the online snapshot (capped) to know whom we
+        # hit. Default-on; set stamp_recipients=False (or max_stamp) on a 100k-scale
+        # account where the per-fan stamp defeats the point of a list-broadcast.
+        if not cfg.get("stamp_recipients", True):
+            return 0
+        cap = int(cfg.get("max_stamp") or 5000)
+
+        async def _do() -> int:
+            online_now = await mass_nudge._resolve_online_ids(client, cap)
+            excl_set = set(excluded)
+            n = await stamp_broadcast_touch(
+                account_id, [f for f in online_now if f not in excl_set])
+            if len(online_now) >= cap:
+                log.info("online_blast stamp capped account=%s cap=%d — tail "
+                         "not guard-stamped", account_id, cap)
+            return n
+
+        # Stamping is best-effort — never fail a delivered blast over it.
+        ok, n = await ax.retry_post_wire(
+            _do, label=f"online_blast: guard-stamp account={account_id}", logger=log)
+        return n if ok else 0
 
     # Serialize sync+send per account, and mirror the guard set into the
     # Auto_Exclude OF list (OF ignores per-user `excludedUsers` on broadcasts —
     # verified live 2026-06-12). Fail CLOSED: blasting without the guard is the
     # over-send bug itself.
     audience_stats: dict = {}
+    uncertain: dict | None = None
     async with broadcast_lock(account_id):
+        # A configured Auto_Exclude pool list must not be refilled under this blast.
+        await hold_exclude_lists(account_id, excluded_lists)
         # Include-only audience: the blast keeps its original online-fans
         # audience and subtracts the AUTOFENCE list; unhealthy fence in enforce
         # mode HALTS the blast loudly — never an unfenced send.
@@ -158,6 +191,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             if auto_lid is not None and auto_lid not in excluded_lists:
                 excluded_lists = [*excluded_lists, auto_lid]
 
+        ax.mark_run_dispatched()
         try:
             result = await asyncio.to_thread(lambda: client.send_mass_message(
                 text,
@@ -168,31 +202,18 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             ))
         except Exception as e:
             log.warning("online_blast send failed account=%s", account_id, exc_info=True)
-            return {"sent": 0, "skipped": "error", "error": repr(e)[:200], "slot": slot}
+            res = {"status": "error", "sent": 0, "skipped": "error",
+                   "error": repr(e)[:200], "slot": slot}
+            if not ax.is_uncertain_send(e):
+                return res
+            uncertain = {**res, "reason": "send_uncertain"}
 
+    if uncertain is not None:
+        # They may hold it: the next cadence tick must not blast them again.
+        return {**uncertain, "guard_stamped": await _stamp()}
     queue_id = result.get("id") if isinstance(result, dict) else None
-
-    # Feed the cross-automation contact guard: stamp the online fans we just
-    # blasted into NudgeState (the SAME ledger mass_nudge/nudge_online use) so
-    # the next proactive touch skips them. OF resolves "online" server-side and
-    # echoes no ids, so we re-fetch the online snapshot (capped) to know whom we
-    # hit. Default-on; set stamp_recipients=False (or max_stamp) on a 100k-scale
-    # account where the per-fan stamp defeats the point of a list-broadcast.
-    stamped = 0
-    if cfg.get("stamp_recipients", True):
-        cap = int(cfg.get("max_stamp") or 5000)
-        try:
-            online_now = await mass_nudge._resolve_online_ids(client, cap)
-            excl_set = set(excluded)
-            stamped = await stamp_broadcast_touch(
-                account_id, [f for f in online_now if f not in excl_set])
-            if len(online_now) >= cap:
-                log.info("online_blast stamp capped account=%s cap=%d — tail "
-                         "not guard-stamped", account_id, cap)
-        except Exception:
-            # Stamping is best-effort — never fail a delivered blast over it.
-            log.warning("online_blast guard-stamp failed account=%s",
-                        account_id, exc_info=True)
+    post_wire_failed: dict = {}
+    stamped = await _stamp()
 
     # Attribute this broadcast to online_blast in the Mass Messages tab (no
     # per-fan messages rows are written, so this is the only attribution link).
@@ -211,18 +232,31 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
         sent_at=(_parse_iso(result.get("createdAt"))
                  if isinstance(result, dict) else None) or datetime.utcnow(),
         recipients=None,
+        audience_filter={
+            "user_lists": ["fans"],
+            "excluded_user_lists": list(excluded_lists),
+            "online_only": True,
+        },
     )
 
     # Optional auto-unsend: enqueue the A12 unsend job for the broadcast.
     unsend_h = cfg.get("unsend_after_hours")
     unsend_job = None
     if isinstance(unsend_h, (int, float)) and unsend_h > 0 and queue_id:
-        unsend_job = await ax.enqueue_job(
-            account_id, "unsend_messages",
-            payload={"targets": [{"queue_id": int(queue_id)}]},
-            run_at=datetime.utcnow() + timedelta(hours=float(unsend_h)))
+        ok, val = await ax.retry_post_wire(
+            lambda: ax.enqueue_job(
+                account_id, "unsend_messages",
+                payload={"targets": [{"queue_id": int(queue_id)}]},
+                run_at=datetime.utcnow() + timedelta(hours=float(unsend_h))),
+            label=f"online_blast: post-wire unsend enqueue account={account_id} queue_id={queue_id}",
+            logger=log)
+        if ok:
+            unsend_job = val
+        else:
+            post_wire_failed["unsend_failed"] = True
 
     return {
+        "status": "partial" if post_wire_failed else "ok",
         "sent": 1,
         "queue_id": queue_id,
         "slot": slot,
@@ -233,5 +267,6 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
         "excluded_lists": len(excluded_lists),
         "guard_stamped": stamped,
         "unsend_job": unsend_job,
+        **post_wire_failed,
         **audience_stats,
     }

@@ -28,6 +28,7 @@ import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
 } from "react";
 import {
@@ -36,12 +37,14 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 
-import { wipeIdentityStorage } from "@/contexts/UserContext";
+import { chatterPrincipal, useOptionalUser, wipeIdentityStorage } from "@/contexts/UserContext";
+import { tagPersistEpoch } from "@/lib/rqPersistSync";
 
 export interface ChatterOwnerAccountDTO {
   account_id: string;
   nickname: string | null;
   color: string | null;
+  platform?: "onlyfans" | "fansly" | null;
 }
 
 export interface ChatterOwnerDTO {
@@ -62,6 +65,7 @@ export interface ChatterFlatAccountDTO {
   account_id: string;
   nickname: string | null;
   color: string | null;
+  platform?: "onlyfans" | "fansly" | null;
   owner_id: string;
   owner_username: string;
   /** Set while this model's OF session is dead — every automation for it is
@@ -113,11 +117,19 @@ async function postJSON<T>(path: string, body: unknown): Promise<T> {
   return parsed as T;
 }
 
-function wipeNonChatterCaches(queryClient: ReturnType<typeof useQueryClient>) {
+/** Seed the new chatter and drop everything of the previous identity. */
+async function switchToChatter(
+  queryClient: ReturnType<typeof useQueryClient>,
+  dto: ChatterMeDTO,
+) {
+  // A /chatter/me still in flight from before this login would overwrite the seed.
+  await queryClient.cancelQueries({ queryKey: ["chatter", "self"], exact: true });
+  // Seed FIRST so the chatter principal is visible the instant any
+  // observer re-renders, then wipe the rest of the cache. Reversed
+  // order caused the "have to refresh" bug.
+  queryClient.setQueryData(["chatter", "self"], dto);
   // Cancel in-flight queries from the previous identity so their resolved
-  // payloads don't race the clear and re-seed the cache. Chatter family
-  // is freshly seeded by login() right before this call — cancelQueries
-  // doesn't touch synchronous setQueryData, so the seed survives.
+  // payloads don't race the clear and re-seed the cache.
   try {
     queryClient.cancelQueries({
       predicate: (q) => {
@@ -126,10 +138,9 @@ function wipeNonChatterCaches(queryClient: ReturnType<typeof useQueryClient>) {
       },
     });
   } catch { /* ignore */ }
-  // Drop every previous-identity query EXCEPT the `chatter` family. The
-  // order matters: ChatterContext.login() seeds ["chatter", "self"]
-  // BEFORE calling this, and any predicate-based removal that included
-  // the chatter family would briefly null it back out, causing the
+  // Drop every previous-identity query EXCEPT the `chatter` family. Any
+  // predicate-based removal that included the chatter family would briefly
+  // null the seed back out, causing the
   // AuthGate to flash Landing for one render between the seed and the
   // next setQueryData notification. (Symptom: "click login does nothing,
   // refresh works.") Removing only non-chatter queries keeps the
@@ -145,14 +156,7 @@ function wipeNonChatterCaches(queryClient: ReturnType<typeof useQueryClient>) {
   // Wipe identity-bound localStorage + sessionStorage. Shared helper with
   // UserContext so both principals get the same aggressive sweep.
   wipeIdentityStorage();
-  // Defeat the throttled persister: re-remove the RQ snapshot after the
-  // 250ms throttle window so any pending write (triggered by the
-  // removeQueries above) doesn't re-stamp stale data we just wiped.
-  try {
-    setTimeout(() => {
-      try { window.localStorage.removeItem("chatterly-rq-cache"); } catch { /* ignore */ }
-    }, 350);
-  } catch { /* ignore */ }
+  tagPersistEpoch(chatterPrincipal(dto.chatter_id));
 }
 
 export function ChatterProvider({ children }: { children: React.ReactNode }) {
@@ -165,7 +169,9 @@ export function ChatterProvider({ children }: { children: React.ReactNode }) {
         credentials: "same-origin",
         headers: { Accept: "application/json" },
       });
-      if (!r.ok) return null;
+      if (r.status === 401) return null;
+      // A null here signs the chatter out, so an outage must not look like one.
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const body = (await r.json()) as ChatterMeDTO | null;
       return body && body.chatter_id ? body : null;
     },
@@ -193,17 +199,25 @@ export function ChatterProvider({ children }: { children: React.ReactNode }) {
     enabled: !!meQ.data,
   });
 
+  const auth = useOptionalUser();
+  const signedOut = auth?.signedOut ?? false;
+  const confirmChatter = auth?.confirmChatter;
+  useEffect(() => {
+    if (!signedOut || !confirmChatter) return;
+    // Read the cache, not this render: a login may have landed in between, and
+    // a rendered-but-outdated "no chatter" would wipe it.
+    const state = queryClient.getQueryState<ChatterMeDTO | null>(["chatter", "self"]);
+    if (state?.status !== "success" || state.fetchStatus !== "idle") return;
+    confirmChatter(state.data?.chatter_id ?? null);
+  }, [signedOut, confirmChatter, queryClient, meQ.fetchStatus, meQ.dataUpdatedAt]);
+
   const accounts = accountsQ.data ?? [];
   const chatter = meQ.data ?? null;
   const groupedAccounts = chatter?.owners ?? [];
 
   const login = useCallback(async (username: string, password: string) => {
     const dto = await postJSON<ChatterMeDTO>("/chatter/login", { username, password });
-    // Seed FIRST so the chatter principal is visible the instant any
-    // observer re-renders, then wipe the rest of the cache. Reversed
-    // order caused the "have to refresh" bug.
-    queryClient.setQueryData(["chatter", "self"], dto);
-    wipeNonChatterCaches(queryClient);
+    await switchToChatter(queryClient, dto);
     return dto;
   }, [queryClient]);
 
@@ -213,8 +227,7 @@ export function ChatterProvider({ children }: { children: React.ReactNode }) {
       const dto = await postJSON<ChatterMeDTO>(url, {
         username, password, display_name: displayName,
       });
-      queryClient.setQueryData(["chatter", "self"], dto);
-      wipeNonChatterCaches(queryClient);
+      await switchToChatter(queryClient, dto);
       return dto;
     },
     [queryClient],

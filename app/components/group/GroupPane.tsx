@@ -19,24 +19,18 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
-import { deriveNumericOwnerId, readAccountPlatform } from "@/lib/ownerId";
+import { useOwnerUserId } from "@/hooks/useOwnerUserId";
 import { useAccountLabel } from "@/hooks/useAccounts";
 import { useChatMessages } from "@/hooks/useChatMessages";
-import { isSlimOFUser } from "@/hooks/useOFUser";
+import { mergeSlimOFUser } from "@/hooks/useOFUser";
 import { useSendMessage } from "@/hooks/useSendMessage";
 import { describeLoadError, relay, type OFChatItem, type OFMessage, type OFUserMini } from "@/lib/relay";
 import { proxyImage } from "@/lib/mediaUrl";
-import { isValidFanId, type FanId } from "@/lib/fanId";
+import { isValidFanId, sameUserId, type FanId } from "@/lib/fanId";
 import { cn, decodeHtmlEntities, fmtRelTime } from "@/lib/utils";
 import { isPhoneViewport } from "@/lib/isPhone";
 
 const MESSAGE_DISPLAY_CAP = 20;
-
-interface MeResp {
-  id: number;
-  name?: string;
-  username?: string;
-}
 
 interface UserListResp {
   [id: string]: OFUserMini & {
@@ -48,10 +42,13 @@ export function GroupPane({
   accountId,
   fanId,
   onClose,
+  drafts,
 }: {
   accountId: string;
   fanId: FanId;
   onClose: () => void;
+  /** Parent-owned so a draft survives this pane remounting (layout switch). */
+  drafts?: Map<string, string>;
 }) {
   const qc = useQueryClient();
 
@@ -67,17 +64,16 @@ export function GroupPane({
       );
       const u = resp?.[String(fanId)];
       if (!u) return null;
-      const prev = qc.getQueryData<Record<string, unknown>>(["of-user", accountId, fanId]);
-      return {
-        ...(prev && !isSlimOFUser(prev) ? prev : { _slim: true }),
+      const prev = qc.getQueryData<OFUserMini>(["of-user", accountId, fanId]);
+      return mergeSlimOFUser(prev, {
         id: fanId,
         name: u.name,
         username: u.username,
         avatar: u.avatarThumbs?.c50 || u.avatarThumbs?.c144 || u.avatar || null,
-        customNickname: u.customNickname ?? null,
-        displayName: u.displayName ?? null,
-        notice: u.notice ?? null,
-      };
+        customNickname: u.customNickname,
+        displayName: u.displayName,
+        notice: u.notice,
+      });
     },
     enabled: isValidFanId(fanId),
     staleTime: 5 * 60_000,
@@ -85,14 +81,7 @@ export function GroupPane({
   });
 
   const accountLabel = useAccountLabel(accountId);
-  const derivedOwnerId = deriveNumericOwnerId(accountId, readAccountPlatform(qc, accountId));
-  const meQ = useQuery<MeResp>({
-    queryKey: ["of-me", accountId],
-    queryFn: () => relay.get<MeResp>("/api/of/v2/users/me", { accountId }),
-    enabled: derivedOwnerId == null,
-    staleTime: 60 * 60 * 1000,
-    refetchOnWindowFocus: false,
-  });
+  const { ownerUserId: ownerId, me } = useOwnerUserId(accountId);
 
   const handle = useChatMessages({ accountId, fanId, enabled: true });
 
@@ -119,8 +108,8 @@ export function GroupPane({
   const sender = useSendMessage({
     accountId,
     fanId,
-    fromUserId: derivedOwnerId ?? meQ.data?.id,
-    fromUserName: meQ.data?.name ?? meQ.data?.username ?? accountLabel ?? "you",
+    fromUserId: ownerId ?? undefined,
+    fromUserName: me?.name ?? me?.username ?? accountLabel ?? "you",
     hookHandle: handle,
   });
 
@@ -160,7 +149,6 @@ export function GroupPane({
     return all.slice(Math.max(0, all.length - MESSAGE_DISPLAY_CAP));
   }, [handle.data]);
 
-  const ownerId = derivedOwnerId ?? meQ.data?.id ?? null;
 
   const headerName = decodeHtmlEntities(
     userQ.data?.displayName ||
@@ -171,8 +159,14 @@ export function GroupPane({
   );
   const headerAvatar = proxyImage(userQ.data?.avatar ?? null, accountId);
 
-  // Composer state — local, the parent doesn't care.
-  const [text, setText] = useState("");
+  const draftKey = `${accountId}:${fanId}`;
+  const [text, setTextState] = useState(() => drafts?.get(draftKey) ?? "");
+  const setText = (next: string) => {
+    setTextState(next);
+    if (!drafts) return;
+    if (next) drafts.set(draftKey, next);
+    else drafts.delete(draftKey);
+  };
   const [sending, setSending] = useState(false);
   const taRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -329,9 +323,9 @@ function GroupMessageRow({
   ownerId,
 }: {
   msg: OFMessage;
-  ownerId: number | null;
+  ownerId: FanId | null;
 }) {
-  const outgoing = ownerId != null && msg.fromUser?.id === ownerId;
+  const outgoing = sameUserId(msg.fromUser?.id, ownerId);
   const text = stripHtmlPreview(msg.text || "", 600);
   const mediaCount = msg.mediaCount ?? msg.media?.length ?? 0;
   const isLocked = !msg.isFree && (msg.price ?? 0) > 0;

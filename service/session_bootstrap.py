@@ -31,6 +31,7 @@ This module is import-safe; capture_session has the Playwright deps.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 import shlex
@@ -46,6 +47,39 @@ sys.path.insert(0, str(HERE))
 import accounts as account_registry  # noqa: E402
 from of_signer import derive_rules_from_chunk, verify_rules  # noqa: E402
 
+
+def assert_capture_allowed(captured_uid: str, requested_account_id: str | None,
+                           *, proven: bool = False) -> None:
+    """THE gate between "a login was captured" and "it becomes an account here".
+    Every capture mode calls it before writing or activating anything: the
+    captured identity, not the request, decides whose account is overwritten.
+
+    An account somebody holds is theirs, also after it was removed (its rows
+    stay). One nobody holds goes only to a caller who logged in to it here
+    (`proven`): pasted text names any account it likes. Holders are read fresh,
+    because a served login outlives the principal snapshot it started with."""
+    from auth import (_actor_account_ids, allow_anonymous_account_access,
+                      assert_account_owned, get_request_user)
+    from db.repo import account_record
+    from fastapi import HTTPException
+    if requested_account_id and requested_account_id != captured_uid:
+        raise HTTPException(
+            409, f"captured login belongs to account {captured_uid}, not to the "
+                 f"requested account {requested_account_id}; nothing was saved")
+    user = get_request_user()
+    local = _actor_account_ids() is None and allow_anonymous_account_access()
+    if local or (user is not None and user.is_admin):
+        return
+    recorded, holders = account_record(captured_uid)
+    if user is not None and user.id in holders:
+        return
+    if not holders and (proven or not (recorded or account_registry.is_account(captured_uid))):
+        return
+    if user is not None:
+        raise HTTPException(403, "not your account")
+    assert_account_owned(captured_uid)
+
+
 CHUNK_URL_TPL = "https://static2.onlyfans.com/static/prod/f/{rev}/2313.js"
 
 
@@ -59,9 +93,8 @@ def run_incogniton(profile_id: str | None = None, *,
 
     The capture writes a session file into the OF account's per-account
     directory (`sessions/accounts/<user_id>/`) — bucketed by the user_id OF
-    returns. The optional `account_id` arg is used only as a hint for the
-    incogniton profile lookup; the real account_id is always derived from
-    the captured session's `headers.user_id`.
+    returns. The optional `account_id` arg picks the stored incogniton profile
+    and is what the captured `headers.user_id` must match.
 
     - `profile_id`: Incogniton profile UUID. If None, falls back to
       `connect_incogniton.PROFILE_ID` (env INCOGNITON_PROFILE_ID).
@@ -70,7 +103,6 @@ def run_incogniton(profile_id: str | None = None, *,
     - `nickname`: human label for the account; persisted to meta.json.
     - `make_active`: if True, mark this account active after the capture.
     """
-    import os
     if not profile_id and account_id:
         meta = account_registry.get_account(account_id)
         if meta and meta.get("incogniton_profile_id"):
@@ -89,9 +121,11 @@ def run_incogniton(profile_id: str | None = None, *,
     # right per-account dir based on user_id, then persist meta.
     final_path = _adopt_into_account(
         raw_path,
+        account_id=account_id,
         nickname=nickname,
         incogniton_profile_id=profile_id,
         make_active=make_active,
+        proven=False,  # both modes reopen a stored, already logged-in profile
     )
     return final_path
 
@@ -168,9 +202,11 @@ def run_playwright_proxy(proxy_label: str | None = None, *,
 
     final_path = _adopt_into_account(
         raw_path,
+        account_id=account_id,
         nickname=nickname,
         incogniton_profile_id=None,  # this mode bypasses Incogniton entirely
         make_active=make_active,
+        proven=account_id is None,  # with an account_id it reopens that account's profile
     )
     # Auto-bind the proxy to the freshly-captured account. The whole point of
     # this flow is "capture and runtime use the same egress", so leaving the
@@ -188,15 +224,29 @@ def run_playwright_proxy(proxy_label: str | None = None, *,
 
 
 def _adopt_into_account(raw_path: Path, *,
+                        account_id: str | None,
                         nickname: str | None,
                         incogniton_profile_id: str | None,
-                        make_active: bool) -> Path:
+                        make_active: bool,
+                        proven: bool) -> Path:
     """Move a session file (and its chunk) into the per-account dir,
-    update meta.json, and optionally mark the account active."""
+    update meta.json, and optionally mark the account active. `account_id` is
+    the account the caller asked to re-capture (None = whoever logged in);
+    `proven` as in `assert_capture_allowed`."""
     data = json.loads(raw_path.read_text())
     uid = str((data.get("headers") or {}).get("user_id") or "")
     if not uid:
         raise RuntimeError("Captured session is missing headers.user_id — cannot route to account")
+    chunk_name = (data.get("signing") or {}).get("chunk_2313_file")
+    try:
+        assert_capture_allowed(uid, account_id, proven=proven)
+    except Exception:
+        # Live cookies of an account we just refused, and `migrate_legacy`
+        # adopts whatever sits in the flat dir.
+        raw_path.unlink(missing_ok=True)
+        if chunk_name:
+            (SESSIONS_DIR / chunk_name).unlink(missing_ok=True)
+        raise
     adir = account_registry.account_dir(uid)
     adir.mkdir(parents=True, exist_ok=True)
 
@@ -208,7 +258,6 @@ def _adopt_into_account(raw_path: Path, *,
         raw_path.rename(target)
 
     # Move chunk_2313_<ts>.js if present alongside in the legacy dir
-    chunk_name = (data.get("signing") or {}).get("chunk_2313_file")
     if chunk_name:
         src_chunk = SESSIONS_DIR / chunk_name
         if src_chunk.exists():
@@ -341,6 +390,8 @@ def from_curl(curl_text: str, *,
     """
     parsed = parse_curl(curl_text)
     h = parsed["headers"]
+    if h.get("user-id"):
+        assert_capture_allowed(h["user-id"].strip(), account_id)
     required = ("user-id", "x-bc", "x-of-rev", "sign", "time", "user-agent")
     missing = [k for k in required if not h.get(k)]
     if missing:
@@ -472,16 +523,9 @@ def from_curl(curl_text: str, *,
     session_path = adir / f"session_{ts}.json"
     session_path.write_text(json.dumps(dump, indent=2))
     account_registry.record_session(user_id, session_path)
-    # account_id arg is treated as a hint only — the real binding is by user_id
-    # (OF's identity), so pasting a different user's curl never silently
-    # clobbers another account. We just persist nickname / activate if asked.
     account_registry.upsert_account(user_id, nickname=nickname)
     if make_active:
         account_registry.set_active_account_id(user_id)
-    if account_id and account_id != user_id:
-        print(f"[bootstrap] Note: requested account_id={account_id!r} but "
-              f"the pasted curl belongs to user_id={user_id!r} — routed to "
-              f"the correct account.")
     print(f"[bootstrap] Saved {session_path.relative_to(SESSIONS_DIR.parent)}")
     return session_path
 
@@ -541,4 +585,6 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    # The host operator has no request principal for assert_capture_allowed.
+    os.environ["ALLOW_ANONYMOUS_ADMIN"] = "1"
     raise SystemExit(main(sys.argv))

@@ -204,16 +204,20 @@ def plan_jobs(plan: dict[str, Any], *, arc_id: str, start_date: datetime,
                 "payload": _post_job(day, price),
             })
 
+        skip_free_tease = False
         if "feed_free" in kinds:
-            jobs.append({
-                "seq": seq, "weekday": day.get("weekday"), "channel": "feed_free",
-                "kind": "auto_posts", "run_at": _at(_BAND_WALL, "post"),
-                "price_cents": 0, "entry": None,
-                "payload": _post_job(day, 0),
-            })
+            if day.get("media_ids"):
+                jobs.append({
+                    "seq": seq, "weekday": day.get("weekday"), "channel": "feed_free",
+                    "kind": "auto_posts", "run_at": _at(_BAND_WALL, "post"),
+                    "price_cents": 0, "entry": None,
+                    "payload": _post_job(day, 0),
+                })
+            else:
+                skip_free_tease = True
 
         for c in chans:
-            if c.get("kind") != "mass_free":
+            if c.get("kind") != "mass_free" or skip_free_tease:
                 continue
             text = str(c.get("text") or day.get("caption") or "").strip()
             if not text:

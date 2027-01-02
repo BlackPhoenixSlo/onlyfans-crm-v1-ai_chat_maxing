@@ -51,6 +51,7 @@ import logging
 from typing import Any
 
 import vault_ai_brief
+import vault_catalog_seed
 import vault_scripts
 
 log = logging.getLogger("of-relay.vault_ppv_sets")
@@ -75,8 +76,7 @@ PREVIEWS_PER_SET = 3
 # explicit frame in it IS the bundle, given away. Enforced on every set, not
 # just the cheap ones: the $50 full reveal is 14/14 explicit and previewed three
 # explicit images until this existed.
-PREVIEW_MAX_TIER = "suggestive"
-_PREVIEW_TIER_CAP = vault_ai_brief.EXPLICITNESS_LADDER.index(PREVIEW_MAX_TIER)
+PREVIEW_MAX_TIER = vault_catalog_seed._PREVIEW_MAX_TIER
 
 
 class Slot:
@@ -170,20 +170,9 @@ def _closes(item: dict[str, Any]) -> bool:
 
 
 def preview_ok(item: dict[str, Any]) -> bool:
-    """May this piece be handed over FREE as the hook?
-
-    Two independent bars, and a preview has to clear both:
-      * not a payoff piece — that is the product the bundle sells;
-      * at or below `PREVIEW_MAX_TIER` — a preview is free content shown to
-        everyone the PPV reaches, so an explicit frame in it is the bundle given
-        away. The $50 full reveal is 14/14 explicit, so with only the payoff bar
-        it previewed three explicit images for nothing.
-    """
-    s = vault_ai_brief.sellability(item.get("fields") or {})
-    if s["stands_alone"]:
-        return False
-    rung = s["rung"]
-    return rung is not None and rung <= _PREVIEW_TIER_CAP
+    fields = item.get("fields") or {}
+    text = str(item.get("description") or fields.get("description") or "")
+    return vault_catalog_seed.preview_fields_ok(fields, text=text)
 
 
 def _pick_previews(items: list[dict[str, Any]], n: int = PREVIEWS_PER_SET

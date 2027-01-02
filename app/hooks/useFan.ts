@@ -15,6 +15,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { relay, type FanRecord, type FanUpdate, type OFUserMini } from "@/lib/relay";
 import { type FanId } from "@/lib/fanId";
+import { identityGuard } from "@/lib/rqPersistSync";
 
 export function useFan(accountId: string | null, fanId: FanId | null) {
   const qc = useQueryClient();
@@ -36,7 +37,9 @@ export function useFan(accountId: string | null, fanId: FanId | null) {
   const update = useMutation({
     mutationFn: (patch: FanUpdate) =>
       relay.patch<FanRecord>(`/admin/fans/${accountId}/${fanId}`, patch),
-    onSuccess: (next) => {
+    onMutate: identityGuard,
+    onSuccess: (next, _patch, sameLogin) => {
+      if (!sameLogin()) return;
       qc.setQueryData(queryKey, next);
       // Also push the new nickname into the per-fan profile cache that
       // ChatList rows + group panes observe. Without this, editing the

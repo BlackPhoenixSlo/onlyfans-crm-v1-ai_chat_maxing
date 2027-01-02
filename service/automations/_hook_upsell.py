@@ -68,6 +68,13 @@ SECOND = (14, 20)
 #: keeps chatting inside MAX_AGE_DAYS (owner, 2026-12-27: no stop after W2).
 REPEAT_EVERY = 13
 
+
+def counts_toward_fan_cap(w: int) -> bool:
+    """W0-W2 are extra offers outside his per-fan daily ask cap (R2-a). The repeating
+    windows are not: every ask and hook box he got today counts, so a chatty buyer
+    stays bounded by MAX_ASKS_PER_FAN_PER_DAY."""
+    return w >= 3
+
 #: Sets in one theme (`hook_upsell_theme_chain`). The purchase that starts the hook is
 #: step 1, so the lane itself sells steps 2 and 3.
 CHAIN_STEPS = 3
@@ -103,7 +110,7 @@ def _parse(raw) -> datetime | None:
 
 
 def cycle(state: dict | None, paid_at: datetime | None, *, slack_s: int = 0,
-          won: dict | None = None) -> dict:
+          won: dict | None = None, buy: int | None = None) -> dict:
     """The slot for the CURRENT purchase — the caller's state, or a fresh one.
 
     A new unlock starts a new cycle: one send per window means the budget is
@@ -121,15 +128,29 @@ def cycle(state: dict | None, paid_at: datetime | None, *, slack_s: int = 0,
 
     `won` is the themed `sent` entry he has unlocked: it carries its theme into the
     next cycle and never decides whether there is one.
+
+    `buy`: the message he unlocked. When both sides have one it alone says whether
+    this is the same purchase; the clock decides only when one is missing.
     """
     if paid_at is None:
         return {}
+    had = (state or {}).get("buy")
+    if had is not None and buy is not None:
+        if int(had) == int(buy):
+            return dict(state or {})
+        return _fresh(paid_at, won, buy)
     have = _parse((state or {}).get("anchor"))
     if have is not None and have.replace(microsecond=0) == paid_at.replace(microsecond=0):
         return dict(state or {})
     if have is not None and abs((paid_at - have).total_seconds()) <= slack_s:
         return dict(state or {})
+    return _fresh(paid_at, won, buy)
+
+
+def _fresh(paid_at: datetime, won: dict | None, buy: int | None) -> dict:
     fresh = {"anchor": paid_at.isoformat()}
+    if buy is not None:
+        fresh["buy"] = int(buy)
     if won:
         fresh["chain"] = {"theme": won["theme"], "step": int(won["step"]),
                           "px": int(won.get("px") or 0)}

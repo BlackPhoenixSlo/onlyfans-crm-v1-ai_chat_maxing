@@ -1,5 +1,7 @@
 "use client";
 
+import { installPerfReporter } from "./perfReporter";
+
 /**
  * perfLog — lightweight client-side timing log for UX-critical user flows.
  *
@@ -42,6 +44,8 @@
  *
  * No background polling, no network egress — pure client-local.
  */
+
+import { boundedMapSet } from "./boundedMap";
 
 export type PerfPhase = "requested" | "delivered" | "painted" | "later" | "error" | "open";
 
@@ -169,8 +173,8 @@ function emit(evt: PerfEvent): void {
 
   const first = firstSeenByOp.get(evt.opId);
   const last = lastSeenByOp.get(evt.opId);
-  if (first == null) firstSeenByOp.set(evt.opId, evt.ts);
-  lastSeenByOp.set(evt.opId, evt.ts);
+  if (first == null) boundedMapSet(firstSeenByOp, evt.opId, evt.ts, BUFFER_MAX);
+  boundedMapSet(lastSeenByOp, evt.opId, evt.ts, BUFFER_MAX);
 
   const totalMs = first != null ? evt.ts - first : 0;
   const stepMs = last != null ? evt.ts - last : 0;
@@ -315,7 +319,7 @@ export function perfTabContext(): PerfTabContext {
  *  drag perfLog in. The actual work happens at module-evaluation time;
  *  this function exists so the tree-shaker doesn't drop the import. */
 export function perfBoot(): void {
-  /* intentionally empty — module load is the side-effect */
+  installPerfReporter();
 }
 
 // ── Server-side ingest ───────────────────────────────────────────────
@@ -346,6 +350,44 @@ let ingestDisabled =
   typeof window !== "undefined" &&
   Boolean((window as Window & { __perfLogNoIngest?: boolean }).__perfLogNoIngest);
 
+// Note: `accountId`/`account_id` are deliberately NOT stripped client-side so
+// multi-account owners still attribute events on `/admin/perflog/ingest` (the
+// server validates ownership via `_app_error_account` and strips them from
+// stored `meta_json`).
+const INGEST_STRIP_KEYS = new Set([
+  "fanid", "fan_id", "username", "fanname",
+  "fan_name", "creatorname", "creator_name", "query", "firsttileid",
+  "first_tile_id", "fan_username", "creator_username", "before_id", "beforeid",
+]);
+
+export function sanitizeRoutePath(raw: string): string {
+  const path = raw.split(/[?#]/, 1)[0] || "/";
+  if (/^\/chat\/[^/]+\/u\/[^/]+(?:\/.*)?$/.test(path)) return "/chat/:account/u/:user";
+  if (/^\/chat\/[^/]+\/[^/]+(?:\/.*)?$/.test(path)) return "/chat/:account/:fan";
+  return path.replace(/(?<=\/)(\d{3,}|[0-9a-fA-F]{8}-[0-9a-fA-F-]{27})(?=\/|$)/g, ":id").slice(0, 256);
+}
+
+function sanitizeReferrer(raw: string): string | null {
+  if (!raw) return null;
+  try {
+    const u = new URL(raw, window.location.origin);
+    if (u.origin === window.location.origin) return sanitizeRoutePath(u.pathname);
+    return u.origin;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeMetaForIngest(meta?: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (!meta) return undefined;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(meta)) {
+    if (INGEST_STRIP_KEYS.has(k.toLowerCase())) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
 function buildIngestBody(events: PerfEvent[]): string {
   return JSON.stringify({
     tabId: TAB_CTX.tabId,
@@ -356,7 +398,7 @@ function buildIngestBody(events: PerfEvent[]): string {
       phase: e.phase,
       ts: e.ts,
       tabId: e.tabId ?? TAB_CTX.tabId,
-      meta: e.meta,
+      meta: sanitizeMetaForIngest(e.meta),
     })),
   });
 }
@@ -483,8 +525,8 @@ if (typeof window !== "undefined" && TAB_CTX.tabId !== "ssr") {
       tabId: TAB_CTX.tabId,
       parentTabId: TAB_CTX.parentTabId,
       isRootTab: TAB_CTX.isRootTab,
-      route: window.location.pathname + window.location.search,
-      referrer: document.referrer || null,
+      route: sanitizeRoutePath(window.location.pathname),
+      referrer: sanitizeReferrer(document.referrer),
       ...navMeta,
     },
   });

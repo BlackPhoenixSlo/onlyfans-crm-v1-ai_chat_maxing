@@ -111,12 +111,10 @@ export default function NudgeOnlineTab() {
    *  take both Save controls away from an operator three screens into an edit,
    *  with nothing on screen to explain it, until a later poll happened to
    *  succeed. `data` is undefined only before the first list arrives, which is
-   *  exactly the window that is dangerous. `isPlaceholderData` is the account-
-   *  switch case: the query keeps the PREVIOUS account's rules while the new
-   *  ones load, and saving against those would edit another account's rule. */
+   *  exactly the window that is dangerous. */
   const canSave =
     !!accountId && !cfgQ.isLoading && !!cfgQ.data
-    && rulesQ.data !== undefined && !rulesQ.isPlaceholderData;
+    && rulesQ.data !== undefined;
   const saveDisabled = busy || !canSave;
   /** …and THE label, hoisted for the same reason the gate is: it is a statement
    *  about which branch save() will take, and the two controls must not answer

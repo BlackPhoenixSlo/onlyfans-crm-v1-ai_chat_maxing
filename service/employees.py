@@ -35,7 +35,7 @@ from sqlalchemy import delete, desc, func, select
 
 from db.engine import get_session
 from db.models import Action, Employee, EmployeeAccountAccess, UserAccount
-from auth import get_request_user
+from auth import _actor_account_ids, allow_anonymous_account_access, get_request_user
 
 log = logging.getLogger("of-relay.employees")
 
@@ -107,16 +107,23 @@ async def list_employees(include_disabled: bool = Query(True)) -> dict[str, Any]
     chatter"). Callers like the orphan-tip assign dropdown still want
     them visible so they can attribute revenue to a chatter.
 
-    Unauthed requests (no session cookie) see the full roster (back-compat
-    for internal scripts) but never the system Automation sentinel.
+    A chatter-only session sees the rosters of its linked owners. Unauthed
+    requests (no session cookie) see the full roster (back-compat for
+    internal scripts) but never the system Automation sentinel.
     """
     user = get_request_user()
+    chatter = None
+    if user is None:
+        from chatters import get_request_chatter
+        chatter = get_request_chatter()
     async with get_session() as s:
         stmt = select(Employee).order_by(Employee.created_at)
         if not include_disabled:
             stmt = stmt.where(Employee.is_active == True)  # noqa: E712
         if user is not None and not user.is_admin:
             stmt = stmt.where(Employee.user_id == user.id)
+        elif chatter is not None:
+            stmt = stmt.where(Employee.user_id.in_(list(chatter.owner_user_ids)))
         else:
             # Admin (master) OR unauthed: every owner's roster, minus the
             # system Automation sentinel (user_id IS NULL).
@@ -619,8 +626,9 @@ async def _resolve_outbound_employee_id_uncached(
                 display_name=chatter.display_name or chatter.username,
                 color=chatter.color,
             )
-    # Unauthed (internal curl / cron) — caller's Automation fallback wins.
-    if emp_id_raw and emp_id_raw.isdigit():
+    # Unauthed — caller's Automation fallback wins; only the local-mode hatch may
+    # name an employee without a principal to own it.
+    if emp_id_raw and emp_id_raw.isdigit() and allow_anonymous_account_access():
         return int(emp_id_raw)
     return None
 
@@ -800,6 +808,7 @@ _AUDIT_SKIP_PREFIXES = (
     # credential to the actions table, which must NEVER happen. Covers
     # /start, /{id}, /otp, /cancel, /input, /screen under this prefix.
     "/admin/login/remote",
+    "/admin/test-fan",   # sandbox only — must leave no row in the real database
     "/docs",
     "/openapi.json",
     "/ui/", "/app/",     # static UI
@@ -808,17 +817,87 @@ _AUDIT_SKIP_PREFIXES = (
 # `startswith("/")` would silently skip every endpoint. The root path is
 # handled by the static-UI mount which only serves GET anyway.
 
+# Client telemetry: bodies carry share tokens and fan ids, and both routes
+# already keep their own sanitized rows. POST only: clearing errors is an action.
+_AUDIT_SKIP_INGEST = ("/admin/errors", "/admin/perflog/ingest")
 
-# Master-only, and the row lands on whatever account the master had selected,
-# where that account's owner can read it.
-_WEBHOOKS_PATH = "/admin/webhooks"
+
+# Path prefix -> (payload is a secret, row is unscoped). Unscoped: the route is
+# not about the UI switcher's ambient X-Account-Id, so stamping it would show the
+# row to that account's co-owners in GET /admin/audit; the actor still sees it
+# through its employee. One table, so a new route states both answers.
+_AUDIT_RULES: dict[str, tuple[bool, bool]] = {
+    "/admin/webhooks": (True, True),
+    "/admin/webhook-config": (True, False),  # per account
+    "/admin/my-llm-keys": (True, True),
+    "/admin/secrets": (True, True),
+    "/admin/proxies": (True, True),
+    "/admin/session/bootstrap": (True, True),
+    "/admin/session/fansly": (True, True),
+    "/admin/impersonate": (True, True),
+    "/auth": (True, True),
+    "/chatter": (True, True),
+    # Rows written before these two joined _AUDIT_SKIP_INGEST hold raw bodies.
+    "/admin/errors": (True, True),
+    "/admin/perflog": (True, True),
+    "/admin/users": (False, True),
+    "/admin/accounts": (False, True),  # the path names the account, see _audit_account_id
+    "/admin/employees": (False, True),
+    "/admin/chatters": (False, True),
+}
+
+_REDACT_KEY_SUBSTRINGS: tuple[str, ...] = (
+    "password", "passwd", "token", "secret", "api_key", "apikey",
+    "cookie", "authorization", "credential", "private_key", "curl", "proxy",
+)
+
+
+def _audit_rule(path: str) -> tuple[bool, bool]:
+    clean = path.rstrip("/")
+    for prefix, rule in _AUDIT_RULES.items():
+        if clean == prefix or clean.startswith(f"{prefix}/"):
+            return rule
+    return False, False
+
+
+def _is_secret_payload_path(path: str) -> bool:
+    clean = path.rstrip("/")
+    return _audit_rule(path)[0] or (
+        clean.startswith("/admin/users/") and clean.endswith("/llm-keys"))
+
+
+def _audit_account_id(request: Request, path: str) -> str | None:
+    """The account a row is filed under, only if the caller holds it: a claimed
+    id would otherwise plant rows in another tenant's audit log."""
+    if path.startswith("/admin/accounts/"):
+        claimed = _extract_target_id(path)
+    elif _audit_rule(path)[1]:
+        return None
+    else:
+        claimed = request.headers.get("x-account-id") or request.query_params.get("account_id")
+    ids = _actor_account_ids()
+    if ids is None:
+        return claimed if allow_anonymous_account_access() else None
+    return claimed if claimed in ids else None
+
+
+def _redact_obj(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {
+            k: ("***" if any(s in str(k).lower() for s in _REDACT_KEY_SUBSTRINGS) else _redact_obj(v))
+            for k, v in obj.items()
+        }
+    if isinstance(obj, list):
+        return [_redact_obj(v) for v in obj]
+    return obj
 
 
 async def audit_middleware(request: Request, call_next):
     """FastAPI HTTP middleware. Wraps every request so:
       • if method is mutating (POST / PATCH / PUT / DELETE) and the
         response is 2xx, we log a row to `actions`.
-      • employee_id comes from the `X-Employee-Id` header (NULL if absent).
+      • employee_id comes from the `X-Employee-Id` header (NULL if absent or
+        not the caller's), account_id only from accounts the caller holds.
       • payload_json captures a truncated snapshot of the body for replay.
 
     Failure isolation: every step is try/except + log. A bad audit write
@@ -831,6 +910,7 @@ async def audit_middleware(request: Request, call_next):
     should_audit = (
         method in ("POST", "PATCH", "PUT", "DELETE")
         and not any(path.startswith(p) for p in _AUDIT_SKIP_PREFIXES)
+        and not (method == "POST" and path.rstrip("/") in _AUDIT_SKIP_INGEST)
     )
 
     # Reading the body consumes it; we have to re-inject for the handler.
@@ -860,10 +940,7 @@ async def audit_middleware(request: Request, call_next):
 
     if should_audit and 200 <= response.status_code < 300:
         try:
-            account_id = (
-                request.headers.get("x-account-id")
-                or request.query_params.get("account_id")
-            )
+            account_id = _audit_account_id(request, path)
             emp_id = await resolve_outbound_employee_id(request, account_id)
             # Header-less fallback for OF proxy paths only. When no human
             # pressed send (mass-message, scheduled jobs, automation that
@@ -890,7 +967,7 @@ async def audit_middleware(request: Request, call_next):
                 account_id=account_id,
                 action=f"{method} {path}",
                 payload_json=(
-                    None if path.rstrip("/") == _WEBHOOKS_PATH
+                    None if _is_secret_payload_path(path)
                     else binary_payload_snapshot if binary_payload_snapshot is not None
                     else _safe_snapshot(body_bytes)
                 ),
@@ -921,25 +998,15 @@ async def _write_action(
 
 
 def _safe_snapshot(body_bytes: bytes) -> str | None:
-    """Best-effort string snapshot of the request body for the audit log.
-    JSON: pretty-print up to 4 KB. Binary: skip. Empty: NULL."""
     if not body_bytes:
         return None
-    try:
-        text = body_bytes.decode("utf-8", errors="replace")[:4096]
-        # If it looks like JSON, normalize so the audit-log view is readable.
+    if len(body_bytes) <= 262144:
         try:
-            parsed = json.loads(text)
-            # Redact obvious secrets so audit isn't a vector for leaks.
-            if isinstance(parsed, dict):
-                for k in list(parsed.keys()):
-                    if any(s in k.lower() for s in ("password", "token", "secret", "api_key")):
-                        parsed[k] = "***"
-            return json.dumps(parsed)[:4096]
+            parsed = json.loads(body_bytes.decode("utf-8", errors="replace"))
+            return json.dumps(_redact_obj(parsed))[:4096]
         except Exception:
-            return text
-    except Exception:
-        return None
+            pass
+    return json.dumps({"_omitted_bytes": len(body_bytes)})
 
 
 def _extract_target_id(path: str) -> str | None:
@@ -959,19 +1026,27 @@ def _extract_target_id(path: str) -> str | None:
 
 
 def _audit_payload(a: Action) -> Any:
-    """Rows written before webhook bodies were left out still hold the URL."""
     user = get_request_user()
-    if (user is not None and not user.is_admin
-            and a.action.rstrip("/").endswith(f" {_WEBHOOKS_PATH}")):
-        return None
+    if user is not None and not user.is_admin:
+        parts = (a.action or "").split(" ", 1)
+        action_path = parts[1] if len(parts) == 2 else ""
+        if _is_secret_payload_path(action_path):
+            return None
     return _safe_loads(a.payload_json)
+
+
+def load_client_json(raw: str) -> Any:
+    """`json.loads` for stored client JSON that a response must be able to encode:
+    a lone surrogate or NaN parses fine and then fails the whole list route."""
+    text = json.dumps(json.loads(raw), ensure_ascii=False)
+    return json.loads(text.encode("utf-8", "replace"), parse_constant=lambda _c: None)
 
 
 def _safe_loads(s: str | None) -> Any:
     if not s:
         return None
     try:
-        return json.loads(s)
+        return load_client_json(s)
     except Exception:
         return s
 

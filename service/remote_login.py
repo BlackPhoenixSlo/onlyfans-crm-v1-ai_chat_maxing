@@ -37,6 +37,7 @@ capture_session_proxy. The API router degrades gracefully if they're absent.
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import os
@@ -224,6 +225,9 @@ def start_login(*, email: str, password: str, proxy_label: str, proxy_url: str,
     """Begin a served browser login. Returns the created job (one live job per
     email). The password is handed to the worker thread and never stored.
 
+    The worker runs in a copy of the caller's context: the capture gate and the
+    owner link both read the request principal, and a bare thread has none.
+
     `backend` selects where the browser runs ("local" bundled Chromium — the
     default so existing callers are unaffected — or "browserbase" over CDP). The
     drive/persist/screencast path is identical for both; see `_serve`."""
@@ -237,7 +241,8 @@ def start_login(*, email: str, password: str, proxy_label: str, proxy_url: str,
     )
     _register(job, lambda j: j.kind == "login" and j.email == email)
     t = threading.Thread(
-        target=_run_login, args=(job, password, proxy_url, backend),
+        target=contextvars.copy_context().run,
+        args=(_run_login, job, password, proxy_url, backend),
         name=f"remote-login-{job.id[:8]}", daemon=True,
     )
     job._thread = t
@@ -258,7 +263,8 @@ def start_refresh(*, account_id: str, proxy_label: str, proxy_url: str,
     )
     _register(job, lambda j: j.account_id == account_id)
     t = threading.Thread(
-        target=_run_refresh, args=(job, proxy_url),
+        target=contextvars.copy_context().run,
+        args=(_run_refresh, job, proxy_url),
         name=f"remote-refresh-{job.id[:8]}", daemon=True,
     )
     job._thread = t
@@ -696,7 +702,9 @@ def _capture_and_persist(job: RemoteLoginJob, page, context, proxy_url: str) -> 
         raise RuntimeError("extract_rules failed")
 
     final_path = session_bootstrap._adopt_into_account(
-        raw_path, nickname=None, incogniton_profile_id=None, make_active=True,
+        raw_path, account_id=job.account_id, nickname=None,
+        incogniton_profile_id=None, make_active=True,
+        proven=job.kind == "login",  # a refresh reopens the stored profile
     )
     account_id = final_path.parent.name
     job.account_id = account_id

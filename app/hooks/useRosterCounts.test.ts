@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * Roster badge math — the pure core of the optimistic-badge path.
  *

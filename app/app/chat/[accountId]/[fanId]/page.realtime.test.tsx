@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render } from "@testing-library/react";
+import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { Suspense } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
@@ -16,12 +16,22 @@ vi.mock("@/lib/events", () => ({
     }),
     isConnected: () => true,
     onStateChange: () => () => {},
+    onResumeAfterDrop: () => () => {},
   },
 }));
 
-vi.mock("@/components/chat/ChatSurface", () => ({
-  ChatSurface: () => <div data-testid="chat-surface" />,
-}));
+const { messagesFetch } = vi.hoisted(() => ({ messagesFetch: vi.fn() }));
+
+// Stands in for ChatSurface's useChatMessages: the real fetcher on the key.
+vi.mock("@/components/chat/ChatSurface", async () => {
+  const { useQuery } = await vi.importActual<typeof import("@tanstack/react-query")>("@tanstack/react-query");
+  return {
+    ChatSurface: ({ accountId, fanId }: { accountId: string; fanId: number }) => {
+      useQuery({ queryKey: ["messages", accountId, fanId], queryFn: messagesFetch, staleTime: Infinity });
+      return <div data-testid="chat-surface" />;
+    },
+  };
+});
 
 vi.mock("@/hooks/useAccounts", () => ({
   useAccountLabel: () => "Creator Alpha",
@@ -95,6 +105,7 @@ describe("ChatPopoutPage SSE realtime", () => {
               fromUser: { id: 20001, name: "Fan 1-01" },
               toUser: { id: 10001 },
               createdAt: "2026-06-01T10:05:00Z",
+              price: 5, isTip: true, isOpened: false, lockedText: true, giphyId: "g1",
             },
           },
           "api2_chat_message",
@@ -104,6 +115,9 @@ describe("ChatPopoutPage SSE realtime", () => {
 
     const cached = qc.getQueryData<OFMessage[]>(["messages", "10001", 20001]) ?? [];
     expect(cached.some((m) => m.id === 101 && m.text === "<p>Live fan message</p>")).toBe(true);
+    expect(cached.find((m) => m.id === 101)).toMatchObject({
+      price: 5, isTip: true, isOpened: false, lockedText: true, giphyId: "g1",
+    });
   });
 
   it("does not trigger roster-counts refreshOne on a cold-fan SSE event", async () => {
@@ -141,5 +155,36 @@ describe("ChatPopoutPage SSE realtime", () => {
 
     expect(refreshOneMock).not.toHaveBeenCalled();
     expect(patchLocalMock).not.toHaveBeenCalled();
+  });
+
+  it("a purchase refetches the thread through the real fetcher, not the page's observe-only one", async () => {
+    messagesFetch.mockResolvedValue([{ id: 100, text: "<p>Old</p>", isOpened: true } as OFMessage]);
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    qc.setQueryData<OFMessage[]>(["messages", "10001", 20001], [
+      { id: 100, text: "<p>Old</p>", isOpened: false } as OFMessage,
+    ]);
+    const params = Promise.resolve({ accountId: "10001", fanId: "20001" });
+    await act(async () => {
+      render(
+        <QueryClientProvider client={qc}>
+          <Suspense fallback={null}>
+            <ChatPopoutPage params={params} />
+          </Suspense>
+        </QueryClientProvider>,
+      );
+      await params;
+    });
+    expect(messagesFetch).not.toHaveBeenCalled();
+
+    await act(async () => {
+      for (const fn of handlers.get("transaction_recorded") ?? []) {
+        fn({ __account_id: "10001", transaction_recorded: { fan_id: 20001 } }, "transaction_recorded");
+      }
+    });
+
+    await waitFor(() => expect(messagesFetch).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(qc.getQueryState(["messages", "10001", 20001])?.fetchStatus).toBe("idle"));
+    expect(qc.getQueryState(["messages", "10001", 20001])?.error).toBeNull();
+    expect(qc.getQueryData<OFMessage[]>(["messages", "10001", 20001])?.[0]?.isOpened).toBe(true);
   });
 });

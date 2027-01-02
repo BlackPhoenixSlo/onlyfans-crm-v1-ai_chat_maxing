@@ -133,4 +133,51 @@ describe("PremadeForm return-payload mode", () => {
     expect(onComposePayload).not.toHaveBeenCalled();
     expect(postSpy).not.toHaveBeenCalled();
   });
+
+  it("re-compose keeps each row's own unshown fields and the rule's dry_run", () => {
+    const onComposePayload = vi.fn();
+    const row = (n: number) => ({ text: `m${n}`, user_lists: ["fans"], excluded_users: [n], list_ids: [n * 10] });
+    renderWithProviders(
+      <PremadeForm kind="mass_premade" forcedAccountId="acct1" onComposePayload={onComposePayload}
+        initialPayload={{ dry_run: true, messages: [row(1), row(2), row(3)] }} />,
+    );
+    fireEvent.click(screen.getAllByRole("button", { name: "remove" })[0]);
+    fireEvent.click(screen.getByRole("button", { name: /add another message/i }));
+    fireEvent.change(screen.getAllByPlaceholderText(/broadcast text/i)[2], { target: { value: "new" } });
+    fireEvent.change(screen.getByDisplayValue("m2"), { target: { value: "edited" } });
+    expect(screen.getAllByText(/Kept from the rule's JSON: excluded_users, list_ids/)).toHaveLength(2);
+    fireEvent.click(screen.getByRole("button", { name: /use in rule/i }));
+    const payload = onComposePayload.mock.calls[0][0];
+    expect(payload).toMatchObject({ dry_run: true, messages: [{ ...row(2), text: "edited" }, row(3), { text: "new" }] });
+    expect(payload.messages[2]).not.toHaveProperty("excluded_users");
+    expect(payload.messages[2]).not.toHaveProperty("list_ids");
+  });
+
+  it("keeps a saved preview only while its media is still in the row", () => {
+    const onComposePayload = vi.fn();
+    const row = { text: "x", price: 5, previews: [1] };
+    renderWithProviders(
+      <PremadeForm kind="mass_premade" forcedAccountId="acct1" onComposePayload={onComposePayload}
+        initialPayload={{ messages: [{ ...row, media_files: [1, 2] }, { ...row, media_files: [2] }, { ...row, media_folder_id: 7 }] }} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /use in rule/i }));
+    const { messages } = onComposePayload.mock.calls[0][0];
+    expect(messages[0].previews).toEqual([1]);
+    expect(messages[1]).not.toHaveProperty("previews");
+    expect(messages[2].previews).toEqual([1]);
+  });
+
+  it("what the form shows wins over the saved item", () => {
+    const onComposePayload = vi.fn();
+    renderWithProviders(
+      <PremadeForm kind="auto_posts" forcedAccountId="acct1" onComposePayload={onComposePayload}
+        initialPayload={{ dry_run: true, resend_count: 2, resend_after_hours: 5,
+          posts: [{ text: "x", price: 5, giphy_id: "g" }] }} />,
+    );
+    for (const shown of ["5", "2"]) {
+      fireEvent.change(screen.getAllByDisplayValue(shown)[0], { target: { value: "" } });
+    }
+    fireEvent.click(screen.getByRole("button", { name: /use in rule/i }));
+    expect(onComposePayload).toHaveBeenCalledWith({ dry_run: true, posts: [{ text: "x", giphy_id: "g" }] });
+  });
 });

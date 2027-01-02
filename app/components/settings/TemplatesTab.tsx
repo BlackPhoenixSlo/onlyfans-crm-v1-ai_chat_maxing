@@ -38,26 +38,9 @@ import {
   useToggleReplyOnSubscribe,
   useUpsertWelcome,
 } from "@/hooks/useTemplates";
-import { RelayError, type OFMessageTemplate, type SavedReply, type VaultMedia } from "@/lib/relay";
+import { writeErr, type OFMessageTemplate, type SavedReply, type VaultMedia } from "@/lib/relay";
 import { proxyImage } from "@/lib/mediaUrl";
 import { cn } from "@/lib/utils";
-
-/** Pull OF's `error.message` out of the relay's wrapped 4xx/5xx body so
- *  the editor can show a human reason instead of just "HTTP 400". */
-function extractError(err: unknown): string {
-  if (err instanceof RelayError) {
-    const body = err.body as { detail?: { upstream_body?: string } } | undefined;
-    const raw = body?.detail?.upstream_body;
-    if (typeof raw === "string") {
-      try {
-        const parsed = JSON.parse(raw) as { error?: { message?: string } };
-        if (parsed?.error?.message) return parsed.error.message;
-      } catch { /* fall through */ }
-    }
-    return `HTTP ${err.status} — ${err.message}`;
-  }
-  return (err as Error)?.message || "unknown error";
-}
 
 type DraftKind = "welcome" | "reply";
 
@@ -126,6 +109,7 @@ export default function TemplatesTab() {
   const [pickerOpen, setPickerOpen] = useState(false);
   const [gifPickerOpen, setGifPickerOpen] = useState(false);
   const [saveErr, setSaveErr] = useState<string | null>(null);
+  const [actionErr, setActionErr] = useState<string | null>(null);
 
   useEffect(() => {
     if (!accountId && accounts.length > 0) setAccountId(accounts[0].id);
@@ -288,7 +272,7 @@ export default function TemplatesTab() {
       }
       setDraft(null);
     } catch (err) {
-      const msg = extractError(err);
+      const msg = writeErr(err, "Failed to save");
       console.warn("[templates] save failed", err);
       setSaveErr(msg);
     }
@@ -296,19 +280,31 @@ export default function TemplatesTab() {
 
   async function removeWelcome() {
     if (!confirm("Delete the welcome message?")) return;
+    setActionErr(null);
     try { await deleteWelcomeM.mutateAsync(); }
-    catch (err) { console.warn("[templates] delete welcome failed", err); }
+    catch (err) {
+      console.warn("[templates] delete welcome failed", err);
+      setActionErr(writeErr(err, "Failed to delete welcome message"));
+    }
   }
 
   async function toggleWelcomeActive(next: boolean) {
+    setActionErr(null);
     try { await toggleWelcomeM.mutateAsync(next); }
-    catch (err) { console.warn("[templates] toggle welcome failed", err); }
+    catch (err) {
+      console.warn("[templates] toggle welcome failed", err);
+      setActionErr(writeErr(err, "Failed to update welcome toggle"));
+    }
   }
 
   async function removeReply(id: number) {
     if (!confirm("Delete this saved reply?")) return;
+    setActionErr(null);
     try { await deleteReplyM.mutateAsync(id); }
-    catch (err) { console.warn("[templates] delete reply failed", err); }
+    catch (err) {
+      console.warn("[templates] delete reply failed", err);
+      setActionErr(writeErr(err, "Failed to delete saved reply"));
+    }
   }
 
   const saving =
@@ -332,13 +328,18 @@ export default function TemplatesTab() {
         </div>
         <AccountChips
           accountId={accountId}
-          onChange={(id) => { setAccountId(id); setDraft(null); }}
+          onChange={(id) => { setAccountId(id); setDraft(null); setActionErr(null); }}
           className="mb-3"
         />
 
         {(tplQ.error || replyQ.error) && (
           <div className="text-sm text-err mb-3">
             Failed to load: {(tplQ.error || replyQ.error as Error)?.message || "unknown"}
+          </div>
+        )}
+        {actionErr && (
+          <div role="alert" className="text-sm text-err mb-3">
+            {actionErr}
           </div>
         )}
 
@@ -629,7 +630,7 @@ export default function TemplatesTab() {
 
             {saveErr && (
               <div className="text-[11px] px-2.5 py-1.5 rounded-md border bg-err/10 border-err/30 text-err">
-                ⚠ Save failed: {saveErr}
+                ⚠ {saveErr}
               </div>
             )}
           </div>

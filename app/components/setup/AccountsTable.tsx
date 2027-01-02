@@ -15,6 +15,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 
+import { useOptionalUser } from "@/contexts/UserContext";
+import { forgetPersistedQueries } from "@/lib/rqPersistSync";
 import { relay, type AccountMeta } from "@/lib/relay";
 import { Badge, Button, Card, Input } from "@/components/ui/primitives";
 import { describeDeadSession, fmtRelTime } from "@/lib/utils";
@@ -37,19 +39,22 @@ interface HealthAllResp {
     message?: string;
     upstream_body?: string;
     upstream_status?: number;
-    proxy?: { label?: string | null; url?: string | null } | null;
+    proxy?: { label?: string | null } | null;
   }>;
 }
 
 export default function AccountsTable() {
   const qc = useQueryClient();
+  const userCtx = useOptionalUser();
   const [refreshJobId, setRefreshJobId] = useState<string | null>(null);
   const [refreshError, setRefreshError] = useState<string | null>(null);
 
   const accountsQ = useQuery<AccountsResp>({
-    queryKey: ["accounts"],
+    queryKey: ["accounts", userCtx?.user?.user_id ?? "anon"],
     queryFn: () => relay.get<AccountsResp>("/admin/accounts"),
-    staleTime: 30_000,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
+    enabled: userCtx === null || !!userCtx.user,
   });
 
   const healthQ = useQuery<HealthAllResp>({
@@ -89,14 +94,14 @@ export default function AccountsTable() {
       // since the persister only dehydrates live queries. The split(",") check
       // also matches the unified ("all" scope) chat key, whose accountKey is a
       // comma-joined list of every fanned-out account id (useChatList.ts).
-      qc.removeQueries({
-        predicate: (q) =>
-          q.queryKey.some(
-            (part) =>
-              typeof part === "string" &&
-              (part === id || part.split(",").includes(id)),
-          ),
-      });
+      const ofModel = (key: readonly unknown[]) =>
+        key.some(
+          (part) =>
+            typeof part === "string" &&
+            (part === id || part.split(",").includes(id)),
+        );
+      qc.removeQueries({ predicate: (q) => ofModel(q.queryKey) });
+      forgetPersistedQueries("chatterly-rq-cache", ofModel);
     },
   });
 

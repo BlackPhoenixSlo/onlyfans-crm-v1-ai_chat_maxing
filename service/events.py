@@ -41,11 +41,13 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+import contextlib
 import json
 import logging
 import os
 import time
-from typing import AsyncIterator, Awaitable, Callable
+import uuid
+from typing import AsyncIterator, Awaitable, Callable, Iterator
 
 from fastapi import Request
 
@@ -73,6 +75,65 @@ _HEARTBEAT_S = 20
 _subs: dict[str, set["_SubscriberQueue"]] = {}
 _subs_lock = asyncio.Lock()
 
+# Bounded in-memory replay log for SSE Last-Event-ID resumption.
+# Keyed by "<boot_epoch>:<monotonic_seq>" so restarts never false-match.
+_REPLAY_MAX = 2048
+_STREAM_EPOCH = uuid.uuid4().hex[:8]
+_stream_seq = 0
+_replay_log: deque[tuple[int, dict]] = deque(maxlen=_REPLAY_MAX)
+_replay_floor = 0  # highest seq the ring has evicted; older cursors cannot resume
+# Per-account pump gap watermark: bumped on both upstream OF/Fansly WS drop and
+# reconnect via `on_gap`. If bumped AFTER a client's cursor, events missed while
+# the upstream socket was down never entered `_replay_log`, so
+# `subscribe_with_replay` answers `resumed: False`.
+_pump_reconnect_seq: dict[str, int] = {}
+_pumps_down: set[str] = set()
+
+
+def note_pump_reconnect(account_id: str, *, down: bool = False) -> None:
+    """Record an upstream WS gap (drop or reconnect) for `account_id` at the
+    current stream sequence so SSE clients resuming from an earlier cursor fall
+    back to catch-up instead of trusting an incomplete ring. While `down`, no
+    cursor of that account resumes."""
+    global _stream_seq
+    aid = str(account_id)
+    _stream_seq += 1
+    _pump_reconnect_seq[aid] = _stream_seq
+    if down:
+        _pumps_down.add(aid)
+    else:
+        _pumps_down.discard(aid)
+
+
+class _SequencedEvent(dict):
+    __slots__ = ("_sse_seq",)
+
+    def __init__(self, event: dict, seq: int):
+        super().__init__(event)
+        self._sse_seq = seq
+
+
+def _scope_matches(scope: str, event: object) -> bool:
+    if scope == "all":
+        return True
+    if scope.startswith("model:"):
+        aid = event.get("__account_id") if isinstance(event, dict) else None
+        return aid is not None and f"model:{aid}" == scope
+    return False
+
+
+def _parse_event_id(raw: str | None) -> int | None:
+    if not raw or ":" not in raw:
+        return None
+    epoch, seq_s = raw.split(":", 1)
+    if epoch != _STREAM_EPOCH:
+        return None
+    try:
+        seq = int(seq_s)
+    except ValueError:
+        return None
+    return seq if seq >= 0 else None
+
 
 # ── Persist worker (bounded backpressure) ────────────────────────────
 #
@@ -92,6 +153,9 @@ _persist_queue: asyncio.Queue | None = None
 _persist_enqueued_at: deque[float] = deque()
 _persist_worker_task: asyncio.Task | None = None
 _persist_drops = 0
+# The batch the worker has pulled off the queue but not finished.
+_persist_in_flight = 0
+_persist_in_flight_oldest: float | None = None
 
 
 # ── Subscriber lifecycle ─────────────────────────────────────────────
@@ -119,6 +183,7 @@ class _SubscriberQueue(asyncio.Queue):
     def __init__(self, audience: Audience):
         super().__init__(maxsize=_QUEUE_MAX)
         self.audience = audience
+        self.overflowed = False
 
 
 class EventFrame(bytes):
@@ -142,6 +207,51 @@ async def subscribe(scope: str, audience: Audience | None = None) -> asyncio.Que
     async with _subs_lock:
         _subs.setdefault(scope, set()).add(q)
     return q
+
+
+async def subscribe_with_replay(
+    scope: str,
+    audience: Audience | None = None,
+    last_event_id: str | None = None,
+) -> tuple[asyncio.Queue, list[tuple[int, dict]], bool, str]:
+    """Atomically snapshot missed events after `last_event_id` and register the
+    live subscriber queue under `_subs_lock` so nothing is dropped or duplicated.
+
+    Returns `(queue, replay_items, resumed, start_id)` where `start_id` is the
+    safe cursor to place on the initial `ping` (the validated client cursor when
+    replaying, so a drop between `ping` and replay never skips replayed events,
+    or the current tip otherwise)."""
+    eff_audience = audience or Audience()
+    q = _SubscriberQueue(eff_audience)
+    async with _subs_lock:
+        parsed = _parse_event_id(last_event_id)
+        resumed = False
+        replay: list[tuple[int, dict]] = []
+        if parsed is not None:
+            resumed = _replay_floor <= parsed <= _stream_seq
+            if resumed:
+                # If any in-scope, allowed account pump reconnected AFTER the
+                # client's cursor, or is down right now, the ring may be missing
+                # upstream events.
+                gapped = [aid for aid, rseq in _pump_reconnect_seq.items() if rseq > parsed]
+                for aid in (*gapped, *_pumps_down):
+                    probe = {"__account_id": aid}
+                    if _scope_matches(scope, probe) and eff_audience.allows(probe):
+                        resumed = False
+                        break
+            if resumed:
+                replay = [
+                    (s, ev) for s, ev in _replay_log
+                    if s > parsed and _scope_matches(scope, ev) and eff_audience.allows(ev)
+                ]
+        _subs.setdefault(scope, set()).add(q)
+        cur_id = f"{_STREAM_EPOCH}:{_stream_seq}"
+        start_id = (
+            f"{_STREAM_EPOCH}:{parsed}"
+            if (resumed and replay and parsed is not None)
+            else cur_id
+        )
+    return q, replay, resumed, start_id
 
 
 async def unsubscribe(scope: str, q: asyncio.Queue) -> None:
@@ -228,6 +338,11 @@ async def handle_event(event: dict) -> None:
     await broadcast(event)
 
 
+def _purchase_notif_id(event: dict) -> object | None:
+    purchase = event.get("purchase_notified")
+    return purchase.get("notif_id") if isinstance(purchase, dict) else None
+
+
 async def broadcast(event: dict) -> int:
     """Fan ONE event out to every matching SSE subscriber queue — and nothing
     else (no event_inbox persist, no transcode). `handle_event` uses this for
@@ -245,9 +360,24 @@ async def broadcast(event: dict) -> int:
     fan-out itself, rather than asking a second routing-aware helper, is what
     keeps "who would receive this" from drifting away from who actually did.
     """
+    global _stream_seq, _replay_floor
     account_id = event.get("__account_id") if isinstance(event, dict) else None
     targets: list[_SubscriberQueue] = []
     async with _subs_lock:
+        _stream_seq += 1
+        seq = _stream_seq
+        sequenced = _SequencedEvent(event, seq) if isinstance(event, dict) else event
+        if isinstance(event, dict):
+            # An unheard sale is announced again on every poll; replay it once.
+            notif_id = _purchase_notif_id(event)
+            if notif_id is not None:
+                for i, (_, old) in enumerate(_replay_log):
+                    if old.get("__account_id") == account_id and _purchase_notif_id(old) == notif_id:
+                        del _replay_log[i]
+                        break
+            if len(_replay_log) == _REPLAY_MAX:
+                _replay_floor = _replay_log[0][0]
+            _replay_log.append((seq, event))
         targets.extend(_subs.get("all", set()))
         if account_id:
             targets.extend(_subs.get(f"model:{account_id}", set()))
@@ -257,13 +387,15 @@ async def broadcast(event: dict) -> int:
     targets = [q for q in targets if q.audience.allows(event)]
     for q in targets:
         try:
-            q.put_nowait(event)
+            q.put_nowait(sequenced)
         except asyncio.QueueFull:
-            # Drop oldest, push new — slow tab loses history, not freshness.
+            # Mark overflowed so sse_stream closes and forces a reconnect with
+            # Last-Event-ID instead of silently losing dropped events.
+            q.overflowed = True
             with _suppress_queue_empty(q):
                 q.get_nowait()
             try:
-                q.put_nowait(event)
+                q.put_nowait(sequenced)
             except Exception:
                 # Truly dead — let the SSE generator notice on its next get().
                 pass
@@ -364,13 +496,13 @@ async def _persist_worker_loop() -> None:
     Batches up to `_PERSIST_BATCH_MAX` queued `event_inbox` writes into one
     SQLite transaction, then runs `transcode` per event while yielding between
     items so the event loop stays responsive under burst."""
+    global _persist_in_flight, _persist_in_flight_oldest
     assert _persist_queue is not None
     from event_transcoder import transcode as _transcode  # local import to avoid cycles
     while True:
         try:
             first = await _persist_queue.get()
-            if _persist_enqueued_at:
-                _persist_enqueued_at.popleft()
+            oldest = _persist_enqueued_at.popleft() if _persist_enqueued_at else time.monotonic()
         except asyncio.CancelledError:
             return
         batch = [first]
@@ -391,16 +523,20 @@ async def _persist_worker_loop() -> None:
             }
             for aid, etype, persistable, _ev in batch
         ]
+        _persist_in_flight, _persist_in_flight_oldest = len(batch), oldest
         try:
-            await insert_events_batch(rows)
-        except Exception:
-            log.exception("persist worker: insert_events_batch failed (n=%d)", len(rows))
-        for _aid, _etype, _persistable, event in batch:
             try:
-                await _transcode(event)
+                await insert_events_batch(rows)
             except Exception:
-                log.exception("persist worker: transcode failed")
-            await asyncio.sleep(0)
+                log.exception("persist worker: insert_events_batch failed (n=%d)", len(rows))
+            for _aid, _etype, _persistable, event in batch:
+                try:
+                    await _transcode(event)
+                except Exception:
+                    log.exception("persist worker: transcode failed")
+                await asyncio.sleep(0)
+        finally:
+            _persist_in_flight, _persist_in_flight_oldest = 0, None
 
 
 def start_persist_worker() -> None:
@@ -446,18 +582,20 @@ def persist_stats() -> dict[str, int | float]:
     Called from both the event loop (/admin/events/stats) and worker threads
     (/health via asyncio.to_thread), so reads must tolerate concurrent drains
     and stop_persist_worker() clearing the queue."""
-    try:
-        oldest = _persist_enqueued_at[0]
-    except IndexError:
-        oldest_age_s = 0.0
-    else:
-        oldest_age_s = round(max(0.0, time.monotonic() - oldest), 3)
+    oldest = _persist_in_flight_oldest
+    if oldest is None:
+        try:
+            oldest = _persist_enqueued_at[0]
+        except IndexError:
+            pass
+    oldest_age_s = round(max(0.0, time.monotonic() - oldest), 3) if oldest is not None else 0.0
     q = _persist_queue
     t = _persist_worker_task
     return {
         "queue_size": q.qsize() if q is not None else 0,
         "queue_max": _PERSIST_QUEUE_MAX,
         "displaced": _persist_drops,
+        "in_flight": _persist_in_flight,
         "worker_alive": int(t is not None and not t.done()),
         "oldest_age_s": oldest_age_s,
     }
@@ -539,63 +677,130 @@ def _slim_sse_event(event: object) -> object:
     return out
 
 
+# ── Graceful shutdown signal for open SSE / WS streams ──────────────
+# Close long-lived event streams as soon as SIGTERM/SIGINT arrives so uvicorn's
+# graceful shutdown window is spent only waiting for in-flight HTTP requests
+# (like human sends), not sitting idle until timeout on open browser tabs.
+_shutting_down: bool = False
+_shutdown_waiters: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
+
+
+def is_shutting_down() -> bool:
+    return _shutting_down
+
+
+def reset_shutdown() -> None:
+    global _shutting_down
+    _shutting_down = False
+
+
+def request_shutdown() -> None:
+    global _shutting_down
+    _shutting_down = True
+    for loop, ev in list(_shutdown_waiters):
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(ev.set)
+
+
+@contextlib.contextmanager
+def shutdown_event() -> Iterator[asyncio.Event]:
+    loop = asyncio.get_running_loop()
+    ev = asyncio.Event()
+    waiter = (loop, ev)
+    _shutdown_waiters.add(waiter)
+    if _shutting_down:
+        ev.set()
+    try:
+        yield ev
+    finally:
+        _shutdown_waiters.discard(waiter)
+
+
 # ── SSE generator (FastAPI StreamingResponse body) ──────────────────
 
+def _encode_sse_frame(event: object, seq: int | None = None) -> EventFrame:
+    event_type = _first_real_key(event) or "event"
+    try:
+        data = json.dumps(_slim_sse_event(event), default=str, separators=(",", ":"))
+    except Exception:
+        data = json.dumps({"error": "serialize_failed", "type": event_type}, separators=(",", ":"))
+    id_line = f"id: {_STREAM_EPOCH}:{seq}\n" if seq is not None else ""
+    frame = EventFrame(f"{id_line}event: {event_type}\ndata: {data}\n\n".encode("utf-8"))
+    frame.event = event
+    return frame
+
+
 async def sse_stream(
-    request: Request, scope: str, audience: Audience | None = None,
+    request: Request,
+    scope: str,
+    audience: Audience | None = None,
+    last_event_id: str | None = None,
 ) -> AsyncIterator[bytes]:
     """Yield SSE-formatted bytes for one subscriber. Handles:
-      • Initial `: connected` comment so the browser's onopen fires.
+      • Initial `: connected` comment + `ping` with `seq`/`resumed` metadata.
+      • Last-Event-ID resumption from the bounded replay log (scoped + audience-checked).
       • Heartbeat comments every _HEARTBEAT_S seconds.
-      • JSON-encoded events with `event:` line set to the OF event type.
-      • Last-Event-ID resumption: if the client sends that header, we
-        push event_inbox rows that came after that id before live ones
-        (phase B; phase A skips this branch and starts from "now").
-      • Graceful unsubscribe when the client disconnects.
-
-    SSE wire format (one frame):
-        id: <event_inbox.id>\\n
-        event: <event_type>\\n
-        data: <json>\\n
-        \\n
+      • JSON-encoded events with `id:` and `event:` lines.
+      • Graceful unsubscribe when the client disconnects or the server shuts down.
     """
-    q = await subscribe(scope, audience)
+    if _shutting_down:
+        return
+    q, replay, resumed, start_id = await subscribe_with_replay(scope, audience, last_event_id)
     try:
-        ts = json.dumps({"ts": time.time()}, separators=(",", ":"))
-        yield b": connected\n\n" + f"event: ping\ndata: {ts}\n\n".encode("utf-8")
-        last_beat = time.monotonic()
-        while True:
-            if await request.is_disconnected():
-                return
-            try:
-                event = await asyncio.wait_for(q.get(), timeout=1.0)
-            except asyncio.TimeoutError:
-                if time.monotonic() - last_beat >= _HEARTBEAT_S:
-                    # `: ping` keeps proxies' idle timers warm; the named
-                    # `event: ping` lets the browser bump its lastEventAt
-                    # so isConnected() degrades when the OF-WS pump stalls
-                    # while the SSE socket itself stays open. Intentionally
-                    # not logged — fires every 20 s per subscriber.
-                    ts = json.dumps({"ts": time.time()}, separators=(",", ":"))
-                    yield (
-                        b": ping\n\n"
-                        + f"event: ping\ndata: {ts}\n\n".encode("utf-8")
-                    )
-                    last_beat = time.monotonic()
-                continue
-
-            event_type = _first_real_key(event) or "event"
-            # SSE spec: each line is "key: value\n"; frame ends with "\n\n".
-            # We never use the `id:` line yet — that's wired in phase B
-            # alongside Last-Event-ID replay.
-            try:
-                data = json.dumps(_slim_sse_event(event), default=str, separators=(",", ":"))
-            except Exception:
-                data = json.dumps({"error": "serialize_failed", "type": event_type}, separators=(",", ":"))
-            frame = EventFrame(f"event: {event_type}\ndata: {data}\n\n".encode("utf-8"))
-            frame.event = event
-            yield frame
+        with shutdown_event() as stop_ev:
+            ping_payload = json.dumps(
+                {"ts": time.time(), "seq": start_id, "resumed": resumed, "replayed": len(replay)},
+                separators=(",", ":"),
+            )
+            yield (
+                b": connected\n\n"
+                + f"id: {start_id}\nevent: ping\ndata: {ping_payload}\n\n".encode("utf-8")
+            )
+            for seq, ev in replay:
+                if _shutting_down or await request.is_disconnected():
+                    return
+                yield _encode_sse_frame(ev, seq)
             last_beat = time.monotonic()
+            while not _shutting_down:
+                if await request.is_disconnected():
+                    return
+                get_task = asyncio.create_task(q.get())
+                stop_task = asyncio.create_task(stop_ev.wait())
+                try:
+                    done, pending = await asyncio.wait(
+                        {get_task, stop_task},
+                        timeout=1.0,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for t in pending:
+                        t.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                    if stop_task in done or _shutting_down:
+                        return
+                    if get_task not in done:
+                        if q.overflowed:
+                            return
+                        if time.monotonic() - last_beat >= _HEARTBEAT_S:
+                            ts = json.dumps({"ts": time.time()}, separators=(",", ":"))
+                            yield (
+                                b": ping\n\n"
+                                + f"event: ping\ndata: {ts}\n\n".encode("utf-8")
+                            )
+                            last_beat = time.monotonic()
+                        continue
+                    event = get_task.result()
+                finally:
+                    if not get_task.done():
+                        get_task.cancel()
+                    if not stop_task.done():
+                        stop_task.cancel()
+                if q.overflowed:
+                    return
+
+                seq = getattr(event, "_sse_seq", None)
+                yield _encode_sse_frame(event, seq)
+                last_beat = time.monotonic()
     finally:
         await unsubscribe(scope, q)
 

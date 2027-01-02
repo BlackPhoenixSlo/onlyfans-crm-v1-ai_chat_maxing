@@ -80,10 +80,7 @@ function FanProfilesBody({ accountId }: { accountId: string | null }) {
   // blipped, against rows that were still on screen and still true.
   //
   // `useRuleView.settling` one directory over is keyed on data presence for the
-  // same reason. It also carries an `isPlaceholderData` term, which this does
-  // not need: that card lives through an account switch, while this component is
-  // replaced by one (see the shell above), so it never renders another account's
-  // rows in the first place.
+  // same reason.
   //
   // There is no stale-account case to defend here: the account cannot change
   // under this component, only replace it (see the shell above).

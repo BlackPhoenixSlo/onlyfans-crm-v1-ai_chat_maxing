@@ -1360,9 +1360,9 @@ async def _last_ppv_send(account_id: str, since: datetime,
 
     `status == "ok"` carries exactly the weight the old `cells_sent > 0` did: OF
     ACCEPTED this broadcast. It is not decoration — a row whose OF call then
-    RAISED stays `running` forever (nothing ever sets it to error), so counting
-    every row would let a dead session or dead proxy fail every cell, deliver
-    nothing, and still hold the account's next PPV for the whole even-spread gap.
+    RAISED stays `running` or goes `error`, so counting every row would let a dead
+    session or dead proxy fail every cell, deliver nothing, and still hold the
+    account's next PPV for the whole even-spread gap.
     """
     q = select(func.max(MassRun.started_at)).where(
         MassRun.account_id == str(account_id),

@@ -69,6 +69,20 @@ describe("AccountsTable delete — full per-account cache eviction", () => {
     // A key with a non-string part — predicate must not throw on .split().
     client.setQueryData(["fan", "acct-del", 12345], "del-fan");
 
+    // Also seed disk-only (already cache-cap evicted) rows for acct-del and acct-keep.
+    window.localStorage.setItem("chatterly-rq-cache", JSON.stringify({
+      timestamp: Date.now(),
+      buster: "v3.5",
+      clientState: {
+        mutations: [],
+        queries: [
+          { queryKey: ["messages", "acct-del", 999], queryHash: '["messages","acct-del",999]', state: {} },
+          { queryKey: ["chats", "all", "acct-del,acct-keep"], queryHash: '["chats","all","acct-del,acct-keep"]', state: {} },
+          { queryKey: ["messages", "acct-keep", 888], queryHash: '["messages","acct-keep",888]', state: {} },
+        ],
+      },
+    }));
+
     render(<AccountsTable />, { wrapper });
 
     // Wait for the table to paint both rows (the id shows in two cells —
@@ -100,6 +114,13 @@ describe("AccountsTable delete — full per-account cache eviction", () => {
     // The OTHER account's caches survive untouched.
     expect(client.getQueryData(["chats", "model", "acct-keep", null, null, null, 30])).toBe("keep-chats");
     expect(client.getQueryData(["vault-media", "acct-keep"])).toBe("keep-vault");
+
+    // Disk-only evicted rows for acct-del (including unified all-scope) are dropped too; acct-keep survives.
+    const savedDisk = JSON.parse(window.localStorage.getItem("chatterly-rq-cache") || "{}") as {
+      clientState?: { queries?: Array<{ queryHash: string }> };
+    };
+    expect(savedDisk.clientState?.queries?.map((q) => q.queryHash)).toEqual(['["messages","acct-keep",888]']);
+    window.localStorage.removeItem("chatterly-rq-cache");
 
     // The accounts list refetched and the deleted row is gone.
     await waitFor(() => expect(screen.queryByText("acct-del")).not.toBeInTheDocument());

@@ -60,6 +60,11 @@ vi.mock("@/lib/relay", () => ({
   proxyImage: () => "",
 }));
 
+// PPV's MessagesFilters reads the roster through useRoster → useUser.
+vi.mock("@/contexts/UserContext", () => ({
+  useUser: () => ({ user: { user_id: "u1", username: "owner", is_admin: true }, loading: false }),
+}));
+
 vi.mock("@/hooks/useAccounts", () => ({
   useActiveAccounts: () => [],
   useAccounts: () => ({ data: [], isLoading: false }),
@@ -117,6 +122,12 @@ describe("the Stuff page", () => {
     const { container } = renderWithProviders(<MessagesPage />);
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Stuff");
     expect(container.querySelector(".max-w-shell")).not.toBeNull();
+  });
+
+  it("renders the PPV tab's filters rather than its error boundary", async () => {
+    renderWithProviders(<MessagesPage />);
+    expect(await screen.findByRole("button", { name: "Unpaid" })).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("carries Customs in the strip, between the money tabs and the feed tabs", () => {

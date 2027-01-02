@@ -34,7 +34,7 @@ export type AiStatus = {
   label: string;
   detail: string | null;
   until: string | null; // ISO — when the pause lifts
-  engine: "ai_chatter" | "ai_upseller" | "none";
+  engine: "ai_chatter" | "ai_upseller" | "script_chatter" | "none";
   graduated: string | null; // welcome_chatter_for_info handed him off (e.g. "spent")
   ladder: { status: string; rung: number };
   /** The language she writes to this fan (resolved), + where it came from. */
@@ -116,13 +116,24 @@ export type AiStatus = {
   };
 };
 
+export const aiStatusKey = (accountId: string | null, fanId: FanId | null) =>
+  ["ai-status", accountId, fanId] as const;
+
+/** 15s while work is queued, the stream is down, or a pause/daily hold lifts within a minute. */
+export function aiStatusPollMs(d: AiStatus | undefined, sseConnected: boolean, now = Date.now()): number {
+  const liftsSoon = [d?.until, d?.cadence?.daily?.free_at].some(
+    (iso) => iso != null && Math.abs(Date.parse(iso) - now) < 60_000,
+  );
+  return d?.next_action != null || liftsSoon || !sseConnected ? 15_000 : 60_000;
+}
+
 export function useAiStatus(accountId: string | null, fanId: FanId | null) {
   const sseConnected = useSseConnected();
   return useQuery<AiStatus>({
-    queryKey: ["ai-status", accountId, fanId],
+    queryKey: aiStatusKey(accountId, fanId),
     enabled: !!accountId && !!fanId,
     queryFn: () => relay.get(`/admin/fans/${accountId}/${fanId}/ai-status`),
-    refetchInterval: (q) => (q.state.data?.next_action != null || !sseConnected ? 15_000 : 60_000),
+    refetchInterval: (q) => aiStatusPollMs(q.state.data, sseConnected),
     staleTime: 10_000,
   });
 }

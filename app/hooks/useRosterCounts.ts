@@ -18,6 +18,8 @@ import { useCallback } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { relay, type OFChatItem } from "@/lib/relay";
+import { boundedMapSet } from "@/lib/boundedMap";
+import { identityGuard } from "@/lib/rqPersistSync";
 import { useOptionalUser } from "@/contexts/UserContext";
 import { useOptionalChatter } from "@/contexts/ChatterContext";
 import { useSseConnected } from "@/hooks/useSseConnected";
@@ -84,6 +86,7 @@ export function useRosterCounts(): Record<string, RosterCount> {
  *  OF re-read every time. The 60s poll is the slow reconcile; this is the fast
  *  one, and it only needs to run once per interaction cluster. */
 const REFRESH_COOLDOWN_MS = 8_000;
+const MAX_ROSTER_TRACKED = 200;
 
 // MODULE scope, not per-hook: the cooldown + in-flight coalescing must be SHARED
 // across every useRosterCountActions() instance (roster strip, chat surface,
@@ -216,7 +219,7 @@ export function useRosterCountActions(): RosterCountActions {
       );
       // Stamp so an older targeted refresh (which read OF before this patch) can't
       // resolve later and revert it. See lastLocalPatchAt.
-      lastLocalPatchAt.set(`${principalId}:${accountId}`, Date.now());
+      boundedMapSet(lastLocalPatchAt, `${principalId}:${accountId}`, Date.now(), MAX_ROSTER_TRACKED);
     },
     [qc, principalId],
   );
@@ -243,8 +246,9 @@ export function useRosterCountActions(): RosterCountActions {
       if (!opts?.force && now - (lastRefreshAt.get(cacheKey) ?? 0) < REFRESH_COOLDOWN_MS) {
         return;
       }
-      lastRefreshAt.set(cacheKey, now);
+      boundedMapSet(lastRefreshAt, cacheKey, now, MAX_ROSTER_TRACKED);
       const startedAt = now;
+      const sameLogin = identityGuard();
       const run = (async () => {
         // Cancel any in-flight full-map poll first: it may have read this account's
         // count from the server BEFORE we bust it, so letting it resolve after our
@@ -258,7 +262,7 @@ export function useRosterCountActions(): RosterCountActions {
           // landed AFTER we kicked this read, our OF snapshot predates it — skip the
           // write so we don't revert the newer value. mark-read busted the server
           // cache, so the next poll/refresh reconciles to OF-truth cleanly.
-          if ((lastLocalPatchAt.get(cacheKey) ?? 0) > startedAt) return;
+          if (!sameLogin() || (lastLocalPatchAt.get(cacheKey) ?? 0) > startedAt) return;
           const fresh = resp?.counts?.[accountId];
           // Merge ONLY the target so we don't stomp fresher optimistic values on
           // the other models (the bust response carries only the target anyway).
@@ -277,7 +281,7 @@ export function useRosterCountActions(): RosterCountActions {
               },
               { updatedAt: qc.getQueryState(key)?.dataUpdatedAt ?? 0 },
             );
-            lastLocalPatchAt.set(cacheKey, Date.now());
+            boundedMapSet(lastLocalPatchAt, cacheKey, Date.now(), MAX_ROSTER_TRACKED);
             // Writing a single-account map into an empty cache would otherwise
             // mark the whole roster-counts query fresh for 60s; invalidating
             // ensures mounting AccountRoster later still fetches all accounts

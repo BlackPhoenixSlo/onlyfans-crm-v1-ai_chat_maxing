@@ -46,9 +46,6 @@ from sqlalchemy.exc import IntegrityError
 
 from db.engine import get_session
 from db.models import (
-    ChatterAccountAccess,
-    ChatterFolderAccess,
-    ChatterUser,
     User,
     UserAccount,
 )
@@ -739,9 +736,14 @@ async def session_middleware(request: Request, call_next):
             )
 
     response = await call_next(request)
-    if found.expired:
+    set_cookies = response.headers.getlist("set-cookie")
+    if found.expired and not any(
+        v.lstrip().startswith(f"{COOKIE_NAME}=") for v in set_cookies
+    ):
         _clear_session_cookie(response)
-    if found.clear_impersonate:
+    if found.clear_impersonate and not any(
+        v.lstrip().startswith(f"{IMPERSONATE_COOKIE_NAME}=") for v in set_cookies
+    ):
         _clear_impersonate_cookie(response)
     return response
 
@@ -930,9 +932,14 @@ class GrantOverview(BaseModel):
 async def admin_list_user_accounts(user_id: str) -> GrantOverview:
     """Founder UI populates its grant picker from this. `granted` is the
     friend's current set; `available` is every other OF account on the
-    relay (so the founder can click one to grant). Open to any session-
-    holder for symmetry with the existing /admin/users list — only the
-    POST/DELETE mutators carry the admin_password gate."""
+    relay (so the founder can click one to grant). Only a master gets either
+    for someone else; an owner reads their own `granted` (the Transfer tab)."""
+    me = get_request_user()
+    if me is None:
+        assert_principal()  # anonymous local mode counts as master here
+    elif not me.is_admin and me.id != user_id:
+        raise HTTPException(status_code=403, detail="master account required")
+    sees_all = me is None or me.is_admin
     # Import locally to avoid a hard module-level dep from auth into the
     # account registry (which imports plenty itself).
     from accounts import list_accounts
@@ -961,7 +968,10 @@ async def admin_list_user_accounts(user_id: str) -> GrantOverview:
             nickname=a.get("nickname"),
             color=a.get("color"),
         )
-        (granted if aid in granted_ids else available).append(item)
+        if aid in granted_ids:
+            granted.append(item)
+        elif sees_all:
+            available.append(item)
     granted.sort(key=lambda x: (x.nickname or x.account_id).lower())
     available.sort(key=lambda x: (x.nickname or x.account_id).lower())
     return GrantOverview(granted=granted, available=available)
@@ -1081,21 +1091,11 @@ async def admin_transfer_user_account(body: TransferAccountBody = Body(...)) -> 
                     user_id=body.to_user_id, account_id=body.account_id,
                 ))
                 await s.flush()
-            # The account is leaving this owner — drop the chatter visibility
-            # grants they set for it. Left behind, these orphan: the access
-            # editor re-surfaces a now-foreign account_id and "Save access"
-            # 403s ("account X is not one of yours"). The destination owner
-            # configures chatter access from scratch.
-            await s.execute(delete(ChatterAccountAccess).where(
-                ChatterAccountAccess.user_id == me.id,
-                ChatterAccountAccess.account_id == body.account_id,
-            ))
-            await s.execute(delete(ChatterFolderAccess).where(
-                ChatterFolderAccess.account_id == body.account_id,
-                ChatterFolderAccess.chatter_id.in_(
-                    select(ChatterUser.chatter_id).where(ChatterUser.user_id == me.id)
-                ),
-            ))
+            # The chatter limits (chatter_account_access, chatter_folder_access)
+            # stay on purpose: no rows means UNLIMITED, so deleting a chatter's
+            # last row here would open every other model to them, and a shared
+            # chatter would lose the folder limit on this one. get_chatter_access
+            # hides ids the owner no longer holds.
         except IntegrityError:
             await s.rollback()
     return {

@@ -17,12 +17,12 @@
  * the ghost drops the instant the real bubble lands.
  */
 
-import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { relay, type OFMessage } from "@/lib/relay";
 import { type FanId } from "@/lib/fanId";
 import { useSseConnected } from "@/hooks/useSseConnected";
+import { useDeferredMount } from "@/hooks/useDeferredMount";
 
 const KEY = "scheduled-sends";
 
@@ -54,12 +54,8 @@ export function scheduledSendsKey(accountId: string, fanId: FanId) {
 
 /** Reader hook — ChatSurface calls this; empty array when nothing is queued. */
 export function useServerScheduledSends(accountId: string | null, fanId: FanId | null) {
-  const [ready, setReady] = useState(false);
+  const ready = useDeferredMount(150);
   const sseConnected = useSseConnected();
-  useEffect(() => {
-    const t = window.setTimeout(() => setReady(true), 150);
-    return () => window.clearTimeout(t);
-  }, []);
   return useQuery<ServerScheduledSend[]>({
     queryKey: scheduledSendsKey(accountId ?? "", fanId ?? 0),
     queryFn: async () => {
@@ -105,7 +101,7 @@ export function useCancelServerScheduled() {
  *  something a chatter can call back. */
 export function scheduledToPseudoMessage(
   s: ServerScheduledSend,
-  ownerUserId: number | null,
+  ownerUserId: FanId | null,
 ): OFMessage {
   const ai = s.kind === "ai_reply";
   return {

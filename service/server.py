@@ -19,10 +19,11 @@ import logging
 import os
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable
-from typing import Any
+from typing import Annotated, Any
 
 import json
 
@@ -35,7 +36,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import HTTPConnection
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, BeforeValidator, Field, StrictInt
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -56,17 +57,30 @@ from curl_cffi import requests as curl_requests  # noqa: E402  # proxy/network e
 # Phase A — SQL persistence + SSE broadcaster. Both are additive: the
 # legacy WS subscribers in `_event_subscribers` keep working alongside.
 from db import init_db as db_init  # noqa: E402
-from db.repo import ensure_user_account_link, sync_from_disk as _sync_db_from_disk  # noqa: E402
+from db.repo import (  # noqa: E402
+    ensure_user_account_link,
+    recorded_account_ids as _recorded_account_ids,
+    sync_from_disk as _sync_db_from_disk,
+)
+import signal
 from events import (  # noqa: E402
     Audience as _EventAudience,
     EventFrame as _EventFrame,
     handle_event as _sse_handle_event,
     persist_stats as _events_persist_stats,
+    request_shutdown as _events_request_shutdown,
+    reset_shutdown as _events_reset_shutdown,
+    shutdown_event as _events_shutdown_event,
     sse_stream,
     start_persist_worker as _start_persist_worker,
     stop_persist_worker as _stop_persist_worker,
 )
-from employees import router as _employees_router, audit_middleware as _audit_middleware  # noqa: E402
+_shutdown_signal_hooks: list[tuple[int, Any, Any]] = []
+from employees import (  # noqa: E402
+    router as _employees_router,
+    audit_middleware as _audit_middleware,
+    load_client_json as _load_client_json,
+)
 from static_paths import exempt_static  # noqa: E402
 from fans import router as _fans_router  # noqa: E402
 from messages import (  # noqa: E402
@@ -100,6 +114,8 @@ from customs_api import router as _customs_router  # noqa: E402
 from ppv_library_config_api import router as _ppv_library_config_router  # noqa: E402
 from vault_ai_api import router as _vault_ai_router  # noqa: E402
 from scripts_api import router as _scripts_router  # noqa: E402
+from script_chatter_api import router as _script_chatter_router  # noqa: E402
+from test_fan_api import router as _test_fan_router  # noqa: E402
 from style_config_api import router as _style_config_router  # noqa: E402
 from banned_words_api import router as _banned_words_router  # noqa: E402
 from account_config_api import router as _account_config_router  # noqa: E402
@@ -140,6 +156,7 @@ from chatters import (  # noqa: E402
     get_request_chatter as _get_request_chatter,
     current_actor as _current_actor,
     allowed_folder_ids_for_chatter as _allowed_folder_ids_for_chatter,
+    assert_whole_vault_access as _assert_whole_vault_access,
     COOKIE_NAME as _CHATTER_COOKIE_NAME,
     _parse_cookie as _parse_chatter_cookie,
 )
@@ -249,6 +266,8 @@ app.include_router(_customs_router)
 app.include_router(_ppv_library_config_router)
 app.include_router(_vault_ai_router)
 app.include_router(_scripts_router)
+app.include_router(_script_chatter_router)
+app.include_router(_test_fan_router)
 app.include_router(_style_config_router)
 app.include_router(_banned_words_router)
 app.include_router(_account_config_router)
@@ -335,8 +354,25 @@ _UNAUTHENTICATED_PATHS = frozenset({
 # It scans the URL for any OF account_id the principal doesn't own (as
 # `?account_id=…` or as a numeric path segment), which catches per-account
 # endpoints nobody wrapped with assert_account_owned(). False-positive domain:
-# fan_ids and other numeric segments — only ids matching a real OF account row
-# trigger the gate, so fan_ids that merely share the shape do not.
+# fan_ids and other numeric segments — only ids matching a real account (its
+# directory, or its SQL rows once it was removed) trigger the gate, so fan_ids
+# that merely share the shape do not.
+
+# (the directory's id set, SQL's id set read under it). Removing an account
+# changes the directory, so SQL is asked again then and not on every request.
+_recorded_ids_cache: tuple[frozenset[str], frozenset[str]] | None = None
+
+
+async def _removed_account_ids() -> frozenset[str]:
+    """Accounts that have SQL rows and may have no directory left."""
+    global _recorded_ids_cache
+    on_disk = account_registry.account_ids()
+    cached = _recorded_ids_cache
+    if cached is None or cached[0] is not on_disk:
+        cached = _recorded_ids_cache = (on_disk, await _recorded_account_ids())
+    return cached[1]
+
+
 async def _account_isolation_middleware(request: Request, call_next):
     # Cheap pre-filter — only /admin/* and /api/of/* paths can possibly
     # reference per-account data. /auth/*, /events, /img, /ws/* never do.
@@ -372,6 +408,8 @@ async def _account_isolation_middleware(request: Request, call_next):
     # via either cookie family.
     user = _get_request_user()
     if user is not None:
+        if user.is_admin:
+            return await call_next(request)
         allowed_ids: frozenset[str] | None = user.account_ids
     else:
         chatter = _get_request_chatter()
@@ -387,21 +425,65 @@ async def _account_isolation_middleware(request: Request, call_next):
             return await call_next(request)
         return Response("sign in required", status_code=401)
 
-    candidates: set[str] = set()
+    skip_header_body = path.rstrip("/") in ("/admin/errors", "/admin/perflog/ingest")
+    named: set[str] = set()      # said to be the account
+    path_ids: set[str] = set()   # could be one, or a fan, rule or media id
     qaid = request.query_params.get("account_id")
     if qaid:
-        candidates.add(qaid)
-    # Any numeric path segment in the OF account-id shape (5-12 digits).
-    for seg in path.split("/"):
-        if seg.isdigit() and 5 <= len(seg) <= 12:
-            candidates.add(seg)
-    if not candidates:
+        named.add(qaid)
+    if not skip_header_body:
+        haid = request.headers.get("x-account-id")
+        if haid:
+            named.add(haid)
+    segs = [s for s in path.split("/") if s]
+    for i, seg in enumerate(segs):
+        if seg.isdigit() or any(ch.isdigit() or ch == "_" for ch in seg):
+            path_ids.add(seg)
+        elif i >= 2 and (segs[i - 2], segs[i - 1]) in (
+            ("admin", "accounts"),
+            ("admin", "vault"),
+            ("ingest", "transactions"),
+        ):
+            path_ids.add(seg)
+    if (
+        not skip_header_body
+        and request.method in ("POST", "PUT", "PATCH", "DELETE")
+        and "application/json" in (request.headers.get("content-type") or "").lower()
+    ):
+        try:
+            body_bytes = await request.body()
+        except Exception:
+            body_bytes = b""
+
+        async def _receive() -> dict:
+            return {"type": "http.request", "body": body_bytes, "more_body": False}
+
+        request._receive = _receive  # type: ignore[attr-defined]
+        if 0 < len(body_bytes) <= 262144:
+            try:
+                parsed = json.loads(body_bytes)
+            except Exception:
+                parsed = None
+            if isinstance(parsed, dict):
+                for key in ("account_id", "accountId"):
+                    val = parsed.get(key)
+                    if isinstance(val, (str, int)) and not isinstance(val, bool) and str(val):
+                        named.add(str(val))
+    if not (named or path_ids):
         return await call_next(request)
 
     # Own ids are subtracted first — a free set hit, so the common case never
     # touches the filesystem. `is_account` raises rather than guessing if it
     # can't read the tree: a gate that can't answer must not answer "allow".
-    if any(account_registry.is_account(c) for c in candidates - allowed_ids):
+    foreign = (named | path_ids) - allowed_ids
+    if any(account_registry.is_account(c) for c in foreign):
+        return Response("not your account", status_code=403)
+    # A removed account keeps its rows. Its id is also a fan id wherever that
+    # creator writes to one of ours, so a path that cannot hold an account
+    # (/api/of/) or already named ours does not count.
+    if path.startswith("/api/of/") or path_ids & allowed_ids:
+        foreign &= named
+    if foreign and foreign & await _removed_account_ids():
         return Response("not your account", status_code=403)
     return await call_next(request)
 
@@ -504,8 +586,16 @@ async def _share_token_gate(request: Request, call_next):
     share_token = _effective_share_token()
     if not share_token:
         return await call_next(request)
-    if request.url.path == "/health" or request.url.path == "/livez":
+    if request.url.path == "/livez":
         return await call_next(request)
+    if request.url.path == "/health":
+        # Open, but an unproven caller must not ride the anonymous escape hatch.
+        token = _share_gate_passed.set(share_token in (
+            request.cookies.get(_SHARE_COOKIE), request.query_params.get("t")))
+        try:
+            return await call_next(request)
+        finally:
+            _share_gate_passed.reset(token)
     if request.url.path.startswith(_PUBLIC_PREFIXES):
         return await call_next(request)
     if request.url.path in _UNAUTHENTICATED_PATHS:
@@ -937,10 +1027,22 @@ async def _ws_pump_for_account(account_id: str) -> None:
     and Fansly sockets carry their own reconnect-with-backoff loop, so this
     task is only torn down when the account is removed or the server is
     shutting down."""
-    from of_ws import OFWebSocket, register_pump, unregister_pump
+    from of_ws import OFWebSocket, register_pump, resume_state, unregister_pump
+    import events as _sse_events
+
+    def mark(down: bool) -> None:
+        # A restarted account's old task must not overwrite the new one's state.
+        if _account_pumps.get(account_id) in (None, asyncio.current_task()):
+            _sse_events.note_pump_reconnect(account_id, down=down)
+
+    mark(True)
+    marked_down = True
     while True:
         try:
             client = _load_client(account_id)
+            if not marked_down:
+                mark(True)
+                marked_down = True
             meta = account_registry.get_account(account_id) or {}
             nickname = meta.get("nickname") or account_id
             color = meta.get("color")
@@ -955,10 +1057,12 @@ async def _ws_pump_for_account(account_id: str) -> None:
                 ws = FanslyWebSocket(client)
             else:
                 ws = OFWebSocket(client)
+                ws.resume = resume_state(account_id)
             # Publish this live pump so the automation layer can push outbound
             # frames (e.g. the typing indicator) on the same socket. Both
             # platforms share this registry, so `of_ws.emit_typing` finds a
             # Fansly pump the same way (it routes typing over REST).
+            ws.on_gap = lambda ws=ws: mark(ws._live_ws is None)
             register_pump(account_id, ws)
             log.info("ws-pump[%s]: connecting to %s", nickname,
                      "Fansly" if platform == "fansly" else "OF")
@@ -975,9 +1079,16 @@ async def _ws_pump_for_account(account_id: str) -> None:
                         }
                     await _broadcast_event(event)
             finally:
+                ws.on_gap = None
                 unregister_pump(account_id, ws)
+                mark(True)
         except HTTPException as e:
             log.warning("ws-pump[%s]: %s — retry in 30s", account_id, e.detail)
+            # No usable session is not an outage to wait out. Once per outage:
+            # each mark also moves the gap watermark.
+            if marked_down:
+                mark(False)
+                marked_down = False
             await asyncio.sleep(30)
         except asyncio.CancelledError:
             raise
@@ -1030,8 +1141,16 @@ def _stop_account_pump(account_id: str) -> None:
 
 def _do_stop_account_pump(account_id: str) -> None:
     task = _account_pumps.pop(account_id, None)
-    if task and not task.done():
-        task.cancel()
+    if task is None:
+        return
+    task.cancel()
+
+    def clear(_task: asyncio.Task) -> None:
+        import events as _sse_events
+        if account_id not in _account_pumps:
+            _sse_events.note_pump_reconnect(account_id)
+
+    task.add_done_callback(clear)
 
 
 def _restart_account_pump(account_id: str) -> None:
@@ -1140,6 +1259,38 @@ async def _start_event_pumps() -> None:
         log.info("db ready (DATABASE_URL=%s)", _redact(os.environ.get("DATABASE_URL", "(default)")))
     except Exception:
         log.exception("db_init failed — relay will run but SSE/inbox writes will error")
+
+    # Periodic WAL checkpoint off the send path so hard kills / container
+    # recreates bound uncheckpointed frames when only chatterly.db is mounted.
+    from db.engine import wal_checkpoint_loop as _wal_checkpoint_loop
+    _spawn_bg(_wal_checkpoint_loop(), "wal-checkpoint")
+
+    # Chain SIGTERM/SIGINT so open SSE/WS streams close immediately while
+    # uvicorn keeps its graceful-shutdown window open for in-flight HTTP sends.
+    _events_reset_shutdown()
+    if threading.current_thread() is threading.main_thread():
+        for _sig in (signal.SIGTERM, signal.SIGINT):
+            _prev = signal.getsignal(_sig)
+            if _prev == signal.SIG_IGN:
+                continue
+            if callable(_prev) and getattr(_prev, "_chatterly_shutdown_hook", False):
+                continue
+
+            def _make_shutdown_handler(prev_fn, s_num):
+                def _handler(signum, frame):
+                    _events_request_shutdown()
+                    if callable(prev_fn):
+                        prev_fn(signum, frame)
+                    elif prev_fn == signal.SIG_DFL:
+                        signal.signal(s_num, signal.SIG_DFL)
+                        signal.raise_signal(s_num)
+
+                _handler._chatterly_shutdown_hook = True
+                return _handler
+
+            _wrapped = _make_shutdown_handler(_prev, _sig)
+            signal.signal(_sig, _wrapped)
+            _shutdown_signal_hooks.append((_sig, _wrapped, _prev))
 
     # Feature-owned data heals ride here, after the schema is ready and before
     # the automation supervisor can claim jobs. Each is idempotent and states
@@ -1326,6 +1477,11 @@ async def _stop_event_pumps() -> None:
         _automation_exec_task.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await _automation_exec_task
+    try:
+        import automation_executor as _ax
+        await _ax.shutdown_automation_executor()
+    except (asyncio.CancelledError, Exception):
+        log.warning("automation_executor_shutdown_failed", exc_info=True)
     for task in list(_account_pumps.values()):
         if not task.done():
             task.cancel()
@@ -1344,6 +1500,18 @@ async def _stop_event_pumps() -> None:
     # no new events are arriving. Anything still in the queue is dropped.
     with contextlib.suppress(asyncio.CancelledError, Exception):
         await _stop_persist_worker()
+    # Checkpoint WAL and dispose pooled DB connections so chatterly.db holds
+    # every committed row before container exit.
+    _events_request_shutdown()
+    if threading.current_thread() is threading.main_thread():
+        for _sig, _wrapped, _prev in reversed(_shutdown_signal_hooks):
+            if signal.getsignal(_sig) is _wrapped:
+                signal.signal(_sig, _prev)
+        _shutdown_signal_hooks.clear()
+    with contextlib.suppress(Exception):
+        from db.engine import engine as _db_engine, wal_checkpoint_truncate as _wal_checkpoint_truncate
+        await _wal_checkpoint_truncate()
+        await _db_engine.dispose()
 
 
 def _load_client(account_id: str) -> OFClient:
@@ -1900,23 +2068,36 @@ def _priority_lane(account_id: str | None, priority: str | None = None):
             except ValueError: pass
 
 
-def _proxy(call):
+# Dedicated executor for human 1:1 chat sends so saturating the default
+# asyncio.to_thread pool with background automations never queues user sends.
+# 64 workers (created lazily) so hung sends on one account's dead proxy don't
+# exhaust the pool and stall other accounts.
+_USER_SEND_EXECUTOR = ThreadPoolExecutor(
+    max_workers=64, thread_name_prefix="user-send",
+)
+
+
+def _proxy(call, *, account_id: str | None = None, priority: str | None = None):
     """Translate OFAPIError + curl_cffi proxy/network errors into a structured
     502 so the frontend can react, and log a one-liner instead of a 200-line
     traceback for transient proxy failures (cf-tunnel 403s, timeouts, DNS).
 
     Also serializes the upstream call through the per-account priority
     lane, so a bulk background enrichment can't starve a user-initiated
-    fetch (vault open, chat click)."""
+    fetch (vault open, chat click).
+
+    Every `raise … from e` below is load-bearing: `may_have_sent` reads the
+    `__cause__`, and an HTTPException without one counts as never sent."""
     try:
-        aid: str | None = None
-        req = _request_ctx.get()
-        if req is not None:
-            try:
-                aid = _resolve_account_id(req)
-            except HTTPException:
-                aid = None
-        with _priority_lane(aid):
+        aid: str | None = account_id
+        if aid is None:
+            req = _request_ctx.get()
+            if req is not None:
+                try:
+                    aid = _resolve_account_id(req)
+                except HTTPException:
+                    aid = None
+        with _priority_lane(aid, priority=priority):
             return call()
     except OFAPIError as e:
         r = e.response
@@ -1924,10 +2105,14 @@ def _proxy(call):
         body = r.text[:2000] if r is not None else str(e)
         log.warning("upstream error: %s %s", status, body[:200])
         # 502 = bad gateway: we tried, OF didn't like it.
-        raise HTTPException(
+        err = HTTPException(
             status_code=502,
             detail={"upstream_status": status, "upstream_body": body},
         )
+        rc = getattr(r, "redirect_count", 0)
+        if getattr(r, "history", None) or (isinstance(rc, int) and not isinstance(rc, bool) and rc > 0):
+            err._of_redirected = True
+        raise err from e
     except curl_requests.exceptions.ProxyError as e:
         # of_client._http_call already logged the structured details
         # (account, proxy label, endpoint). Surface a clean 502 to the UI.
@@ -1935,19 +2120,19 @@ def _proxy(call):
         raise HTTPException(
             status_code=502,
             detail={"upstream_status": "proxy_unreachable", "upstream_body": str(e)[:500]},
-        )
+        ) from e
     except curl_requests.exceptions.Timeout as e:
         log.warning("upstream_timeout: %s", str(e)[:200])
         raise HTTPException(
             status_code=504,
             detail={"upstream_status": "timeout", "upstream_body": str(e)[:500]},
-        )
+        ) from e
     except curl_requests.exceptions.RequestException as e:
         log.warning("upstream_network_error: %s %s", type(e).__name__, str(e)[:200])
         raise HTTPException(
             status_code=502,
             detail={"upstream_status": "network", "upstream_body": str(e)[:500]},
-        )
+        ) from e
 
 
 async def _of_read(aid: str, call: Callable[[OFClient], Any]) -> Any:
@@ -2030,7 +2215,7 @@ def _probe_account_blocking(aid: str) -> dict[str, Any]:
         c = _load_client(aid)
         me = c.me()
         return {"ok": True, "user_id": me.get("id"), "name": me.get("name"),
-                "proxy": {"label": c.proxy_label, "url": c.proxy_url}}
+                "proxy": {"label": c.proxy_label}}
     except OFAPIError as e:
         r = e.response
         return {"ok": False, "error": "upstream",
@@ -2050,14 +2235,17 @@ async def _probe_account(aid: str) -> dict[str, Any]:
         return await asyncio.to_thread(_probe_account_blocking, aid)
 
 
-async def _health_all_accounts() -> dict[str, Any]:
-    """The `?all_accounts=1` snapshot: one bounded, budgeted probe per account."""
+async def _health_all_accounts(scope: frozenset[str] | None = None) -> dict[str, Any]:
+    """The `?all_accounts=1` snapshot: one bounded, budgeted probe per account
+    in `scope` (None = every account)."""
     rows: list[dict[str, Any]] = []
     # Task → the row it answers, so association is by identity and no ordering
     # or id-uniqueness assumption stands between a probe and its account.
     probes: dict[asyncio.Task, dict[str, Any]] = {}
     for meta in account_registry.list_accounts():
         aid = meta["id"]
+        if scope is not None and aid not in scope:
+            continue
         row: dict[str, Any] = {
             "account_id": aid, "nickname": meta.get("nickname"),
             "color": meta.get("color"),
@@ -2094,11 +2282,19 @@ async def _health_all_accounts() -> dict[str, Any]:
 
 
 def _health_one(request: Request):
-    """The single-account branch, unchanged — and still blocking (`me()` and
-    `egress_ip()` are both OF round-trips), which is why the handler hands it
-    to a thread rather than running it on the loop."""
+    """The single-account branch, still blocking (`me()` and `egress_ip()` are
+    both OF round-trips), which is why the handler hands it to a thread rather
+    than running it on the loop."""
+    scope = _caller_account_scope()
     try:
-        client = _get_client(request)
+        if (scope is None or request.headers.get("x-account-id")
+                or request.query_params.get("account_id")):
+            client = _get_client(request)
+        else:
+            aid = _default_account_in_scope(scope)
+            if not aid:
+                raise HTTPException(status_code=503, detail={"error": "no_active_account"})
+            client = _load_client(aid)
     except HTTPException as e:
         return JSONResponse(status_code=e.status_code, content={"ok": False, **(e.detail if isinstance(e.detail, dict) else {"detail": e.detail})})
     try:
@@ -2110,7 +2306,7 @@ def _health_one(request: Request):
             "error": "upstream",
             "upstream_status": r.status_code if r else None,
             "upstream_body": (r.text[:500] if r else str(e)),
-            "proxy": {"label": client.proxy_label, "url": client.proxy_url},
+            "proxy": {"label": client.proxy_label},
         })
     return {
         "ok": True,
@@ -2119,7 +2315,6 @@ def _health_one(request: Request):
         "name": me.get("name"),
         "proxy": {
             "label": client.proxy_label,
-            "url": client.proxy_url,
             "egress_ip": client.egress_ip(),
         },
         "persist": _events_persist_stats(),
@@ -2130,18 +2325,25 @@ def _health_one(request: Request):
 async def health(request: Request, all_accounts: bool = Query(False, description="Probe every account, not just the requested one")):
     """Never raises 500. Always returns a JSON body the frontend can act on.
 
+    Open for probes: a caller who is not signed in gets liveness + persist
+    counts only, no account data and no OF call.
+
     By default reports the health of the account resolved from
     `X-Account-Id` / `?account_id=` / active. Pass `?all_accounts=1` to get
     the full per-account snapshot, which the UI uses to flag any expired
     sessions in the switcher dropdown."""
+    if _actor_account_ids() is None and not _allow_anonymous_account_access():
+        return {"ok": True, "persist": _events_persist_stats()}
     if all_accounts:
+        scope = _caller_account_scope()
         # AccountsTable's query inherits `retry: 1` (app/components/providers.tsx),
         # so a slow answer can launch a SECOND fan-out on top of the first.
         # Coalescing makes the retry JOIN the in-flight probe instead of doubling
         # it. Legal per relay_coalesce's own rules — a GET, no `X-Employee-Id`,
-        # no attribution — and the key carries no account because the body covers
-        # every account and is identical for every caller.
-        return await relay_coalesce.coalesce(("health_all",), _health_all_accounts)
+        # no attribution — and the key carries the caller's account scope, so only
+        # callers entitled to the same rows share a body.
+        return await relay_coalesce.coalesce(
+            ("health_all", scope), lambda: _health_all_accounts(scope))
     return await asyncio.to_thread(_health_one, request)
 
 
@@ -2248,8 +2450,8 @@ def _img_hash_remember(account_id: str, u: str) -> str:
 
 # ── On-disk image cache ───────────────────────────────────────────────
 #
-# Persistent cache for /img bytes, keyed by hostname+path (signature
-# stripped) so it's shared across all accounts/users. Motivation:
+# Persistent cache for /img bytes, keyed by account + hostname+path (signature
+# stripped) so it's shared across the users of one account. Motivation:
 #
 #   - OF CDN URLs carry a Policy/Signature query string that rotates
 #     every ~hours. The browser HTTP cache keys on the full URL, so
@@ -2259,7 +2461,9 @@ def _img_hash_remember(account_id: str, u: str) -> str:
 #   - This cache keys on host+path → those re-signed URLs become disk
 #     hits. Same physical image, served from disk, no upstream call.
 #   - User A and user B viewing the same chat/profile both hit the same
-#     bytes — cross-session sharing without a CDN round-trip each.
+#     bytes — cross-session sharing without a CDN round-trip each. Never
+#     across accounts: a hit skips the account's own OF fetch, i.e. its
+#     access check.
 #
 # Only stores SMALL FULL responses. Range requests (browser <video>) and
 # 206 partials are never cached — partials would poison the cache, and
@@ -2282,23 +2486,23 @@ _img_cache_skipped_partial: int = 0
 _img_cache_skipped_too_big: int = 0
 _img_cache_write_errors: int = 0
 _img_inflight_lock = threading.Lock()
-_img_inflight: dict[tuple[str, str], threading.Event] = {}
+_img_inflight: dict[str, threading.Event] = {}
 
 
-def _img_inflight_release(key: tuple[str, str], ev: threading.Event) -> None:
+def _img_inflight_release(key: str, ev: threading.Event) -> None:
     with _img_inflight_lock:
         if _img_inflight.get(key) is ev:
             _img_inflight.pop(key, None)
     ev.set()
 
 
-def _img_cache_key(u: str) -> str:
-    """Account-agnostic SHA-1 over host+path. Same physical asset → same
-    key, regardless of which account fetched it or how OF signed the URL."""
+def _img_cache_key(account_id: str, u: str) -> str:
+    """SHA-1 over account + host+path. Same asset for one account → same key,
+    however OF signed the URL."""
     from urllib.parse import urlparse as _urlparse
     parsed = _urlparse(u)
     base = (parsed.hostname or "").lower() + (parsed.path or "")
-    return hashlib.sha1(base.encode("utf-8")).hexdigest()
+    return hashlib.sha1(f"{account_id}\0{base}".encode("utf-8")).hexdigest()
 
 
 def _img_cache_paths(h: str) -> tuple[Path, Path]:
@@ -2308,11 +2512,11 @@ def _img_cache_paths(h: str) -> tuple[Path, Path]:
     return sub / f"{h}.bin", sub / f"{h}.ct"
 
 
-def _img_cache_lookup(u: str) -> tuple[Path, str] | None:
+def _img_cache_lookup(account_id: str, u: str) -> tuple[Path, str] | None:
     """Returns (bytes_path, content_type) if a complete cache entry exists,
     else None. A complete entry has BOTH .bin and .ct present — half-written
     state is invisible (writers use unique .tmp paths and atomic rename)."""
-    h = _img_cache_key(u)
+    h = _img_cache_key(account_id, u)
     bin_p, ct_p = _img_cache_paths(h)
     if not bin_p.is_file() or not ct_p.is_file():
         return None
@@ -2345,13 +2549,13 @@ def _img_cache_touch(bin_p: Path, ct_p: Path) -> None:
         pass
 
 
-def _img_cache_write(u: str, content_type: str, data: bytes) -> bool:
+def _img_cache_write(account_id: str, u: str, content_type: str, data: bytes) -> bool:
     """Atomically write `data` for `u` to the cache. Unique .tmp filename
     + rename means concurrent writers for the same hash don't corrupt
     each other (last writer wins, identical bytes either way). Returns
     True on success."""
     global _img_cache_writes, _img_cache_write_errors
-    h = _img_cache_key(u)
+    h = _img_cache_key(account_id, u)
     bin_p, ct_p = _img_cache_paths(h)
     try:
         bin_p.parent.mkdir(parents=True, exist_ok=True)
@@ -2530,7 +2734,7 @@ def _pin_one_media_blocking(account_id: str, media_id: str, urls: list[str]) -> 
             continue
         if not any(host.endswith(s) for s in _ALLOWED_CDN_SUFFIXES):
             continue
-        seen.setdefault(_img_cache_key(u), u)
+        seen.setdefault(_img_cache_key(account_id, u), u)
         if len(seen) >= _IMG_PIN_MAX_URLS:
             break
     if not seen:
@@ -2544,7 +2748,7 @@ def _pin_one_media_blocking(account_id: str, media_id: str, urls: list[str]) -> 
         # Already on disk (e.g. re-sending a vault asset we've served
         # before) → no fetch, just pin the existing entry so the evictor
         # protects it for the warm-up window.
-        if _img_cache_lookup(u) is not None:
+        if _img_cache_lookup(account_id, u) is not None:
             pinned.add(k)
             _img_pins_skipped_existing += 1
             continue
@@ -2561,7 +2765,7 @@ def _pin_one_media_blocking(account_id: str, media_id: str, urls: list[str]) -> 
             if not (0 < len(data) <= _IMG_CACHE_MAX_BYTES):
                 continue
             ct = r.headers.get("Content-Type", "application/octet-stream")
-            if _img_cache_write(u, ct, data):
+            if _img_cache_write(account_id, u, ct, data):
                 pinned.add(k)
                 _img_pins_fetched += 1
         except Exception:
@@ -2692,7 +2896,7 @@ async def admin_errors_create(request: Request, body: _AppErrorBody = Body(...))
                 account_id=account_id[:64] if account_id else None,
                 employee_id=body.employee_id,
                 user_agent=body.user_agent[:512] if body.user_agent else None,
-                context_json=json.dumps(body.context)[:16384] if body.context else None,
+                context_json=_encode_client_meta(body.context, 16384) if body.context else None,
             )
             s.add(row)
             await s.commit()
@@ -2745,17 +2949,27 @@ async def admin_errors_list(
     limit: int = Query(50, ge=1, le=500),
     since_hours: int = Query(24, ge=1, le=720),
     source: str | None = Query(None, description="Filter by 'browser' or 'server'"),
+    include_details: bool = Query(True, description="When false, return count only with empty list"),
 ) -> dict[str, Any]:
     """Recent errors, newest first. `since_hours` defaults to 24h so the
     TopNav badge can count today's errors cheaply."""
     from db.engine import get_session
     from db.models import AppError
-    from sqlalchemy import select, and_
+    from sqlalchemy import func, select
     cutoff = datetime.utcnow() - timedelta(hours=since_hours)
     scope = _app_error_scope()
     if scope is not None and not scope:
         return {"count": 0, "since_hours": since_hours, "list": []}
     async with get_session() as s:
+        if not include_details:
+            sub = select(AppError.id).where(AppError.occurred_at >= cutoff)
+            if scope is not None:
+                sub = sub.where(AppError.account_id.in_(scope))
+            if source:
+                sub = sub.where(AppError.source == source)
+            sub = sub.order_by(AppError.occurred_at.desc()).limit(limit).subquery()
+            cnt = (await s.execute(select(func.count()).select_from(sub))).scalar_one()
+            return {"count": int(cnt or 0), "since_hours": since_hours, "list": []}
         stmt = select(AppError).where(AppError.occurred_at >= cutoff)
         if scope is not None:
             stmt = stmt.where(AppError.account_id.in_(scope))
@@ -2778,7 +2992,7 @@ async def admin_errors_list(
                     "account_id": r.account_id,
                     "employee_id": r.employee_id,
                     "user_agent": r.user_agent,
-                    "context": json.loads(r.context_json) if r.context_json else None,
+                    "context": _safe_load_perflog_meta(r.context_json),
                 }
                 for r in rows
             ],
@@ -2795,6 +3009,79 @@ _PERFLOG_RETAIN_S = int(os.environ.get("PERFLOG_RETAIN_S", str(7 * 24 * 60 * 60)
 _PERFLOG_EVICT_INTERVAL_S = 60 * 60
 _PERFLOG_BATCH_MAX = 500
 _PERFLOG_META_MAX_BYTES = 4 * 1024
+_PERFLOG_STRIP_KEYS = frozenset({
+    "fanid", "fan_id", "accountid", "account_id", "username", "fanname",
+    "fan_name", "creatorname", "creator_name", "query", "firsttileid",
+    "first_tile_id", "fan_username", "creator_username", "before_id", "beforeid",
+})
+_PERFLOG_ROUTE_KEYS = frozenset({
+    "route", "referrer", "url", "from", "to", "fromroute", "toroute",
+})
+import re as _perflog_re
+
+_PERFLOG_CHAT_USER_RE = _perflog_re.compile(r"^/chat/[^/]+/u/[^/]+(?:/.*)?$")
+_PERFLOG_CHAT_FAN_RE = _perflog_re.compile(r"^/chat/[^/]+/[^/]+(?:/.*)?$")
+_PERFLOG_ID_SEG_RE = _perflog_re.compile(r"(?<=/)(\d{3,}|[0-9a-fA-F]{8}-[0-9a-fA-F-]{27})(?=/|$)")
+
+
+def _sanitize_perflog_route(raw: str) -> str:
+    from urllib.parse import urlsplit
+    parsed = urlsplit(raw)
+    if parsed.scheme and parsed.netloc and parsed.path in ("", "/"):
+        return f"{parsed.scheme}://{parsed.netloc}"[:256]
+    path = parsed.path or "/"
+    if _PERFLOG_CHAT_USER_RE.match(path):
+        return "/chat/:account/u/:user"
+    if _PERFLOG_CHAT_FAN_RE.match(path):
+        return "/chat/:account/:fan"
+    return _PERFLOG_ID_SEG_RE.sub(":id", path)[:256]
+
+
+def _sanitize_perflog_value(v: Any) -> Any:
+    if isinstance(v, dict):
+        return _sanitize_perflog_meta(v)
+    if isinstance(v, list):
+        return [_sanitize_perflog_value(item) for item in v]
+    if isinstance(v, str) and ("?t=" in v or "&t=" in v):
+        return _without_share_token(v)
+    return v
+
+
+def _sanitize_perflog_meta(meta: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(meta, dict):
+        return None
+    out: dict[str, Any] = {}
+    for k, v in meta.items():
+        kl = str(k).lower()
+        if kl in _PERFLOG_STRIP_KEYS:
+            continue
+        if kl in _PERFLOG_ROUTE_KEYS and isinstance(v, str):
+            out[k] = _sanitize_perflog_route(v)
+        else:
+            out[k] = _sanitize_perflog_value(v)
+    return out
+
+
+def _safe_load_perflog_meta(raw: str | None) -> Any:
+    if not raw:
+        return None
+    try:
+        return _load_client_json(raw)
+    except ValueError:
+        return {"_truncated": True}
+
+
+def _encode_client_meta(meta: Any, max_len: int) -> str | None:
+    """Sanitized JSON for a client-supplied bag; over `max_len` a marker, never
+    cut-off JSON."""
+    try:
+        cleaned = _sanitize_perflog_meta(meta)
+        if cleaned is None:
+            return None
+        encoded = json.dumps(cleaned, default=str)
+    except (TypeError, ValueError):
+        return None
+    return encoded if len(encoded) <= max_len else json.dumps({"_truncated": True})
 
 
 class _PerfLogEventBody(BaseModel):
@@ -2831,30 +3118,26 @@ async def admin_perflog_ingest(request: Request, body: _PerfLogIngestBody = Body
         return {"ok": True, "inserted": 0}
     events = body.events[:_PERFLOG_BATCH_MAX]
 
-    # Best-effort identity backfill from headers (employee picker writes
-    # X-Employee-Id on every relayed call; X-Account-Id rides scope).
     hdr_employee_raw = request.headers.get("x-employee-id")
     try:
         hdr_employee_id: int | None = int(hdr_employee_raw) if hdr_employee_raw else None
     except ValueError:
         hdr_employee_id = None
-    hdr_account_id = request.headers.get("x-account-id") or None
 
     employee_id = body.employeeId if body.employeeId is not None else hdr_employee_id
-    account_id = body.accountId if body.accountId else hdr_account_id
 
     try:
         async with get_session() as s:
             for e in events:
-                meta_str: str | None = None
-                if e.meta is not None:
-                    try:
-                        meta_str = json.dumps(e.meta, default=str)[:_PERFLOG_META_MAX_BYTES]
-                    except (TypeError, ValueError):
-                        meta_str = None
-                # The body tabId is per-batch; fall back to per-event if a
-                # client ever wants to ship cross-tab batches (today they
-                # don't — but keeping the schema honest).
+                raw_meta = e.meta if isinstance(e.meta, dict) else None
+                claimed_raw = (
+                    (raw_meta.get("accountId") or raw_meta.get("account_id"))
+                    if raw_meta is not None
+                    else None
+                )
+                claimed = str(claimed_raw) if claimed_raw is not None else body.accountId
+                account_id = _app_error_account(request, claimed)
+                meta_str = _encode_client_meta(e.meta, _PERFLOG_META_MAX_BYTES)
                 tab_id = (e.tabId or body.tabId)[:64]
                 s.add(PerfEventRow(
                     tab_id=tab_id,
@@ -2889,9 +3172,15 @@ async def admin_perflog_recent(
     from db.models import PerfEventRow
     from sqlalchemy import select
 
+    scope = _app_error_scope()
+    if scope is not None and not scope:
+        return {"count": 0, "since_minutes": since_minutes, "list": []}
+
     cutoff = datetime.utcnow() - timedelta(minutes=since_minutes)
     async with get_session() as s:
         stmt = select(PerfEventRow).where(PerfEventRow.received_at >= cutoff)
+        if scope is not None:
+            stmt = stmt.where(PerfEventRow.account_id.in_(scope))
         if kind:
             stmt = stmt.where(PerfEventRow.kind == kind)
         if tab_id:
@@ -2915,7 +3204,7 @@ async def admin_perflog_recent(
                     "received_at": r.received_at.isoformat() + "Z",
                     "employee_id": r.employee_id,
                     "account_id": r.account_id,
-                    "meta": json.loads(r.meta_json) if r.meta_json else None,
+                    "meta": _safe_load_perflog_meta(r.meta_json),
                 }
                 for r in rows
             ],
@@ -3470,24 +3759,24 @@ def _proxy_image_as(request: Request, u: str, aid: str):
     range_hdr = request.headers.get("range") or request.headers.get("Range")
 
     # Disk-cache fast path: only safe when the client wants the WHOLE
-    # asset (no Range). Cached bytes are account-agnostic — once we have
-    # them, the upstream signature is irrelevant for serving them again.
+    # asset (no Range). Cached per account — once we have them, the upstream
+    # signature is irrelevant for serving them again to that account.
     # Skipped on Range because we don't store partials.
     if not range_hdr:
         global _img_cache_hits, _img_cache_misses, _img_cache_collapsed
-        hit = _img_cache_lookup(u)
+        hit = _img_cache_lookup(aid, u)
         if hit is not None:
             _img_cache_hits += 1
-            return _serve_cached(hit, u, label="HIT")
+            return _serve_cached(hit, aid, u, label="HIT")
         _img_cache_misses += 1
 
-    # Single-flight non-Range misses per (account_id, _img_cache_key): waiters
+    # Single-flight non-Range misses per _img_cache_key (account-scoped): waiters
     # park outside IMG_FETCH so a herd for one asset uses 1 lane slot and 1
     # upstream fetch, then serves the cached file (never sharing StreamingResponse).
-    sf_key: tuple[str, str] | None = None
+    sf_key: str | None = None
     sf_ev: threading.Event | None = None
     if not range_hdr:
-        key = (aid, _img_cache_key(u))
+        key = _img_cache_key(aid, u)
         with _img_inflight_lock:
             existing_ev = _img_inflight.get(key)
             if existing_ev is None:
@@ -3496,10 +3785,10 @@ def _proxy_image_as(request: Request, u: str, aid: str):
                 sf_key = key
         if existing_ev is not None:
             existing_ev.wait(timeout=admission.IMG_FETCH.wait_s)
-            hit = _img_cache_lookup(u)
+            hit = _img_cache_lookup(aid, u)
             if hit is not None:
                 _img_cache_collapsed += 1
-                return _serve_cached(hit, u, label="COLLAPSED")
+                return _serve_cached(hit, aid, u, label="COLLAPSED")
 
     # Every exit before `_stream_upstream` returns MUST close `r` (expired-sig
     # 403s otherwise leak sockets), exit `held` (a leaked lane slot drains the
@@ -3526,7 +3815,7 @@ def _proxy_image_as(request: Request, u: str, aid: str):
         held_acquired = True
 
         if not range_hdr:
-            hit = _img_cache_lookup(u)
+            hit = _img_cache_lookup(aid, u)
             if hit is not None:
                 held.exit()
                 held_acquired = False
@@ -3534,7 +3823,7 @@ def _proxy_image_as(request: Request, u: str, aid: str):
                     _img_inflight_release(sf_key, sf_ev)
                     sf_key = sf_ev = None
                 _img_cache_collapsed += 1
-                return _serve_cached(hit, u, label="COLLAPSED")
+                return _serve_cached(hit, aid, u, label="COLLAPSED")
 
         try:
             r = client.http.get(
@@ -3548,8 +3837,8 @@ def _proxy_image_as(request: Request, u: str, aid: str):
             raise HTTPException(status_code=r.status_code, detail="upstream non-2xx")
         inflight = (sf_key, sf_ev) if sf_key is not None and sf_ev is not None else None
         return _stream_upstream(
-            r, u, held, range_hdr,
-            account_id_hdr=aid if request.headers.get("x-account-id") else "",
+            r, u, held, range_hdr, aid=aid,
+            emit_hash=bool(request.headers.get("x-account-id")),
             inflight=inflight)
     except BaseException:
         if r is not None:
@@ -3562,7 +3851,7 @@ def _proxy_image_as(request: Request, u: str, aid: str):
         raise
 
 
-def _serve_cached(hit: tuple[Path, str], u: str, *, label: str) -> FileResponse:
+def _serve_cached(hit: tuple[Path, str], aid: str, u: str, *, label: str) -> FileResponse:
     """Serve bytes we already have on disk.
 
     `label` rides out as `X-Img-Cache` and is the only thing that differs
@@ -3573,7 +3862,7 @@ def _serve_cached(hit: tuple[Path, str], u: str, *, label: str) -> FileResponse:
     bin_p, ct_cached = hit
     # Keep popular entries warm: age by last-access, not last-write, so a hot
     # vault preview isn't evicted out from under live use.
-    _img_cache_touch(*_img_cache_paths(_img_cache_key(u)))
+    _img_cache_touch(*_img_cache_paths(_img_cache_key(aid, u)))
     return FileResponse(
         str(bin_p),
         media_type=ct_cached,
@@ -3585,32 +3874,52 @@ def _serve_cached(hit: tuple[Path, str], u: str, *, label: str) -> FileResponse:
     )
 
 
+# Off-loop upstream close + lane exit for /img streams. Not AnyIO's default
+# pool: blocked /img requests wait there, and cleanup must not queue behind them.
+_IMG_CLOSE_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="img-close")
+
+
 class _ReleasingStreamingResponse(StreamingResponse):
-    """StreamingResponse whose ASGI `__call__` always runs `on_done` on exit.
+    """StreamingResponse that runs `on_disconnect` + `on_done` once, on exit or
+    as soon as the client disconnects.
 
     Starlette runs sync generators in a threadpool and does not close them
-    deterministically on client disconnect (leaving `finally` until GC), so
-    releasing upstream sockets, single-flight entries, and admission slots from
-    `__call__`'s `finally` prevents leaks when a browser aborts mid-fetch.
+    deterministically on client disconnect (leaving `finally` until GC), and its
+    own exit waits for the blocked iterator's next chunk. So the disconnect is
+    acted on where Starlette's listener sees it: `on_disconnect` (non-blocking)
+    runs on the loop, `on_done` (blocking close) on _IMG_CLOSE_POOL.
     """
 
-    def __init__(self, *args: Any, on_done: Any, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, on_disconnect: Any, on_done: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
+        self._on_disconnect = on_disconnect
         self._on_done = on_done
+        self._done: asyncio.Future | None = None
+
+    def _release(self) -> asyncio.Future:
+        if self._done is None:
+            self._on_disconnect()
+            self._done = asyncio.get_running_loop().run_in_executor(_IMG_CLOSE_POOL, self._on_done)
+        return self._done
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        async def _receive() -> Any:
+            msg = await receive()
+            if msg.get("type") == "http.disconnect":
+                self._release()
+            return msg
+
         try:
-            await super().__call__(scope, receive, send)
+            await super().__call__(scope, _receive, send)
         finally:
-            import anyio
-            with anyio.CancelScope(shield=True):
-                await anyio.to_thread.run_sync(self._on_done)
+            await asyncio.shield(self._release())
 
 
 def _stream_upstream(r: Any, u: str, held: admission.Lane,
                      range_hdr: str | None, *,
-                     account_id_hdr: str,
-                     inflight: tuple[tuple[str, str], threading.Event] | None = None) -> StreamingResponse:
+                     aid: str,
+                     emit_hash: bool,
+                     inflight: tuple[str, threading.Event] | None = None) -> StreamingResponse:
     """Wrap a live upstream response as a streamed reply, releasing `r`,
     `inflight`, and `held` once on completion OR client disconnect."""
     ct = r.headers.get("Content-Type", "application/octet-stream")
@@ -3627,9 +3936,9 @@ def _stream_upstream(r: Any, u: str, held: admission.Lane,
     # Stable hash exposed back to the browser so the frontend can pivot
     # to /img/by-hash/<h> on subsequent renders — same image, same key,
     # even after OF rotates the upstream signature.
-    if account_id_hdr:
+    if emit_hash:
         try:
-            h_stable = _img_hash_remember(account_id_hdr, u)
+            h_stable = _img_hash_remember(aid, u)
             out_headers["X-Img-Hash"] = h_stable
         except Exception:
             # Hashing should never fail (urlparse + sha1), but if it does
@@ -3669,6 +3978,7 @@ def _stream_upstream(r: Any, u: str, held: admission.Lane,
     # unbounded memory for a video that slipped past the host filter.
     out_headers["X-Img-Cache"] = "MISS" if not range_hdr else "BYPASS"
     cache_buffer: bytearray | None = None
+    advertised = 0
     if not range_hdr and r.status_code == 200:
         try:
             advertised = int(r.headers.get("Content-Length") or 0)
@@ -3683,18 +3993,17 @@ def _stream_upstream(r: Any, u: str, held: admission.Lane,
         global _img_cache_skipped_partial
         _img_cache_skipped_partial += 1
 
-    flight_lock = threading.Lock()
-    flight_released = False
-
     def _release_flight() -> None:
-        nonlocal flight_released
-        if inflight is None:
-            return
-        with flight_lock:
-            if flight_released:
-                return
-            flight_released = True
-        _img_inflight_release(*inflight)
+        if inflight is not None:
+            _img_inflight_release(*inflight)
+
+    # Set before r.close() on disconnect: a closed upstream can end iter_content
+    # cleanly, and that truncated body must not be cached.
+    closing = threading.Event()
+
+    def _on_disconnect() -> None:
+        closing.set()
+        _release_flight()
 
     release_lock = threading.Lock()
     released = False
@@ -3758,9 +4067,10 @@ def _stream_upstream(r: Any, u: str, held: admission.Lane,
             _img_active = max(0, _img_active - 1)
             # Only persist when the full upstream body landed cleanly.
             # Aborted/truncated bodies must never enter the cache.
-            if completed and not aborted and local_buf is not None and len(local_buf) > 0:
+            if (completed and not aborted and not closing.is_set() and local_buf
+                    and (not advertised or len(local_buf) == advertised)):
                 try:
-                    _img_cache_write(u, ct, bytes(local_buf))
+                    _img_cache_write(aid, u, ct, bytes(local_buf))
                 except Exception:
                     log.warning("img cache write failed (u=%s)", u[:120], exc_info=True)
             _release_all()
@@ -3770,6 +4080,7 @@ def _stream_upstream(r: Any, u: str, held: admission.Lane,
         media_type=ct,
         status_code=r.status_code,
         headers=out_headers,
+        on_disconnect=_on_disconnect,
         on_done=_release_all,
     )
 
@@ -3807,6 +4118,26 @@ def proxy_image_by_hash(request: Request, h: str):
     return _proxy_image_as(request, u, hash_aid)
 
 
+def _caller_account_scope() -> frozenset[str] | None:
+    user = _get_request_user()
+    if user is not None:
+        return None if user.is_admin else user.account_ids
+    chatter = _get_request_chatter()
+    if chatter is not None:
+        return chatter.account_ids
+    return None
+
+
+def _default_account_in_scope(scope: frozenset[str] | None) -> str | None:
+    """The active account, or the caller's own best one when that is foreign."""
+    aid = account_registry.get_active_account_id()
+    if scope is None or not aid or aid in scope:
+        return aid
+    own = [m for m in account_registry.list_accounts() if m["id"] in scope]
+    own.sort(key=lambda m: not m.get("has_session"))
+    return own[0]["id"] if own else None
+
+
 @app.get("/admin/lanes")
 def admin_lanes() -> dict[str, Any]:
     """Every concurrency ceiling in the process, in one read, for the Lanes tab.
@@ -3828,6 +4159,12 @@ def admin_lanes() -> dict[str, Any]:
     value is actually changed, which is at boot, where a bad number costs a
     restart instead of an outage.
     """
+    scope = _caller_account_scope()
+    live_count = (
+        len(_account_lanes)
+        if scope is None
+        else sum(1 for aid in _account_lanes if aid in scope)
+    )
     return {
         "lanes": admission.describe(),
         "account_lanes": admin_priority_lane_stats(),
@@ -3835,7 +4172,7 @@ def admin_lanes() -> dict[str, Any]:
         # state it so the tab can explain what it is showing.
         "account_cap_total": _ACCOUNT_LANE_TOTAL,
         "account_cap_background": _ACCOUNT_LANE_BACKGROUND,
-        "accounts_live": len(_account_lanes),
+        "accounts_live": live_count,
     }
 
 
@@ -3879,9 +4216,28 @@ def admin_priority_lane_stats() -> dict:
             "saturated": st["in_flight"] >= _ACCOUNT_LANE_TOTAL,
         }
 
+    scope = _caller_account_scope()
     snap = _lane_stats_snapshot()
-    overall = _view(snap["overall"])
-    rows = {aid: _view(st) for aid, st in snap["accounts"].items()}
+    if scope is None:
+        overall = _view(snap["overall"])
+    else:
+        scoped_fleet = _new_lane_stat()
+        for aid in scope & snap["accounts"].keys():
+            row = snap["accounts"][aid]
+            _merge_lane_row(scoped_fleet, row)
+            scoped_fleet["in_flight"] += row["in_flight"]
+            scoped_fleet["bg_in_flight"] += row["bg_in_flight"]
+        overall = _view(scoped_fleet)
+    rows = {
+        aid: _view(st)
+        for aid, st in snap["accounts"].items()
+        if scope is None or aid in scope
+    }
+    lanes_count = (
+        len(_account_lanes)
+        if scope is None
+        else sum(1 for aid in _account_lanes if aid in scope)
+    )
     # The fleet-wide row's `saturated`/peaks are sums across accounts, not a
     # cap breach — the cap is per account, so drop the flag there.
     overall.pop("saturated", None)
@@ -3893,7 +4249,7 @@ def admin_priority_lane_stats() -> dict:
         "boots": snap["boots"],
         "persisted_to": str(_LANE_STATS_PATH) if _LANE_STATS_PATH else None,
         "persist_error": _lane_stats_load_error or _lane_stats_write_error,
-        "lanes": len(_account_lanes),
+        "lanes": lanes_count,
         "rejections": 0,
         "overall": overall,
         "accounts": dict(sorted(
@@ -4425,6 +4781,8 @@ def proxy_image_scrub(
 ):
     """Returns the i-th frame of the 12-frame storyboard for video `u`.
     First call builds; subsequent calls serve from disk."""
+    assert_principal()
+    assert_account_owned(_resolve_account_id(request))
     from urllib.parse import urlparse as _urlparse
     parsed = _urlparse(u)
     if parsed.scheme not in ("http", "https"):
@@ -4463,6 +4821,7 @@ def proxy_image_scrub(
 
 @app.post("/img/scrub/cancel")
 def cancel_storyboard_build(
+    request: Request,
     u: str = Query(..., description="Signed OF video URL whose in-flight storyboard build should be cancelled"),
     sid: str | None = Query(None, description="Per-hover session id from the matching /img/scrub request. Cancellation is scoped to this session — a missing or unknown sid is a no-op (intentional: stale cancels from a previous hover must not abort fresh builds for the same video)."),
 ):
@@ -4477,6 +4836,11 @@ def cancel_storyboard_build(
 
     Browser fires this on hover end (useEffect cleanup in VaultPicker).
     Fire-and-forget; the browser doesn't wait for or read the response."""
+    assert_principal()
+    # Callers send no account id and a cancel returns no data: an active-account
+    # fallback would 403 every owner of another account.
+    if request.headers.get("x-account-id") or request.query_params.get("account_id"):
+        assert_account_owned(_resolve_account_id(request))
     from urllib.parse import urlparse as _urlparse
     parsed = _urlparse(u)
     if parsed.scheme not in ("http", "https"):
@@ -5056,11 +5420,35 @@ class SendMessageBody(BaseModel):
 # FastAPI/Pydantic build a deferred TypeAdapter from a ForwardRef at decoration
 # time — if the class is defined later in the file nothing ever resolves it, and
 # `/openapi.json` blows up with "is not fully defined" (PydanticUserError).
+_MASS_MAX_INT64 = (1 << 63) - 1
+
+
+def _parse_canonical_fan_id(v: Any) -> int:
+    """Accept a positive int or canonical base-10 int64 string (matching
+    `smart_lists_api._wire_fan_id` for >2^53-1 IDs) while rejecting booleans,
+    0, negatives, floats, leading zeros, whitespace, and >int64 max."""
+    if isinstance(v, bool):
+        raise ValueError("fan id must be a positive integer")
+    if isinstance(v, int):
+        if 1 <= v <= _MASS_MAX_INT64:
+            return v
+        raise ValueError("fan id out of range")
+    if isinstance(v, str):
+        if 1 <= len(v) <= 19 and v.isascii() and v.isdigit() and v[0] != "0":
+            n = int(v)
+            if 1 <= n <= _MASS_MAX_INT64:
+                return n
+    raise ValueError("fan id must be a positive integer or canonical base-10 string")
+
+
+_CanonicalFanId = Annotated[int, BeforeValidator(_parse_canonical_fan_id)]
+
+
 class _MassMessageBody(BaseModel):
     text: str
     user_lists: list[int] = Field(default_factory=list)
-    included_users: list[int] = Field(default_factory=list)
-    excluded_users: list[int] = Field(default_factory=list)
+    included_users: list[_CanonicalFanId] = Field(default_factory=list)
+    excluded_users: list[_CanonicalFanId] = Field(default_factory=list)
     price: float = Field(0, ge=0)
     locked_text: bool = False
     # Mirror SendMessageBody: int = vault id, dict = fresh-upload claim
@@ -5082,13 +5470,20 @@ async def _open_mass_run(
     included_users: list[int],
     excluded_users: list[int],
     excluded_user_lists: list | None = None,
+    custom_excluded_user_lists: list | None = None,
+    online_only: bool = False,
+    filters: dict | None = None,
+    scheduled_date: str | None = None,
     funnel_id: int | None = None,
+    origin: str = "legacy",
+    is_follow_up: bool = False,
 ) -> tuple[int | None, int | None]:
     """Resolve X-Employee-Id and mint a `mass_runs` row for the caller's
     already-resolved account so every per-fan outbound row downstream can
     reference it. Returns `(employee_id, mass_run_id)` —
-    `mass_run_id` may be None if the mint failed (the broadcast still proceeds;
-    attribution degrades to NULL, same fallback as the single-fan path)."""
+    `mass_run_id` may be None if the mint failed (the broadcast still proceeds,
+    unless it names OF lists on the queue route; attribution degrades to NULL, same
+    fallback as the single-fan path)."""
     # Resolves header (owner) OR chatter mirror Employee under the
     # account's owner. Chatters never carry X-Employee-Id and the header
     # is the only way the old path knew "who sent this"; without this
@@ -5097,20 +5492,36 @@ async def _open_mass_run(
     from employees import resolve_outbound_employee_id
     employee_id = await resolve_outbound_employee_id(request, account_id)
 
+    has_live = bool(user_lists or online_only or filters)
+    frozen_recipients = (
+        [int(u) for u in included_users]
+        if origin == "queue" and included_users and not has_live
+        else None
+    )
     audience_filter = json.dumps({
+        "origin": origin,
+        "is_follow_up": bool(is_follow_up),
         "user_lists": user_lists,
         "included_users": included_users,
+        "frozen_recipients": frozen_recipients,
         "excluded_users": excluded_users,
         # The audience actually SENT is wider than the three keys above: OF has
         # no per-user exclusion field for a list audience, so the excluded ids
         # ride in the Auto_Exclude list attached here. Forensics only — who
         # RECEIVED the blast is recorded on `recipients_json` at close.
         "excluded_user_lists": list(excluded_user_lists or []),
+        "custom_excluded_user_lists": list(
+            (excluded_user_lists if custom_excluded_user_lists is None else custom_excluded_user_lists) or []
+        ),
+        "online_only": bool(online_only),
+        "filters": filters,
+        "scheduled_date": scheduled_date,
     })
     mass_run_id: int | None = None
     try:
         from db.engine import get_session
         from db.models import MassRun
+        pending_id: int | None = None
         async with get_session() as s:
             run = MassRun(
                 account_id=str(account_id),
@@ -5122,10 +5533,28 @@ async def _open_mass_run(
             )
             s.add(run)
             await s.flush()
-            mass_run_id = int(run.id)
+            pending_id = int(run.id)
+        # Only publish mass_run_id AFTER the session committed cleanly — if
+        # commit fails and rolls back, SQLite/PG may reuse the flushed id for
+        # another account's run.
+        mass_run_id = pending_id
     except Exception:
         log.exception("mass_runs mint failed (account=%s)", account_id)
     return employee_id, mass_run_id
+
+
+def _mass_refusal_reason(result: Any) -> str | None:
+    """Why upstream refused a broadcast in a 200 body, None when it did not."""
+    if not isinstance(result, dict):
+        return None
+    if "success" in result and result["success"] is not True:
+        reason = result.get("skipped") or result.get("error") or f"success={result.get('success')!r}"
+        return f"upstream refused mass broadcast ({reason})"
+    if result.get("skipped"):
+        return f"upstream skipped mass broadcast ({result.get('skipped')})"
+    if result.get("error"):
+        return f"upstream returned error for mass broadcast ({result.get('error')})"
+    return None
 
 
 async def _close_mass_run(
@@ -5247,24 +5676,48 @@ async def _close_mass_run(
     # ── 3) Close the run. reply_mass_funnel only anchors on status='ok'
     #      runs, and the Mass Messages tab joins the broadcast cache on
     #      queue_id — mirror send_mass_message's close step.
-    queue_id = result.get("id") if isinstance(result, dict) else None
+    from audiences import _valid_pos_int
+    raw_qid = result.get("id") if isinstance(result, dict) else None
+    queue_id = _valid_pos_int(raw_qid)
+    refused = _mass_refusal_reason(result) is not None
+    closed_ok = False
     try:
         from db.engine import get_session
         from db.models import MassRun
+        from sqlalchemy import update
+        vals: dict[str, Any] = {
+            "status": "error" if refused else "ok",
+            "completed_at": datetime.utcnow(),
+        }
+        if queue_id is not None and not refused:
+            vals["queue_id"] = queue_id
+        if not scheduled and not refused:
+            vals["body"] = text or ""
+            vals["sent_at"] = created_at
+            if recipient_ids and (
+                audience is None
+                or not (audience.get("user_lists") or audience.get("online_only") or audience.get("filters"))
+            ):
+                excl_ids = {
+                    int(x) for x in ((audience or {}).get("excluded_users") or [])
+                    if _valid_pos_int(x) is not None
+                }
+                wire_ids = [int(x) for x in recipient_ids if int(x) not in excl_ids]
+                vals["recipients_json"] = json.dumps(wire_ids) if wire_ids else None
+        updated_rows = 0
         async with get_session() as s:
-            mr = await s.get(MassRun, mass_run_id)
-            if mr is not None:
-                mr.status = "ok"
-                mr.completed_at = datetime.utcnow()
-                if queue_id is not None:
-                    mr.queue_id = int(queue_id)
-                if not scheduled:
-                    # The splice record — mirror send_mass_message's close step.
-                    # A SCHEDULED send leaves both NULL: it has not gone out, so
-                    # there is no line on anyone's thread yet and a `sent_at` in
-                    # the future would put one there.
-                    mr.body = text or ""
-                    mr.sent_at = created_at
+            res = await s.execute(
+                update(MassRun)
+                .where(
+                    MassRun.id == mass_run_id,
+                    MassRun.account_id == str(account_id),
+                    MassRun.status == "running",
+                )
+                .values(**vals)
+            )
+            updated_rows = int(res.rowcount or 0)
+        # Only report close success AFTER commit succeeded conditionally on this account's running row.
+        closed_ok = updated_rows == 1
     except Exception:
         log.exception("mass run close failed (account=%s run=%s)", account_id, mass_run_id)
 
@@ -5273,7 +5726,8 @@ async def _close_mass_run(
     # human is watching this response. It fails closed on its own (None →
     # `recipients_json` stays NULL → the run is never spliced), so there is
     # nothing for the request to wait on and nothing it could do about a failure.
-    if audience is not None and not scheduled:
+    if (audience is not None and not scheduled
+            and (audience.get("user_lists") or audience.get("online_only") or audience.get("filters"))):
         async def _record_recipients() -> None:
             try:
                 from attribution import stamp_mass_recipients
@@ -5297,6 +5751,7 @@ async def _close_mass_run(
                             "the blast is sent, it just will not be spliced",
                             account_id, mass_run_id, exc_info=True)
         _spawn_bg(_record_recipients(), f"mass-recipients-{mass_run_id}")
+    return closed_ok
 
 
 @app.post("/api/of/v2/chats/messages")
@@ -5312,33 +5767,60 @@ async def of_send_mass(
     WS pump intentionally skips outbound chat_message events, so this is
     the single producer of outbound persistence for broadcasts."""
     account_id = _resolve_account_id(request)
+    import subscriber_roster as _sr
+    if _sr.account_platform(account_id) == "fansly":
+        raise HTTPException(
+            422,
+            "Fansly does not support mass broadcasts via /chats/messages "
+            "(explicit recipients and Smart List mass sends are OnlyFans-only).",
+        )
+    if body.user_lists and body.excluded_users:
+        # OF has no per-fan exclusion on a list audience; only /messages/queue mirrors
+        # the ids into an exclude list.
+        raise HTTPException(
+            422,
+            "excluded_users is not applied to a user_lists audience here. Use "
+            "/api/of/v2/messages/queue. Nothing was sent.",
+        )
+    if body.user_lists:
+        # A picked Auto_Exclude pool list must not be refilled before OF fires this.
+        from audiences import broadcast_lock, hold_exclude_lists
+        async with broadcast_lock(account_id):
+            await hold_exclude_lists(account_id, body.user_lists, hold_until=(
+                _run_at_naive_utc(body.scheduled_date) if body.scheduled_date else None))
     employee_id, mass_run_id = await _open_mass_run(
         request,
         account_id,
         user_lists=body.user_lists,
         included_users=body.included_users,
         excluded_users=body.excluded_users,
+        scheduled_date=body.scheduled_date,
     )
     # Same OF rate-limit retry as `of_send_or_schedule_mass` — the rationale
     # lives there, on the path the Next composer actually hits. This handler is
     # the legacy `web/app.js` immediate-send route (app.js:2170 sends scheduled
     # blasts to /messages/queue instead), so it needs the same protection.
+    from attribution import close_failed_mass_run
     from automation_executor import of_write_with_retry
-    result = await of_write_with_retry(
-        lambda: _proxy(
-            lambda: _load_client(account_id).send_mass_message(
-                text=body.text,
-                user_lists=body.user_lists,
-                included_users=body.included_users,
-                excluded_users=body.excluded_users,
-                price=body.price,
-                locked_text=body.locked_text,
-                media_files=body.media_files,
-                previews=body.previews,
-                scheduled_date=body.scheduled_date,
+    try:
+        result = await of_write_with_retry(
+            lambda: _proxy(
+                lambda: _load_client(account_id).send_mass_message(
+                    text=body.text,
+                    user_lists=body.user_lists,
+                    included_users=body.included_users,
+                    excluded_users=body.excluded_users,
+                    price=body.price,
+                    locked_text=body.locked_text,
+                    media_files=body.media_files,
+                    previews=body.previews,
+                    scheduled_date=body.scheduled_date,
+                ),
             ),
-        ),
-    )
+        )
+    except Exception as e:
+        await close_failed_mass_run(account_id, mass_run_id, e)
+        raise
     await _close_mass_run(
         account_id=account_id,
         employee_id=employee_id,
@@ -5443,59 +5925,80 @@ async def send_message(
     from employees import resolve_outbound_employee_id
     employee_id = await resolve_outbound_employee_id(request, account_id)
 
-    await _reject_if_resale(account_id, int(chat_id), body)
+    import send_idempotency
+    idem_key = send_idempotency.parse_idempotency_key(request.headers.get("x-idempotency-key"))
 
-    # Bridge sync _proxy from this async handler — copied from the
-    # /users/list pattern at server.py around line 2388.
-    result = await asyncio.to_thread(
-        _proxy,
-        lambda: _load_client(account_id).send_message(
-            chat_id,
-            text=body.text,
-            locked_text=body.locked_text,
-            price=body.price,
-            media_files=body.media_files,
-            previews=body.previews,
-            is_forward=body.is_forward,
-            reply_to_message_id=body.reply_to_message_id,
-            tagged_users=body.tagged_users,
-            giphy_id=body.giphy_id,
-            # A human is composing this one and has the tag picker right there,
-            # so their choice stands as made — the co-performer auto-tag
-            # (media_cotag) covers the automated senders, which have no operator
-            # to make it. Flip to True to auto-tag the composer too.
-            auto_tag=False,
-        ),
-    )
+    async def _run_send() -> dict[str, Any]:
+        await _reject_if_resale(account_id, int(chat_id), body)
 
-    # Best-effort attribution write. Never raise — the OF send already
-    # succeeded and the frontend reconcile depends on the response.
-    try:
-        from attribution import write_outbound_attribution
-        from event_transcoder import _parse_iso, _to_cents
-        msg_id = result.get("id") if isinstance(result, dict) else None
-        if msg_id:
-            await write_outbound_attribution(
+        loop = asyncio.get_running_loop()
+        result = await loop.run_in_executor(
+            _USER_SEND_EXECUTOR,
+            lambda: _proxy(
+                lambda: _load_client(account_id).send_message(
+                    chat_id,
+                    text=body.text,
+                    locked_text=body.locked_text,
+                    price=body.price,
+                    media_files=body.media_files,
+                    previews=body.previews,
+                    is_forward=body.is_forward,
+                    reply_to_message_id=body.reply_to_message_id,
+                    tagged_users=body.tagged_users,
+                    giphy_id=body.giphy_id,
+                    # A human is composing this one and has the tag picker right there,
+                    # so their choice stands as made — the co-performer auto-tag
+                    # (media_cotag) covers the automated senders, which have no operator
+                    # to make it. Flip to True to auto-tag the composer too.
+                    auto_tag=False,
+                ),
                 account_id=account_id,
-                fan_id=int(chat_id),
-                message_id=int(msg_id),
-                sent_by_employee_id=employee_id,
-                body=str(result.get("text") or ""),
-                price_cents=_to_cents(body.price),
-                created_at=_parse_iso(result.get("createdAt")) or datetime.utcnow(),
-            )
-    except Exception:
-        log.exception("attribution write failed (chat_id=%s)", chat_id)
+                priority="user",
+            ),
+        )
 
-    # Wave 2.1 — pin the just-sent image bytes in the on-disk /img cache so
-    # the bubble keeps serving a local copy after OF reconciles, instead of
-    # racing OF's cold CDN edge. Fire-and-forget; never blocks this response.
-    try:
-        _pin_sent_media(account_id, result)
-    except Exception:
-        log.debug("pin sent media dispatch failed (chat_id=%s)", chat_id, exc_info=True)
+        # Best-effort attribution write. Never raise — the OF send already
+        # succeeded and the frontend reconcile depends on the response.
+        try:
+            from attribution import write_outbound_attribution
+            from event_transcoder import _parse_iso, _to_cents
+            msg_id = result.get("id") if isinstance(result, dict) else None
+            if msg_id:
+                await write_outbound_attribution(
+                    account_id=account_id,
+                    fan_id=int(chat_id),
+                    message_id=int(msg_id),
+                    sent_by_employee_id=employee_id,
+                    body=str(result.get("text") or ""),
+                    price_cents=_to_cents(body.price),
+                    created_at=_parse_iso(result.get("createdAt")) or datetime.utcnow(),
+                )
+        except Exception:
+            log.exception("attribution write failed (chat_id=%s)", chat_id)
 
-    return result
+        # Wave 2.1 — pin the just-sent image bytes in the on-disk /img cache so
+        # the bubble keeps serving a local copy after OF reconciles, instead of
+        # racing OF's cold CDN edge. Fire-and-forget; never blocks this response.
+        try:
+            _pin_sent_media(account_id, result)
+        except Exception:
+            log.debug("pin sent media dispatch failed (chat_id=%s)", chat_id, exc_info=True)
+
+        return result
+
+    if idem_key is None:
+        return await _run_send()
+
+    fp = send_idempotency.payload_fingerprint(body.model_dump())
+    actor = _current_actor()
+    return await send_idempotency.execute_idempotent(
+        principal=f"{actor.kind}:{actor.id}" if actor else "anon",
+        account_id=account_id,
+        chat_id=int(chat_id),
+        idempotency_key=idem_key,
+        fingerprint=fp,
+        runner=_run_send,
+    )
 
 
 # ── Dashboard / init ───────────────────────────────────────────
@@ -5876,14 +6379,14 @@ async def of_vault_media_by_id(media_id: int) -> dict[str, Any]:
     per-slot images (`time_images` stores only ids), which the paginated list
     can't surface unless the item happens to land on a loaded page.
 
-    Owner-gated: the only caller is the owner-only Brain editor, and gating to
-    the account owner keeps this from becoming a folder-restriction bypass for
-    restricted chatters (the list route soft-denies per folder; a by-id read
-    can't be folder-scoped, so we require ownership instead). Cached server-side
+    A folder-restricted chatter is refused: a bare id says nothing about its
+    folder, so answering would bypass the list route's folder gate. Checked
+    BEFORE the shared cache for the same reason. Cached server-side
     via vault_cache like the list route, so repeat loads are instant and shared.
     """
     aid = _resolve_account_id(_request_ctx.get())
     assert_account_owned(aid)
+    await _assert_whole_vault_access(aid)
     key = f"media-by-id:{media_id}"
     cached = await vault_cache.get(aid, key)
     if cached is not None:
@@ -6284,6 +6787,7 @@ class _ScheduleMessageBody(BaseModel):
     media_files: list[int | dict] = Field(default_factory=list)
     previews: list[int] = Field(default_factory=list)
     tagged_users: list[int] = Field(default_factory=list)
+    giphy_id: str | None = None
 
 class _ScheduledSendBody(BaseModel):
     """Near-term (≤15 min) deferred 1:1 send, fired by OUR executor (the
@@ -6760,7 +7264,8 @@ async def admin_tip_reward_send(request: Request, body: _TipRewardSendBody = Bod
 
     from automation_executor import run_once
     result = await run_once(account_id, "tip_reward", payload=payload)
-    return {"ok": result.get("status") == "ok", **result}
+    # `partial` = he got it, only our record failed: "not ok" would invite a second one.
+    return {"ok": result.get("status") in ("ok", "partial"), **result}
 
 
 @app.get("/api/of/v2/chats/{chat_id}/media")
@@ -7218,7 +7723,7 @@ async def of_schedule_message(chat_id: int, request: Request,
             "media_files": body.media_files,
             "previews": body.previews,
             "tagged_users": body.tagged_users,
-            "giphy_id": None,
+            "giphy_id": body.giphy_id,
             "sent_by_employee_id": employee_id,
             "send_purpose": "manual",
         }
@@ -7227,6 +7732,13 @@ async def of_schedule_message(chat_id: int, request: Request,
             payload=payload, run_at=run_at, created_by_employee_id=employee_id,
         )
         return {"job_id": job_id, "fan_id": chat_id, "run_at": run_at.isoformat() + "Z"}
+    if body.giphy_id:
+        # Unproven whether OF's queue delivers a GIF to one fan; refuse, never drop it.
+        raise HTTPException(
+            status_code=400,
+            detail="A GIF can't be scheduled more than 15 minutes ahead on OnlyFans. "
+                   "Remove the GIF or send it now.",
+        )
     out = await asyncio.to_thread(_proxy, lambda: _get_client().schedule_message(
         chat_id, text=body.text, scheduled_date=body.scheduled_date,
         price=body.price, locked_text=body.locked_text, media_files=body.media_files,
@@ -7407,9 +7919,9 @@ class _MassScheduleBody(BaseModel):
     scheduled_date: str | None = Field(
         None, description="ISO 8601 (e.g. 2026-06-01T18:00:00+00:00); omit to send now",
     )
-    user_ids: list[int] = Field(default_factory=list)
+    user_ids: list[_CanonicalFanId] = Field(default_factory=list)
     user_lists: list[str] = Field(default_factory=list, description="List ids or built-in names like 'fans'")
-    excluded_users: list[int] = Field(default_factory=list)
+    excluded_users: list[_CanonicalFanId] = Field(default_factory=list)
     excluded_user_lists: list[str] = Field(default_factory=list, description="List ids/names to exclude from the audience")
     price: float = Field(0, ge=0)
     locked_text: bool = False
@@ -7442,7 +7954,7 @@ class _MassScheduleBody(BaseModel):
     recent_chat_hours: float | None = Field(
         None, gt=0, description="Target fans chatted with in the last N hours (from local DB)",
     )
-    recent_chat_limit: int | None = Field(
+    recent_chat_limit: StrictInt | None = Field(
         None, gt=0, description="Cap the recent-chat audience to the N most-recent fans",
     )
     # DB-sourced EXCLUSIONS — drop fans from the audience based on recent
@@ -7460,7 +7972,7 @@ class _MassScheduleBody(BaseModel):
     # Target fans with UNREAD messages (the OF "Unread" inbox tab), capped at
     # `unread_limit`. Resolved via OF `GET /chats?filter=unread` and MERGED into
     # `user_ids`. Great for "reply blast" to fans waiting on us.
-    unread_limit: int | None = Field(
+    unread_limit: StrictInt | None = Field(
         None, gt=0, le=1000, description="Target up to N fans with unread messages",
     )
     # Auto-unsend: N hours after an immediate broadcast goes out, unsend it from
@@ -7475,9 +7987,74 @@ class _MassScheduleBody(BaseModel):
     # `mass_message_funnels.id` so the reply_mass_funnel automation discovers
     # repliers and walks the funnel's reply/PPV steps. Send-now only (a
     # scheduled run is closed by OF later, so it never reaches 'ok' here).
-    funnel_id: int | None = Field(
+    funnel_id: StrictInt | None = Field(
         None, gt=0, description="mass_message_funnels.id to walk repliers through",
     )
+    # Explicit-segment guard (Smart Lists): when True, suppress additive
+    # audience knobs (recent_chat/unread/online_only/filters) and fail closed
+    # with 422 if exclusions leave zero recipients.
+    require_recipients: bool = False
+    # Trailing free GIF follow-up anchored to a primary mass_run_id: freezes the
+    # audience to the primary's server-resolved snapshot while preserving
+    # MASSDMEXCLUDE and not letting the primary's own outbound rows exclude it.
+    follow_up_of_mass_run_id: StrictInt | None = Field(None, gt=0)
+
+
+_SUPPORTED_MASS_FILTERS = frozenset({"online"})
+
+
+def _validate_and_normalize_filters(filters: dict | None) -> dict | None:
+    if filters is None:
+        return None
+    if not isinstance(filters, dict):
+        raise HTTPException(422, "filters must be an object")
+    if not filters:
+        return None
+    unknown = sorted(set(filters) - _SUPPORTED_MASS_FILTERS)
+    if unknown:
+        raise HTTPException(422, f"unsupported filter key(s): {', '.join(unknown)}")
+    val = filters.get("online")
+    if isinstance(val, bool):
+        return {"online": 1} if val else None
+    if isinstance(val, (int, float)) and val in (0, 1):
+        return {"online": 1} if int(val) == 1 else None
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in ("1", "true"):
+            return {"online": 1}
+        if s in ("", "0", "false"):
+            return None
+    if val is None:
+        return None
+    raise HTTPException(422, f"invalid filters.online value: {val!r}")
+
+
+_INTERNAL_MASS_RESPONSE_KEYS = frozenset({
+    "_mass_run_id",
+    "_bookkeeping_warning",
+    "_auto_unsend_warning",
+    "_auto_unsend_at",
+    "_auto_unsend_job_id",
+    "_skipped_already_answered",
+    "_skipped_already_answered_ids",
+})
+
+
+def _validated_mass_result(result: Any) -> tuple[int | None, str | None]:
+    """Validate an upstream `/messages/queue` response before marking a run
+    accepted or returning 200. Rejects non-dicts, explicit refusals (e.g.
+    Fansly's `{success: False, skipped: ...}` or malformed `success: 0`/`"false"`),
+    error envelopes, and missing/boolean/non-positive queue IDs."""
+    from audiences import _valid_pos_int
+    if not isinstance(result, dict):
+        return None, "upstream returned an invalid mass-message response"
+    refusal = _mass_refusal_reason(result)
+    if refusal is not None:
+        return None, refusal
+    qid = _valid_pos_int(result.get("id"))
+    if qid is None:
+        return None, "upstream did not return a valid mass broadcast queue id"
+    return qid, None
 
 
 @app.post("/api/of/v2/messages/queue")
@@ -7504,61 +8081,230 @@ async def of_send_or_schedule_mass(
     # audiences they ride the Auto_Exclude list path below (excluded_users).
     _skipped_answered: list[int] = []
     _answered_total = 0
+    _strict_excluded_ids: set[int] = set()
     # Resolved once for the audience, exclude sync, mint, send and retries: a
     # headerless request re-resolving can hit a different active account.
     account_id = _resolve_account_id(request)
-    # Run UNCONDITIONALLY (not just when an audience knob is set): the resolver
-    # ALSO applies the always-on "Do Not Mass" exclude list + not-yet-fired
-    # queued-send dedup, so a plain composer blast still skips an excluded /
-    # already-queued fan. The client is only needed for the OF "Unread" lookup,
-    # so build it only when unread_limit is set.
-    if True:
-        from audiences import MASSDMEXCLUDE_LIST, MASSPPVEXCLUDE_LIST, resolve_mass_audience
+    import subscriber_roster as _sr
+    if _sr.account_platform(account_id) == "fansly":
+        raise HTTPException(
+            422,
+            "Fansly does not support mass broadcasts via /messages/queue "
+            "(explicit recipients, Smart Lists, and scheduled mass sends are OnlyFans-only).",
+        )
+    from audiences import (
+        AudienceUnknown, MASSDMEXCLUDE_LIST, MASSPPVEXCLUDE_LIST,
+        broadcast_lock, ensure_exclude_list, exclude_list_fan_ids,
+        hold_exclude_lists, nobody_left_refusal, read_exclude_list_members,
+        resolve_mass_audience, split_excluded_lists,
+    )
+
+    if body.follow_up_of_mass_run_id is not None:
+        if body.price > 0 or body.text.strip() or body.media_files or not body.giphy_id:
+            raise HTTPException(
+                422,
+                "follow_up_of_mass_run_id is only allowed for free GIF-only follow-ups",
+            )
+        from db.engine import get_session
+        from db.models import MassRun
+        async with get_session() as s:
+            parent = await s.get(MassRun, int(body.follow_up_of_mass_run_id))
+        from audiences import _valid_pos_int
+        if parent is None or str(parent.account_id) != str(account_id):
+            raise HTTPException(404, "parent mass run not found for this account")
+        if parent.unsent_at is not None:
+            raise HTTPException(422, "parent mass run was canceled/unsent — cannot attach follow-up GIF")
+        if parent.status not in ("ok", "scheduled") or _valid_pos_int(parent.queue_id) is None:
+            raise HTTPException(422, "parent mass run did not succeed — cannot attach follow-up GIF")
+        try:
+            af = json.loads(parent.audience_filter or "{}")
+        except (TypeError, ValueError):
+            raise HTTPException(422, "parent mass run audience snapshot is unreadable")
+        if not isinstance(af, dict):
+            raise HTTPException(422, "parent mass run audience snapshot is unreadable")
+        if af.get("origin") != "queue" or af.get("is_follow_up"):
+            raise HTTPException(
+                422,
+                "follow-up GIFs require a verified primary composer broadcast snapshot",
+            )
+        parent_sched = af.get("scheduled_date")
+        if parent.status == "scheduled":
+            if not isinstance(parent_sched, str) or not parent_sched.strip() or not body.scheduled_date:
+                raise HTTPException(422, "follow-up GIF schedule must match the parent broadcast schedule")
+            parent_dt = _run_at_naive_utc(parent_sched)
+            body_dt = _run_at_naive_utc(body.scheduled_date)
+            same_sched = (
+                (parent_dt is not None and body_dt is not None and parent_dt == body_dt)
+                or body.scheduled_date == parent_sched
+            )
+            if not same_sched:
+                raise HTTPException(422, "follow-up GIF schedule must match the parent broadcast schedule")
+        else:
+            if (isinstance(parent_sched, str) and parent_sched.strip()) or body.scheduled_date:
+                raise HTTPException(422, "cannot mismatch schedule between immediate parent and follow-up GIF")
+
+        # Require a frozen explicit recipient set so live list/online membership
+        # cannot widen a follow-up GIF — even if background blast-splice later
+        # populated recipients_json for a live-list parent.
+        parent_has_live = bool(
+            (af.get("user_lists") or [])
+            or af.get("online_only")
+            or _validate_and_normalize_filters(af.get("filters"))
+        )
+        if parent_has_live:
+            raise HTTPException(
+                422,
+                "follow-up GIFs require a frozen recipient list — multi-GIF is not "
+                "supported when recipients cannot be frozen",
+            )
+        rec_ids: list[int] | None = None
+        if parent.recipients_json:
+            try:
+                raw_rec = json.loads(parent.recipients_json)
+            except (TypeError, ValueError):
+                raise HTTPException(422, "parent mass run recipients snapshot is unreadable")
+            if not isinstance(raw_rec, list) or not all(_valid_pos_int(u) is not None for u in raw_rec):
+                raise HTTPException(422, "parent mass run recipients snapshot is invalid")
+            rec_ids = [int(u) for u in raw_rec]
+        af_ids: list[int] | None = None
+        raw_frozen = af.get("frozen_recipients")
+        if raw_frozen is not None:
+            if not isinstance(raw_frozen, list) or not all(_valid_pos_int(u) is not None for u in raw_frozen):
+                raise HTTPException(422, "parent mass run frozen snapshot is invalid")
+            af_ids = [int(u) for u in raw_frozen]
+        if rec_ids is not None and af_ids is not None and set(rec_ids) != set(af_ids):
+            raise HTTPException(422, "parent mass run recipient snapshots conflict — cannot attach follow-up GIF")
+        frozen_ids = rec_ids if rec_ids is not None else af_ids
+        if not frozen_ids:
+            raise HTTPException(
+                422,
+                "parent mass run has no verified frozen recipient snapshot — cannot attach follow-up GIF",
+            )
+
+        body.user_lists = []
+        body.user_ids = list(dict.fromkeys(frozen_ids))
+        body.excluded_users = []
+        body.excluded_user_lists = []
+        body.online_only = False
+        body.filters = None
+        body.funnel_id = None
+        body.require_recipients = True
+        custom_excl: list[str] = []
+        builtin_excl: list[str] = []
+        _asked_ids = len(set(body.user_ids))
+        # Preserve DM opt-outs on the free follow-up GIF without letting the
+        # primary broadcast's own outbound rows exclude its follow-up or
+        # recrawling live lists.
+        dm_opt_out = await exclude_list_fan_ids(account_id, MASSDMEXCLUDE_LIST)
+        if dm_opt_out:
+            body.excluded_users = sorted(dm_opt_out)
+            body.user_ids = [u for u in body.user_ids if int(u) not in dm_opt_out]
+    else:
+        body.filters = _validate_and_normalize_filters(body.filters)
+        _asked_ids = len({int(u) for u in (body.user_ids or [])})
+        _strict_excluded_ids = {int(x) for x in (body.excluded_users or [])}
+        # Normalize lists and apply built-in list exclusions BEFORE deciding
+        # whether additive online/recent/unread knobs must be suppressed.
+        try:
+            body.user_lists, custom_excl, builtin_excl = split_excluded_lists(
+                body.user_lists, body.excluded_user_lists)
+        except AudienceUnknown as e:
+            raise HTTPException(422, str(e))
+        _suppress_additive = bool(body.require_recipients)
+        if _suppress_additive:
+            body.online_only = False
+            body.filters = None
+        _recent_hours = None if _suppress_additive else body.recent_chat_hours
+        _recent_limit = None if _suppress_additive else body.recent_chat_limit
+        _unread_limit = None if _suppress_additive else body.unread_limit
+        _opt_out_name = MASSPPVEXCLUDE_LIST if (body.price or 0) > 0 else MASSDMEXCLUDE_LIST
         resolved = await resolve_mass_audience(
             account_id,
             included_users=body.user_ids,
             excluded_users=body.excluded_users,
-            recent_chat_hours=body.recent_chat_hours,
-            recent_chat_limit=body.recent_chat_limit,
+            recent_chat_hours=_recent_hours,
+            recent_chat_limit=_recent_limit,
             exclude_replied_hours=body.exclude_replied_hours,
             exclude_inbound_hours=body.exclude_inbound_hours,
             exclude_funnel_responders=body.funnel_id,  # R1/R2 answered-once dedup
-            unread_limit=body.unread_limit,
+            unread_limit=_unread_limit,
             # Priced blast → PPV opt-out list; unpriced → DM opt-out list.
-            exclude_list_name=(MASSPPVEXCLUDE_LIST if (body.price or 0) > 0 else MASSDMEXCLUDE_LIST),
-            client=_load_client(account_id) if body.unread_limit else None,
+            exclude_list_name=_opt_out_name,
+            client=_load_client(account_id) if _unread_limit else None,
         )
+        _strict_excluded_ids.update(int(x) for x in (resolved.get("opt_out_excluded") or []))
         body.user_ids = resolved["included_users"]
         body.excluded_users = resolved["excluded_users"]
         _skipped_answered = resolved.get("skipped_funnel_responders") or []
         _answered_total = int(resolved.get("funnel_responders_total") or 0)
-    # Excluded ids must leave `user_ids` HERE too — of_client subtracts them
-    # from the wire `userIds` (OF has no per-user exclude field), so if we left
-    # them in `body.user_ids` the mass_runs recipient_count + the optimistic
-    # `messages` rows _close_mass_run writes would be PHANTOM (rows for fans OF
-    # never messaged), and those outbound rows would then poison the contact
-    # guard. Mirror the of_client subtraction so our record matches the send.
-    if body.excluded_users and body.user_ids:
-        _excl = {int(x) for x in body.excluded_users}
-        body.user_ids = [u for u in body.user_ids if int(u) not in _excl]
-    # OF cannot exclude individual ids from a list/online audience — the
-    # `excludedUsers` body field doesn't exist (verified live 2026-06-12: it was
-    # silently dropped and excluded fans got the blast). Mirror the ids into the
-    # per-account Auto_Exclude OF list, which OF honors via `excludedLists`.
-    # Explicit `user_ids` need no list — they're already stripped just above.
-    # Done under the shared per-account broadcast lock so a concurrent
-    # automation send can't rewrite the list mid-sync. Errors bubble up (500) —
-    # a broadcast without its guard is the bug itself. (Known minor gap: the
-    # lock is released before the send below, so a manual composer blast firing
-    # in the same instant as an automation tick on the SAME account can race on
-    # Auto_Exclude membership; automation<->automation sends hold it through.)
-    if body.excluded_users and (body.user_lists or body.online_only or body.filters):
-        from audiences import broadcast_lock, ensure_exclude_list
+        if body.excluded_users and body.user_ids:
+            _excl = {int(x) for x in body.excluded_users}
+            body.user_ids = [u for u in body.user_ids if int(u) not in _excl]
+
+    body.excluded_user_lists = list(custom_excl)
+    has_native_audience = bool(body.user_lists or body.online_only or body.filters)
+    # Reject already-empty audiences BEFORE acquiring broadcast_lock or extending
+    # any Auto_Exclude pool leases.
+    if (not (body.user_ids or has_native_audience)
+            or (body.require_recipients and not body.user_lists and not body.user_ids)):
+        raise HTTPException(422, nobody_left_refusal(_asked_ids, 0))
+
+    picked = [x for x in (*body.user_lists, *custom_excl) if str(x).strip().isdigit()]
+    need_explicit_excl = bool(body.user_ids and (custom_excl or builtin_excl))
+    need_builtin_excl = bool(builtin_excl and (has_native_audience or body.user_ids))
+    need_excl = bool(body.excluded_users and has_native_audience)
+    _listed_out = 0
+    _custom_excl_for_run = list(custom_excl)
+
+    if picked or need_explicit_excl or need_builtin_excl or need_excl:
+        hold_until = _run_at_naive_utc(body.scheduled_date) if body.scheduled_date else None
+        auto_lid = None
         async with broadcast_lock(account_id):
-            auto_lid = await ensure_exclude_list(
-                account_id, body.excluded_users, client=_load_client(account_id))
+            # Inside broadcast_lock no concurrent refill can touch any pool list,
+            # so crawl excludes FIRST and only extend leases once a non-empty
+            # sendable audience is confirmed.
+            if need_builtin_excl:
+                try:
+                    _builtin_ids = await read_exclude_list_members(_load_client(account_id), builtin_excl)
+                except AudienceUnknown as e:
+                    raise HTTPException(422, str(e))
+                if _builtin_ids:
+                    _strict_excluded_ids |= _builtin_ids
+                    _before = len(set(body.user_ids))
+                    body.excluded_users = list(dict.fromkeys([*body.excluded_users, *sorted(_builtin_ids)]))
+                    if body.user_ids:
+                        body.user_ids = [u for u in body.user_ids if int(u) not in _builtin_ids]
+                        _listed_out += _before - len(set(body.user_ids))
+            if body.user_ids and custom_excl:
+                # Subtract custom exclude lists from EVERY explicit user_ids set
+                # (including mixed audiences where OF's excludedLists only applies
+                # to the list half).
+                _before = len(set(body.user_ids))
+                try:
+                    _custom_ids = await read_exclude_list_members(_load_client(account_id), custom_excl)
+                except AudienceUnknown as e:
+                    raise HTTPException(422, str(e))
+                if _custom_ids:
+                    body.user_ids = [u for u in body.user_ids if int(u) not in _custom_ids]
+                    _listed_out += _before - len(set(body.user_ids))
+            # Never extend leases, touch Auto_Exclude, open a mass_run, or hit OF
+            # with an empty audience.
+            if (not (body.user_ids or has_native_audience)
+                    or (body.require_recipients and not body.user_lists and not body.user_ids)):
+                raise HTTPException(422, nobody_left_refusal(_asked_ids, _listed_out))
+            if picked:
+                await hold_exclude_lists(account_id, picked, hold_until=hold_until)
+            need_excl = bool(body.excluded_users and has_native_audience)
+            if need_excl:
+                try:
+                    auto_lid = await ensure_exclude_list(
+                        account_id, body.excluded_users, client=_load_client(account_id),
+                        hold_until=hold_until, strict_ids=_strict_excluded_ids)
+                except AudienceUnknown as e:
+                    raise HTTPException(422, str(e))
         if auto_lid is not None and auto_lid not in (body.excluded_user_lists or []):
             body.excluded_user_lists = [*(body.excluded_user_lists or []), auto_lid]
+    client = _load_client(account_id)  # before the run is opened: raises without a session
     employee_id, mass_run_id = await _open_mass_run(
         request,
         account_id,
@@ -7566,113 +8312,269 @@ async def of_send_or_schedule_mass(
         included_users=body.user_ids,
         excluded_users=body.excluded_users,
         excluded_user_lists=body.excluded_user_lists,
+        custom_excluded_user_lists=_custom_excl_for_run,
+        online_only=body.online_only,
+        filters=body.filters,
+        scheduled_date=body.scheduled_date,
         funnel_id=body.funnel_id,
+        origin="queue",
+        is_follow_up=bool(body.follow_up_of_mass_run_id),
     )
-    client = _load_client(account_id)
-    # OF throttles consecutive broadcast POSTs with a 400 "Please allow 10
-    # seconds". Every automation absorbs that already (of_write_paced pre-spaces
-    # >=11s, of_write_with_retry re-tries once after an async pause); this
-    # handler — the one the Next composer hits, with a human watching — did not.
-    # A blast landing within ~10s of an automation's blast failed AFTER the
-    # audience resolve, the exclude sync and the mass_runs mint, and the manual
-    # resubmit re-paid all of it.
-    #
-    # Retry only, no pacing: pacing would tax the common un-throttled case and
-    # this is the interactive path. Safe to re-send because the retry fires only
-    # on OF's rate-limit 400 — a POST OF refused, so nothing was created. Every
-    # other error still surfaces unchanged. Both branches are wrapped: scheduled
-    # and immediate are the same throttled endpoint. The function-local import
-    # mirrors this module's other automation_executor uses (that module must not
-    # import server).
+    if mass_run_id is None and picked:
+        # The run row is what keeps these lists from being deleted before OF reads them.
+        raise HTTPException(503, "Could not save this broadcast's record. Nothing was sent, try again.")
+    from attribution import close_failed_mass_run
     from automation_executor import of_write_with_retry
-    if body.scheduled_date:
-        # Scheduled sends don't produce per-fan rows now — OF fires the
-        # actual messages later. The mass_run_id is stamped on `mass_runs`
-        # so the WS-pump reconciler (TODO inside _close_mass_run) can match
-        # the eventual arrivals.
-        result = await of_write_with_retry(
-            lambda: _proxy(
-                lambda: client.schedule_mass_message(
-                    text=body.text, scheduled_date=body.scheduled_date,
-                    user_ids=body.user_ids, user_lists=body.user_lists,
-                    excluded_users=body.excluded_users,
-                    excluded_user_lists=body.excluded_user_lists,
-                    price=body.price,
-                    locked_text=body.locked_text, media_files=body.media_files,
-                    previews=body.previews,
-                    tagged_users=body.tagged_users,
-                    giphy_id=body.giphy_id,
-                    filters=body.filters,
-                    online_only=body.online_only,
+
+    _retry_snapshot_failed = False
+
+    async def _revalidate_before_retry() -> None:
+        """Re-check parent cancellation and current opt-out lists (for explicit,
+        mixed, and native audiences) after a rate-limit pause before firing
+        attempt 2+."""
+        nonlocal _retry_snapshot_failed
+        from audiences import _valid_pos_int
+        if body.follow_up_of_mass_run_id is not None:
+            from db.engine import get_session
+            from db.models import MassRun
+            async with get_session() as s:
+                cur_parent = await s.get(MassRun, int(body.follow_up_of_mass_run_id))
+            if (
+                cur_parent is None
+                or str(cur_parent.account_id) != str(account_id)
+                or cur_parent.unsent_at is not None
+                or cur_parent.status not in ("ok", "scheduled")
+                or _valid_pos_int(cur_parent.queue_id) is None
+            ):
+                raise HTTPException(
+                    422,
+                    "parent mass run is no longer eligible (canceled/failed during retry) — follow-up aborted",
+                )
+            opt_out_name = MASSDMEXCLUDE_LIST
+        else:
+            opt_out_name = MASSPPVEXCLUDE_LIST if (body.price or 0) > 0 else MASSDMEXCLUDE_LIST
+        fresh_opt_out = await exclude_list_fan_ids(account_id, opt_out_name)
+        if not fresh_opt_out:
+            return
+        cur_excl = {int(x) for x in (body.excluded_users or [])}
+        new_excl = fresh_opt_out - cur_excl
+        newly_strict = fresh_opt_out - _strict_excluded_ids
+        _strict_excluded_ids.update(fresh_opt_out)
+        filtered_uids = [u for u in (body.user_ids or []) if int(u) not in fresh_opt_out]
+        uids_changed = len(filtered_uids) != len(body.user_ids or [])
+        if not new_excl and not uids_changed and not newly_strict:
+            return
+        body.user_ids = filtered_uids
+        body.excluded_users = list(dict.fromkeys([*(body.excluded_users or []), *sorted(fresh_opt_out)]))
+        if (
+            not (body.user_ids or has_native_audience)
+            or (body.require_recipients and not body.user_lists and not body.user_ids)
+        ):
+            raise HTTPException(422, nobody_left_refusal(_asked_ids, _listed_out))
+        if has_native_audience and (new_excl or newly_strict):
+            hold_until_retry = _run_at_naive_utc(body.scheduled_date) if body.scheduled_date else None
+            async with broadcast_lock(account_id):
+                try:
+                    refreshed_lid = await ensure_exclude_list(
+                        account_id,
+                        body.excluded_users,
+                        client=_load_client(account_id),
+                        hold_until=hold_until_retry,
+                        strict_ids=_strict_excluded_ids,
+                    )
+                except AudienceUnknown as e:
+                    raise HTTPException(422, str(e))
+            body.excluded_user_lists = list(_custom_excl_for_run)
+            if refreshed_lid is not None and refreshed_lid not in body.excluded_user_lists:
+                body.excluded_user_lists.append(refreshed_lid)
+        if mass_run_id is not None:
+            try:
+                from db.engine import get_session
+                from db.models import MassRun
+                from sqlalchemy import update
+                refreshed_rows = 0
+                async with get_session() as s:
+                    mr = await s.get(MassRun, mass_run_id)
+                    if mr is not None and str(mr.account_id) == str(account_id) and mr.status == "running":
+                        af_cur = json.loads(mr.audience_filter or "{}")
+                        if isinstance(af_cur, dict):
+                            af_cur["included_users"] = list(body.user_ids)
+                            if af_cur.get("frozen_recipients") is not None:
+                                af_cur["frozen_recipients"] = list(body.user_ids)
+                            af_cur["excluded_users"] = list(body.excluded_users)
+                            af_cur["excluded_user_lists"] = list(body.excluded_user_lists or [])
+                            res_snap = await s.execute(
+                                update(MassRun)
+                                .where(
+                                    MassRun.id == mass_run_id,
+                                    MassRun.account_id == str(account_id),
+                                    MassRun.status == "running",
+                                )
+                                .values(
+                                    audience_filter=json.dumps(af_cur),
+                                    recipient_count=len(body.user_ids),
+                                )
+                            )
+                            refreshed_rows = int(res_snap.rowcount or 0)
+                if refreshed_rows != 1:
+                    _retry_snapshot_failed = True
+            except Exception:
+                _retry_snapshot_failed = True
+                log.warning("failed to refresh mass_run=%s snapshot on retry", mass_run_id, exc_info=True)
+
+    try:
+        if body.scheduled_date:
+            result = await of_write_with_retry(
+                lambda: _proxy(
+                    lambda: client.schedule_mass_message(
+                        text=body.text, scheduled_date=body.scheduled_date,
+                        user_ids=body.user_ids, user_lists=body.user_lists,
+                        excluded_users=body.excluded_users,
+                        excluded_user_lists=body.excluded_user_lists,
+                        price=body.price,
+                        locked_text=body.locked_text, media_files=body.media_files,
+                        previews=body.previews,
+                        tagged_users=body.tagged_users,
+                        giphy_id=body.giphy_id,
+                        filters=body.filters,
+                        online_only=body.online_only,
+                    ),
                 ),
-            ),
-        )
-    else:
-        result = await of_write_with_retry(
-            lambda: _proxy(
-                lambda: client.send_mass_message(
-                    text=body.text,
-                    user_lists=body.user_lists,
-                    included_users=body.user_ids,
-                    excluded_users=body.excluded_users,
-                    excluded_user_lists=body.excluded_user_lists,
-                    price=body.price,
-                    locked_text=body.locked_text,
-                    media_files=body.media_files,
-                    previews=body.previews,
-                    tagged_users=body.tagged_users,
-                    giphy_id=body.giphy_id,
-                    filters=body.filters,
-                    online_only=body.online_only,
-                ),
-            ),
-        )
-        await _close_mass_run(
-            account_id=account_id,
-            employee_id=employee_id,
-            mass_run_id=mass_run_id,
-            text=body.text,
-            price=body.price,
-            result=result,
-            recipient_ids=body.user_ids,
-            audience={"user_lists": body.user_lists,
-                      "excluded_users": body.excluded_users,
-                      "excluded_user_lists": body.excluded_user_lists,
-                      "filters": body.filters,
-                      "online_only": body.online_only},
-            # This branch is the IMMEDIATE one (the scheduled branch above never
-            # calls us at all — see §8 of plans/blast-splice, that run stays
-            # 'running' forever and is its own bug), so this is always False.
-            # Passed explicitly anyway: the day the scheduled branch learns to
-            # close itself, the flag is already where it belongs.
-            scheduled=False,
-        )
-        # Auto-unsend timer: schedule a one-shot `unsend_messages` job for the
-        # forever-window mass unsend (DELETE /messages/queue/{id}) at send_time
-        # + N hours. Picked up by the automation supervisor when due.
-        queue_id = result.get("id") if isinstance(result, dict) else None
-        if body.unsend_after_hours and queue_id:
-            from automation_executor import enqueue_job
-            run_at = datetime.utcnow() + timedelta(hours=body.unsend_after_hours)
-            job_id = await enqueue_job(
-                account_id, "unsend_messages",
-                payload={"targets": [{"queue_id": int(queue_id),
-                                      "mass_run_id": mass_run_id}]},
-                run_at=run_at,
-                created_by_employee_id=employee_id,
+                before_retry=_revalidate_before_retry,
             )
-            if isinstance(result, dict):
-                result["_auto_unsend_at"] = run_at.isoformat() + "Z"
-                result["_auto_unsend_job_id"] = job_id
-    if mass_run_id is not None and isinstance(result, dict):
-        result.setdefault("_mass_run_id", mass_run_id)
-    if isinstance(result, dict) and (_answered_total or _skipped_answered):
+        else:
+            result = await of_write_with_retry(
+                lambda: _proxy(
+                    lambda: client.send_mass_message(
+                        text=body.text,
+                        user_lists=body.user_lists,
+                        included_users=body.user_ids,
+                        excluded_users=body.excluded_users,
+                        excluded_user_lists=body.excluded_user_lists,
+                        price=body.price,
+                        locked_text=body.locked_text,
+                        media_files=body.media_files,
+                        previews=body.previews,
+                        tagged_users=body.tagged_users,
+                        giphy_id=body.giphy_id,
+                        filters=body.filters,
+                        online_only=body.online_only,
+                    ),
+                ),
+                before_retry=_revalidate_before_retry,
+            )
+    except Exception as e:
+        await close_failed_mass_run(account_id, mass_run_id, e)
+        raise
+
+    # Validate upstream acceptance BEFORE recording success or returning 200.
+    queue_id, upstream_err = _validated_mass_result(result)
+    if upstream_err is not None or queue_id is None:
+        # OF answered without a refusal and without a queue id: it may have sent.
+        if _mass_refusal_reason(result):
+            await close_failed_mass_run(account_id, mass_run_id)
+        raise HTTPException(502, upstream_err or "upstream did not confirm mass broadcast")
+
+    # Strip any upstream-supplied internal relay keys so an upstream response
+    # can never spoof `_mass_run_id` or warning/skip flags.
+    out_result: dict[str, Any] = {
+        k: v for k, v in result.items() if k not in _INTERNAL_MASS_RESPONSE_KEYS
+    }
+
+    # Upstream accepted the broadcast (queue_id confirmed). Post-acceptance DB
+    # bookkeeping MUST NEVER raise 500 or mark the run 'error' (which would make
+    # callers retry and double-send). If bookkeeping fails, omit `_mass_run_id`
+    # so trailing GIF follow-ups fail safe without re-sending the primary.
+    bookkeeping_ok = False
+    if body.scheduled_date:
+        if mass_run_id is not None:
+            try:
+                from db.engine import get_session
+                from db.models import MassRun
+                from sqlalchemy import update
+                updated_rows = 0
+                async with get_session() as s:
+                    res = await s.execute(
+                        update(MassRun)
+                        .where(
+                            MassRun.id == mass_run_id,
+                            MassRun.account_id == str(account_id),
+                            MassRun.status == "running",
+                        )
+                        .values(
+                            status="scheduled",
+                            queue_id=queue_id,
+                            recipients_json=(
+                                json.dumps(list(body.user_ids))
+                                if body.user_ids and not has_native_audience
+                                else None
+                            ),
+                        )
+                    )
+                    updated_rows = int(res.rowcount or 0)
+                bookkeeping_ok = updated_rows == 1
+            except Exception:
+                bookkeeping_ok = False
+                log.exception(
+                    "scheduled mass_run=%s accepted upstream (queue_id=%s) "
+                    "but local bookkeeping failed", mass_run_id, queue_id,
+                )
+    else:
+        try:
+            closed_ok = await _close_mass_run(
+                account_id=account_id,
+                employee_id=employee_id,
+                mass_run_id=mass_run_id,
+                text=body.text,
+                price=body.price,
+                result=out_result,
+                recipient_ids=body.user_ids,
+                audience={"user_lists": body.user_lists,
+                          "excluded_users": body.excluded_users,
+                          "excluded_user_lists": body.excluded_user_lists,
+                          "filters": body.filters,
+                          "online_only": body.online_only},
+                scheduled=False,
+            )
+            bookkeeping_ok = bool(mass_run_id is not None and closed_ok)
+        except Exception:
+            bookkeeping_ok = False
+            log.exception(
+                "immediate mass_run=%s accepted upstream (queue_id=%s) "
+                "but _close_mass_run failed", mass_run_id, queue_id,
+            )
+        if body.unsend_after_hours:
+            try:
+                from automation_executor import enqueue_job
+                run_at = datetime.utcnow() + timedelta(hours=body.unsend_after_hours)
+                job_id = await enqueue_job(
+                    account_id, "unsend_messages",
+                    payload={"targets": [{"queue_id": queue_id,
+                                          "mass_run_id": mass_run_id}]},
+                    run_at=run_at,
+                    created_by_employee_id=employee_id,
+                )
+                out_result["_auto_unsend_at"] = run_at.isoformat() + "Z"
+                out_result["_auto_unsend_job_id"] = job_id
+            except Exception:
+                out_result["_auto_unsend_warning"] = (
+                    "Broadcast sent, but scheduling auto-unsend failed — cancel manually if needed."
+                )
+                log.exception(
+                    "auto-unsend enqueue failed after upstream accept (account=%s queue_id=%s)",
+                    account_id, queue_id,
+                )
+    if mass_run_id is not None and bookkeeping_ok and not _retry_snapshot_failed:
+        out_result["_mass_run_id"] = mass_run_id
+    else:
+        out_result["_bookkeeping_warning"] = True
+    if _answered_total or _skipped_answered:
         # R1/R2 surfacing: how many known answerers of this funnel were excluded
         # from the send (total), and the precise ids removed from an explicit-id
         # audience. The UI prints "N already answered — skipped".
-        result["_skipped_already_answered"] = _answered_total or len(_skipped_answered)
-        result["_skipped_already_answered_ids"] = _skipped_answered
-    return result
+        out_result["_skipped_already_answered"] = _answered_total or len(_skipped_answered)
+        out_result["_skipped_already_answered_ids"] = _skipped_answered
+    return out_result
 
 @app.delete("/api/of/v2/messages/queue/{queue_id}")
 async def of_cancel_scheduled(request: Request, queue_id: int):
@@ -8387,7 +9289,10 @@ def of_send_tip(body: _TipBody = Body(...)):
 def reload_session(account_id: str | None = Query(None)) -> dict[str, Any]:
     """Hot-swap an account's OFClient (re-read its latest session from disk).
     `account_id` defaults to the currently-active account."""
-    aid = account_id or account_registry.get_active_account_id()
+    scope = _caller_account_scope()
+    if scope is not None:
+        assert_account_owned(account_id)
+    aid = account_id or _default_account_in_scope(scope)
     if not aid:
         raise HTTPException(status_code=503, detail="no active account")
     _invalidate_client(aid)
@@ -8410,12 +9315,15 @@ def admin_rev_drift() -> dict[str, Any]:
     compare its stored x-of-rev against the live homepage probe. The UI's
     'session stale — re-capture required' banner reads this endpoint on
     page load and after any /admin/reload-session call."""
+    scope = _caller_account_scope()
     live_snap = live_rev.get()
     live = live_snap.get("rev")
     rows: list[dict[str, Any]] = []
     any_drift = False
     for meta in account_registry.list_accounts():
         aid = meta["id"]
+        if scope is not None and aid not in scope:
+            continue
         if not meta.get("has_session"):
             rows.append({
                 "account_id": aid, "nickname": meta.get("nickname"),
@@ -8457,7 +9365,10 @@ def admin_rev_drift() -> dict[str, Any]:
 @app.get("/admin/session/status")
 def session_status(account_id: str | None = Query(None)) -> dict[str, Any]:
     """Snapshot of an account's current session. Defaults to the active one."""
-    aid = account_id or account_registry.get_active_account_id()
+    scope = _caller_account_scope()
+    if scope is not None:
+        assert_account_owned(account_id)
+    aid = account_id or _default_account_in_scope(scope)
     if not aid:
         return {"loaded": False, "remedy": "No account yet — POST /admin/session/bootstrap"}
     sp = account_registry.latest_session_path(aid)
@@ -8483,9 +9394,9 @@ class _BootstrapBody(BaseModel):
     curl: str | None = Field(None, description="Required for mode=paste-curl — `curl …` from DevTools")
     static_param_override: str | None = Field(None, description="Optional override for an unfamiliar OF revision")
     # Multi-account additions: optional hint/nickname and whether to flip the
-    # newly-captured account to active. account_id is a hint only — the real
-    # account is always determined by the captured user_id (OF's identity).
-    account_id: str | None = Field(None, description="Hint: re-capture for this account (uses its stored Incogniton profile / proxy)")
+    # newly-captured account to active. The account is always determined by the
+    # captured user_id (OF's identity); a different account_id here is refused.
+    account_id: str | None = Field(None, description="Re-capture this account (uses its stored Incogniton profile / proxy); a login for any other account is refused")
     nickname: str | None = Field(None, description="Friendly label persisted to the account meta")
     make_active: bool = Field(True, description="Flip the relay's active account to the newly-captured one")
     # playwright-proxy mode: which proxy (from the registry) to route the
@@ -8513,6 +9424,8 @@ def bootstrap_session(body: _BootstrapBody = Body(...)) -> dict[str, Any]:
     existing one (uses the stored Incogniton profile if you don't override).
     `nickname` is the friendly label shown in the UI switcher."""
     import session_bootstrap
+    if body.account_id and account_registry.is_account(body.account_id):
+        assert_account_owned(body.account_id)
     # Inline proxy: upsert the pasted line, then treat it like a proxy_label.
     inline_proxy_label: str | None = None
     if body.proxy:
@@ -8621,8 +9534,11 @@ def bootstrap_fansly_session(body: _FanslySessionBody = Body(...)) -> dict[str, 
     name, then run the SAME sync+ownership-link the OF path runs so the account
     shows up in the switcher and passes the isolation gate."""
     import fansly_backend
+    import session_bootstrap
 
     account_id = str(body.accountId)
+    # Unproven: me() below is best-effort and never compared with accountId.
+    session_bootstrap.assert_capture_allowed(account_id, None)
     session = {
         "token": body.token,
         "id": body.id,
@@ -8679,7 +9595,7 @@ def wipe_fresh_browser_buckets() -> dict[str, Any]:
     so the bucket itself is disposable. This endpoint frees the disk and
     guarantees no leftover logged-in state is sitting around.
 
-    Untouched: account-id-bucketed dirs (e.g. `446300082/`) and the
+    Untouched: account-id-bucketed dirs (e.g. `100000001/`) and the
     legacy `unbound/` / proxy-label dirs (`hu-1`, `hu-3`, ...). Those are
     still re-usable for warmed-up re-captures.
     """
@@ -8939,6 +9855,10 @@ def admin_accounts_activate(body: _ActivateBody = Body(...)) -> dict[str, Any]:
     """Flip which account is the default (no X-Account-Id header → this one)."""
     if body.account_id is not None and account_registry.get_account(body.account_id) is None:
         raise HTTPException(status_code=404, detail=f"unknown account {body.account_id!r}")
+    if body.account_id is not None:
+        assert_account_owned(body.account_id)
+    elif _caller_account_scope() is not None:
+        raise HTTPException(status_code=403, detail="only the master can clear the default account")
     account_registry.set_active_account_id(body.account_id)
     _kick_db_sync("accounts-active")
     return {"ok": True, "active_account_id": body.account_id}
@@ -8990,6 +9910,7 @@ async def admin_accounts_remove(account_id: str) -> dict[str, Any]:
     Cannot be undone."""
     if account_registry.get_account(account_id) is None:
         raise HTTPException(status_code=404, detail=f"unknown account {account_id!r}")
+    assert_account_owned(account_id)
     _stop_account_pump(account_id)
     _invalidate_client(account_id)
     # Purge both server caches for this account so a re-added account (same
@@ -9006,6 +9927,8 @@ async def admin_accounts_remove(account_id: str) -> dict[str, Any]:
     except Exception as e:  # noqa: BLE001
         log.warning("vault_cache: invalidate-on-delete failed for %s: %s", account_id, e)
     ok = account_registry.delete_account(account_id)
+    from of_ws import drop_resume_state
+    drop_resume_state(account_id)
     _kick_db_sync(f"accounts-delete-{account_id}")
     return {"ok": ok}
 
@@ -9026,10 +9949,7 @@ class _ProxyBody(BaseModel):
 
 class _AssignBody(BaseModel):
     label: str
-    # Legacy: bind to a specific session file. Kept for back-compat.
-    session_file: str | None = Field(None, description="LEGACY: session_*.json filename; prefer account_id")
-    # Preferred: bind to an OF account (survives re-captures).
-    account_id: str | None = Field(None, description="OF account id to bind this proxy to (null to unassign)")
+    account_id: str | None = Field(..., description="OF account id to bind this proxy to (null changes nothing; see /unbind)")
 
 
 @app.get("/admin/proxies")
@@ -9176,28 +10096,28 @@ def admin_proxies_remove(label: str) -> dict[str, Any]:
     return {"ok": True}
 
 
+def _proxy_in_scope(entry: dict[str, Any]) -> dict[str, Any]:
+    scope = _caller_account_scope()
+    if scope is None:
+        return entry
+    ids = [a for a in proxy_registry._ids_on(entry) if a in scope]
+    return {**entry, "assigned_account_ids": ids, "assigned_account_id": ids[0] if ids else None}
+
+
 @app.post("/admin/proxies/assign")
 def admin_proxies_assign(body: _AssignBody = Body(...)) -> dict[str, Any]:
-    """Bind a proxy to an account (preferred) or to a specific session file
-    (legacy). Pass `account_id: null` to unassign the account binding.
-
-    Whichever scheme is used, all pooled clients are dropped so the affected
+    """Bind a proxy to an account. All pooled clients are dropped so the
     account picks up the new proxy on its next request."""
     _assert_proxy_assignable(body.label)
     if body.account_id is not None:
         assert_account_owned(body.account_id)
     try:
-        # If the caller specified account_id (even as null), treat as account
-        # binding — even an explicit null is a "please unassign" signal.
-        if body.account_id is not None or "account_id" in body.model_fields_set:
-            entry = proxy_registry.assign_account(body.label, body.account_id)
-        else:
-            entry = proxy_registry.assign(body.label, body.session_file)
+        entry = proxy_registry.assign_account(body.label, body.account_id)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
     _invalidate_client()
     _kick_db_sync(f"proxy-assign-{body.label}")
-    return {"ok": True, "proxy": entry}
+    return {"ok": True, "proxy": _proxy_in_scope(entry)}
 
 
 class _UnbindBody(BaseModel):
@@ -9219,7 +10139,7 @@ def admin_proxies_unbind(label: str, body: _UnbindBody = Body(...)) -> dict[str,
         raise HTTPException(status_code=404, detail=str(e))
     _invalidate_client()
     _kick_db_sync(f"proxy-unbind-{label}-{body.account_id}")
-    return {"ok": True, "proxy": entry}
+    return {"ok": True, "proxy": _proxy_in_scope(entry)}
 
 
 @app.post("/admin/proxies/{label}/test")
@@ -9355,11 +10275,16 @@ class _StreamAccess:
 
 
 async def _authorized_sse(
-    request: Request, scope: str, access: _StreamAccess,
+    request: Request,
+    scope: str,
+    access: _StreamAccess,
+    last_event_id: str | None = None,
 ) -> AsyncIterator[bytes]:
     # The heartbeat yields a frame on an idle stream too, so the re-check runs
     # with or without traffic.
-    async with contextlib.aclosing(sse_stream(request, scope, access.audience)) as frames:
+    async with contextlib.aclosing(
+        sse_stream(request, scope, access.audience, last_event_id=last_event_id)
+    ) as frames:
         async for frame in frames:
             if not await access.still_open():
                 return
@@ -9378,9 +10303,9 @@ async def sse_events(request: Request, scope: str = Query("all")):
       ?scope=all                    — every account the caller holds
       ?scope=model:<account_id>     — only that account
 
-    Phase B will add `Last-Event-ID` replay from event_inbox so a
-    reconnecting client catches up on missed events. Phase A: starts
-    from "now."
+    Supports `Last-Event-ID` header (native EventSource retry) and
+    `?last_event_id=` query param (explicit client reopen) to replay missed
+    events from the bounded in-memory log.
 
     401 without a signed-in user or chatter, 403 for a model they don't hold.
     EventSource treats both as final and does not reconnect.
@@ -9388,8 +10313,13 @@ async def sse_events(request: Request, scope: str = Query("all")):
     access = _StreamAccess(
         request, scope.removeprefix("model:") if scope.startswith("model:") else None)
     await access.authorize()
+    last_event_id = (
+        request.headers.get("last-event-id")
+        or request.query_params.get("last_event_id")
+        or None
+    )
     return StreamingResponse(
-        _authorized_sse(request, scope, access),
+        _authorized_sse(request, scope, access, last_event_id=last_event_id),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache, no-transform",
@@ -9447,24 +10377,30 @@ async def ws_events(websocket: WebSocket) -> None:
         if allowed_ids is None or access.is_master:
             ready["subscribers"] = len(_event_subscribers)
         await websocket.send_json(ready)
-        while True:
-            # Wake on idle too: the enqueue filter only learns of a granted
-            # account through this re-check (SSE gets it from its heartbeat).
-            getter = asyncio.create_task(q.get())
-            try:
-                await asyncio.wait({getter, gone}, timeout=max(_STREAM_RECHECK_S, 0.05),
-                                   return_when=asyncio.FIRST_COMPLETED)
-            finally:
-                getter.cancel()
-            if gone.done():
-                return
-            event = getter.result() if getter.done() and not getter.cancelled() else None
-            if not await access.still_open():
-                await websocket.close(code=1008, reason="access ended")
-                return
-            if event is None or not _wants(event):
-                continue
-            await websocket.send_json(event)
+        with _events_shutdown_event() as stop_ev:
+            while not stop_ev.is_set():
+                # Wake on idle too: the enqueue filter only learns of a granted
+                # account through this re-check (SSE gets it from its heartbeat).
+                getter = asyncio.create_task(q.get())
+                stopper = asyncio.create_task(stop_ev.wait())
+                try:
+                    await asyncio.wait({getter, gone, stopper}, timeout=max(_STREAM_RECHECK_S, 0.05),
+                                       return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    getter.cancel()
+                    stopper.cancel()
+                if stop_ev.is_set():
+                    await websocket.close(code=1001, reason="server shutting down")
+                    return
+                if gone.done():
+                    return
+                event = getter.result() if getter.done() and not getter.cancelled() else None
+                if not await access.still_open():
+                    await websocket.close(code=1008, reason="access ended")
+                    return
+                if event is None or not _wants(event):
+                    continue
+                await websocket.send_json(event)
     except WebSocketDisconnect:
         pass
     except Exception as e:
@@ -9745,6 +10681,7 @@ async def admin_vault_sends_create(body: _VaultSendBody = Body(...)) -> dict[str
     the caller doesn't filter, and we shouldn't pollute history with them."""
     from db.engine import get_session
     from db.models import VaultSend
+    assert_account_owned(body.account_id)
     real_ids = [mid for mid in body.media_ids if isinstance(mid, int) and mid > 0]
     if not real_ids:
         return {"ok": True, "inserted": 0}
@@ -9792,6 +10729,7 @@ async def admin_vault_sends_backfill(body: _VaultBackfillBody = Body(...)) -> di
     from db.engine import get_session
     from db.models import VaultSend
     from sqlalchemy import select
+    assert_account_owned(body.account_id)
     if not body.items:
         return {"ok": True, "inserted": 0, "skipped": 0}
 
@@ -10276,6 +11214,7 @@ async def admin_ingest_tx_health() -> dict[str, Any]:
 
 @app.get("/admin/ingest/transactions/{account_id}/progress")
 async def admin_ingest_tx_progress(account_id: str) -> dict[str, Any]:
+    assert_account_owned(account_id)
     from db.engine import get_session
     from db.models import Account, TransactionScanHistory
     from sqlalchemy import select
@@ -10347,6 +11286,7 @@ async def admin_ingest_tx_run(
     account_id: str,
     body: _TxRunBody | None = Body(None),
 ) -> dict[str, Any]:
+    assert_account_owned(account_id)
     from db.engine import get_session
     from db.models import Account, TransactionScanHistory
     from sqlalchemy import select
@@ -10409,6 +11349,108 @@ async def admin_ingest_tx_run(
     return {"accepted": True, "mode": mode, "queued_at": queued_at.isoformat()}
 
 
+@app.post("/admin/roster/{account_id}/crawl")
+async def admin_roster_crawl(account_id: str) -> dict[str, Any]:
+    """On-demand active subscriber roster crawl past the 25-minute TTL."""
+    assert_account_owned(account_id)
+    from db.engine import get_session
+    from db.models import Account
+    from sqlalchemy import select
+    import automation_executor as ax
+    import subscriber_roster
+
+    async with get_session() as s:
+        if (await s.execute(select(Account.id).where(Account.id == account_id))).first() is None:
+            raise HTTPException(status_code=404, detail="account not found")
+
+    plat = subscriber_roster.account_platform(account_id)
+    if not subscriber_roster.is_supported_platform(plat):
+        raise HTTPException(status_code=422, detail=f"unsupported platform: {plat}")
+
+    try:
+        from fansly_client import FanslyAPIError
+    except ImportError:  # pragma: no cover
+        FanslyAPIError = OFAPIError  # type: ignore[misc,assignment]
+    try:
+        import requests as _std_requests
+        _req_timeout = (curl_requests.exceptions.Timeout, _std_requests.exceptions.Timeout)
+        _req_proxy = (curl_requests.exceptions.ProxyError, _std_requests.exceptions.ProxyError)
+        _req_err = (curl_requests.exceptions.RequestException, _std_requests.exceptions.RequestException)
+    except ImportError:  # pragma: no cover
+        _req_timeout = (curl_requests.exceptions.Timeout,)
+        _req_proxy = (curl_requests.exceptions.ProxyError,)
+        _req_err = (curl_requests.exceptions.RequestException,)
+
+    def _raise_upstream(e: Exception) -> None:
+        if isinstance(e, (OFAPIError, FanslyAPIError)):
+            r = getattr(e, "response", None)
+            status = r.status_code if r is not None else getattr(e, "status_code", 500)
+            body = r.text[:2000] if r is not None else str(e)[:2000]
+            raise HTTPException(
+                status_code=502,
+                detail={"upstream_status": status, "upstream_body": body},
+            ) from e
+        if isinstance(e, _req_proxy):
+            raise HTTPException(
+                status_code=502,
+                detail={"upstream_status": "proxy_unreachable", "upstream_body": str(e)[:500]},
+            ) from e
+        if isinstance(e, _req_timeout):
+            raise HTTPException(
+                status_code=504,
+                detail={"upstream_status": "timeout", "upstream_body": str(e)[:500]},
+            ) from e
+        if isinstance(e, _req_err):
+            raise HTTPException(
+                status_code=502,
+                detail={"upstream_status": "network", "upstream_body": str(e)[:500]},
+            ) from e
+        if isinstance(e, json.JSONDecodeError):
+            raise HTTPException(
+                status_code=502,
+                detail={"upstream_status": "invalid_json", "upstream_body": str(e)[:500]},
+            ) from e
+        raise e
+
+    try:
+        client = await asyncio.to_thread(ax._make_client, account_id)
+    except (FileNotFoundError, ValueError) as e:
+        raise HTTPException(status_code=503, detail=f"account session unavailable: {e}") from e
+    except Exception as e:
+        _raise_upstream(e)
+
+    try:
+        return await subscriber_roster.refresh_roster(
+            account_id, client, now=datetime.utcnow(), force=True,
+        )
+    except ValueError as e:
+        if isinstance(e, json.JSONDecodeError):
+            _raise_upstream(e)
+        raise HTTPException(
+            status_code=502,
+            detail={"upstream_status": "invalid_response", "upstream_body": str(e)[:500]},
+        ) from e
+    except Exception as e:
+        _raise_upstream(e)
+
+
+@app.get("/admin/roster/{account_id}/status")
+async def admin_roster_status(account_id: str) -> dict[str, Any]:
+    """Freshness and count summary for an account's cached subscriber roster."""
+    assert_account_owned(account_id)
+    from db.engine import get_session
+    from db.models import Account
+    from sqlalchemy import select
+    import subscriber_roster
+
+    async with get_session() as s:
+        if (await s.execute(select(Account.id).where(Account.id == account_id))).first() is None:
+            raise HTTPException(status_code=404, detail="account not found")
+        return await subscriber_roster.roster_status(
+            account_id, now=datetime.utcnow(), session=s,
+        )
+
+
 class _TxBackfillBody(BaseModel):
     # `days` accepts int OR the literal string "all" (cold-start, walk to 1970).
     days: Any = 90
@@ -10419,6 +11461,7 @@ async def admin_ingest_tx_backfill(
     account_id: str,
     body: _TxBackfillBody = Body(...),
 ) -> dict[str, Any]:
+    assert_account_owned(account_id)
     from db.engine import get_session
     from db.models import Account, TransactionScanHistory
     from sqlalchemy import select
@@ -10463,6 +11506,7 @@ async def admin_ingest_tx_pause(
     account_id: str,
     body: _TxPauseBody = Body(...),
 ) -> dict[str, Any]:
+    assert_account_owned(account_id)
     from db.engine import get_session
     from db.models import Account, TransactionScanHistory
     from sqlalchemy import select
@@ -10490,6 +11534,7 @@ async def admin_ingest_tx_resume(account_id: str) -> dict[str, Any]:
     """Clear `paused_until` so the supervisor picks this account back up
     on the next tick. Idempotent — calling on an already-unpaused row
     is a no-op."""
+    assert_account_owned(account_id)
     from db.engine import get_session
     from db.models import Account, TransactionScanHistory
     from sqlalchemy import select
@@ -10518,20 +11563,24 @@ async def admin_ingest_tx_unknown_kinds(
     from db.engine import get_session
     from db.models import Transaction
     from sqlalchemy import select
+    assert_principal()
+    allowed = clamp_account_filter(None)
+    if allowed is not None and not allowed:
+        return {"rows": []}
     async with get_session() as s:
+        stmt = select(
+            Transaction.id,
+            Transaction.account_id,
+            Transaction.occurred_at,
+            Transaction.amount_cents,
+            Transaction.currency,
+            Transaction.provider_transaction_id,
+            Transaction.description,
+        ).where(Transaction.kind == "unknown")
+        if allowed is not None:
+            stmt = stmt.where(Transaction.account_id.in_(allowed))
         rows = (await s.execute(
-            select(
-                Transaction.id,
-                Transaction.account_id,
-                Transaction.occurred_at,
-                Transaction.amount_cents,
-                Transaction.currency,
-                Transaction.provider_transaction_id,
-                Transaction.description,
-            )
-            .where(Transaction.kind == "unknown")
-            .order_by(Transaction.occurred_at.desc())
-            .limit(limit)
+            stmt.order_by(Transaction.occurred_at.desc()).limit(limit)
         )).all()
     return {
         "rows": [
@@ -10557,6 +11606,8 @@ async def admin_ingest_tx_recent_changes(
     from db.engine import get_session
     from db.models import Transaction
     from sqlalchemy import or_, select
+    assert_principal()
+    allowed = clamp_account_filter(None)
     # Mirror stats._parse_date's end-of-day rule for bare dates so the
     # admin UI behaves consistently. For `since` we want start-of-day on
     # bare-date input, which is what `fromisoformat` already gives us.
@@ -10564,31 +11615,33 @@ async def admin_ingest_tx_recent_changes(
         since_dt = datetime.fromisoformat(since.replace("Z", "+00:00")).replace(tzinfo=None)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=f"invalid since: {e}") from e
+    if allowed is not None and not allowed:
+        return {"rows": []}
 
     async with get_session() as s:
+        stmt = select(
+            Transaction.id,
+            Transaction.account_id,
+            Transaction.fan_id,
+            Transaction.kind,
+            Transaction.amount_cents,
+            Transaction.status,
+            Transaction.occurred_at,
+            Transaction.cleared_at,
+            Transaction.provider_transaction_id,
+            Transaction.description,
+        ).where(
+            or_(
+                Transaction.status.in_(("chargedback", "refunded")),
+                (Transaction.status == "cleared")
+                & (Transaction.cleared_at.is_not(None))
+                & (Transaction.cleared_at >= since_dt),
+            )
+        )
+        if allowed is not None:
+            stmt = stmt.where(Transaction.account_id.in_(allowed))
         rows = (await s.execute(
-            select(
-                Transaction.id,
-                Transaction.account_id,
-                Transaction.fan_id,
-                Transaction.kind,
-                Transaction.amount_cents,
-                Transaction.status,
-                Transaction.occurred_at,
-                Transaction.cleared_at,
-                Transaction.provider_transaction_id,
-                Transaction.description,
-            )
-            .where(
-                or_(
-                    Transaction.status.in_(("chargedback", "refunded")),
-                    (Transaction.status == "cleared")
-                    & (Transaction.cleared_at.is_not(None))
-                    & (Transaction.cleared_at >= since_dt),
-                )
-            )
-            .order_by(Transaction.occurred_at.desc())
-            .limit(limit)
+            stmt.order_by(Transaction.occurred_at.desc()).limit(limit)
         )).all()
     return {
         "rows": [
@@ -10618,7 +11671,7 @@ async def admin_ingest_tx_orphan_tips(
     limit: int = Query(100, ge=1, le=500),
 ) -> dict[str, Any]:
     """Tip transactions that fall into the 'Unattributed' bucket in the
-    per-employee view: kind in tip family, status='cleared', and no
+    per-employee view: kind in tip family, cleared or pending, and no
     chatter-attributed outbound message within the 7-day lookback. With
     `include_assigned=true` ALSO returns tips that already have a
     manual `attributed_employee_id` set (so the UI can offer reassign
@@ -10639,7 +11692,7 @@ async def admin_ingest_tx_orphan_tips(
         FROM transactions t
         LEFT JOIN employees e ON e.id = t.attributed_employee_id
        WHERE t.kind IN ('tip', 'tip_post', 'tip_stream')
-         AND t.status = 'cleared'
+         AND t.status IN ('cleared','pending')
          AND t.message_id IS NULL
          AND NOT EXISTS (
            SELECT 1 FROM messages m
@@ -10652,11 +11705,17 @@ async def admin_ingest_tx_orphan_tips(
          )
     """
     params: dict[str, Any] = {"lim": limit}
+    assert_principal()
+    allowed = clamp_account_filter(account_id)
+    if allowed is not None:
+        if not allowed:
+            return {"rows": []}
+        ph = ", ".join(f":aid_{i}" for i in range(len(allowed)))
+        sql += f" AND t.account_id IN ({ph})"
+        for i, aid in enumerate(allowed):
+            params[f"aid_{i}"] = aid
     if not include_assigned:
         sql += " AND t.attributed_employee_id IS NULL"
-    if account_id:
-        sql += " AND t.account_id = :aid"
-        params["aid"] = account_id
     if from_:
         sql += " AND t.occurred_at >= :start"
         params["start"] = from_
@@ -10700,9 +11759,11 @@ async def admin_ingest_tx_attribute(
     to assign, or `{"employee_id": null}` to clear. Updates
     `transactions.attributed_employee_id`; the view's COALESCE makes it
     win over the standalone 7-day lookback."""
+    from auth import assert_employee_filter_owned
     from db.engine import get_session
-    from db.models import Employee, Transaction
+    from db.models import Employee, Transaction, UserAccount
     from sqlalchemy import select, update as sql_update
+    assert_principal()
 
     raw_eid = payload.get("employee_id", "__missing__")
     if raw_eid == "__missing__":
@@ -10723,13 +11784,33 @@ async def admin_ingest_tx_attribute(
         )).first()
         if tx is None:
             raise HTTPException(status_code=404, detail=f"transaction {tx_id} not found")
+        assert_account_owned(tx.account_id)
 
         if employee_id is not None:
+            await assert_employee_filter_owned(employee_id)
             emp = (await s.execute(
-                select(Employee.id).where(Employee.id == employee_id)
+                select(Employee.user_id).where(Employee.id == employee_id)
             )).first()
             if emp is None:
                 raise HTTPException(status_code=400, detail=f"employee {employee_id} not found")
+            # Holding the account and holding the employee are not enough: a
+            # chatter linked to two agencies, or a master, holds both sides of
+            # a cross-agency pair. A master's own team works on any account; a
+            # NULL user_id (local mode) belongs to no agency.
+            me = _get_request_user()
+            if emp.user_id is not None and not (
+                me is not None and me.is_admin and emp.user_id == me.id
+            ):
+                owner = (await s.execute(
+                    select(UserAccount.user_id).where(
+                        UserAccount.account_id == tx.account_id,
+                        UserAccount.user_id == emp.user_id,
+                    )
+                )).first()
+                if owner is None:
+                    raise HTTPException(
+                        status_code=403,
+                        detail="this employee's team does not hold this account")
 
         await s.execute(
             sql_update(Transaction)
@@ -10822,11 +11903,17 @@ async def admin_sales_needing_attribution(
        WHERE 1=1
     """
     params: dict[str, Any] = {"lim": limit}
+    assert_principal()
+    allowed = clamp_account_filter(account_id)
+    if allowed is not None:
+        if not allowed:
+            return {"rows": []}
+        ph = ", ".join(f":aid_{i}" for i in range(len(allowed)))
+        orphan_cte += f" AND o.account_id IN ({ph})"
+        for i, aid in enumerate(allowed):
+            params[f"aid_{i}"] = aid
     if not include_assigned:
         orphan_cte += " AND o.attributed_employee_id IS NULL"
-    if account_id:
-        orphan_cte += " AND o.account_id = :aid"
-        params["aid"] = account_id
     if from_:
         orphan_cte += " AND o.occurred_at >= :start"
         params["start"] = from_

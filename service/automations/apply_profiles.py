@@ -13,10 +13,9 @@ By default this automation still writes to OUR DB only: each fan's generated
 nickname + a 200-char FACT-SHEET note (age/job/loc/recent/hobbies/kinks — the
 facts we have, NOT Q/Tease) → `fans.applied_notes`/`applied_notes_at` + the
 `fan_profiles` dedup columns, so the fan drawer surfaces them. The OF push
-(behind the `push_to_of` payload flag, `_OF_PUSH_SUPPORTED`) wires onto the
-of_client helpers above — send `displayName` separately from `notice` and gate
-`notice` on an active subscription so a non-subscriber 404 can't swallow the
-nickname write.
+(behind the `push_to_of` payload flag, `_push_to_of`) uses the of_client helpers
+above and sends `displayName` separately from `notice`, so a non-subscriber 404
+can't swallow the nickname write.
 
 What it does, per tick (`run(account_id, payload, *, run_id)`):
 
@@ -43,8 +42,7 @@ periodically; the executor's generic `_materialize_due_rules` turns it into a
 `scheduled_jobs` row each cycle. NO edit to automation_executor.py.
 
 Payload knobs (all optional): `limit` (sweep ceiling), `force_ids` (bypass the
-cooldown for specific fans), `push_to_of` (request an OF push — currently a
-no-op, logged, because no native endpoint exists).
+cooldown for specific fans), `push_to_of` (also push nickname + note to OF).
 
 Returns a stats dict → automation_runs.stats_json.
 """
@@ -72,11 +70,6 @@ log = logging.getLogger("of-relay.automation.apply_profiles")
 _NOTES_MAX = 200          # textarea[maxlength='200'] in the legacy DOM flow
 _COOLDOWN = timedelta(hours=24)
 _DEFAULT_LIMIT = 500      # fans swept per tick (keeps a run bounded)
-
-# OF push transport: PUT /api2/v2/subscriptions/{id} with {displayName, notice} —
-# wired in of_client (set_fan_custom_name / set_fan_note). Honoured when the
-# `push_to_of` payload flag is set; default runs stay DB-only.
-_OF_PUSH_SUPPORTED = True
 
 _SLASH_RE = re.compile(r"/{2,}")
 _WS_RE = re.compile(r"\s+")
@@ -312,7 +305,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     # pretend the value reached OnlyFans.
     push_requested = bool(payload.get("push_to_of"))
     of_client_obj = None
-    if push_requested and _OF_PUSH_SUPPORTED:
+    if push_requested:
         try:
             of_client_obj = OFClient.from_account(account_id)
         except Exception:

@@ -19,6 +19,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useActiveAccounts } from "@/hooks/useAccounts";
 import { useAllModelsInclude } from "@/hooks/useAllModelsInclude";
 import { usePaidPage, PAID_PAGE_NOTE } from "@/hooks/usePaidPage";
+import { freePreviewIds } from "@/lib/mediaUrl";
 import { relay, type VaultMedia } from "@/lib/relay";
 import { VaultPicker } from "@/components/chat/VaultPicker";
 import { EmojiPickerButton, EmojiQuickRow, insertAtCursor } from "@/components/chat/EmojiBar";
@@ -115,14 +116,7 @@ export function PostComposer({
     scheduledIso: string | null,
   ) {
     const priceNum = price ? Number(price) : 0;
-    // Leading `previewCount` numeric vault ids ride unlocked as the free teaser
-    // on a paid post — a subset of media_files, in the same order. Fresh-upload
-    // claim dicts have no id until OF resolves them, so they can't be previews.
-    const previewIds: number[] = priceNum > 0 && previewCount > 0
-      ? mediaFiles
-          .slice(0, previewCount)
-          .filter((m): m is number => typeof m === "number" && m > 0)
-      : [];
+    const previewIds = priceNum > 0 ? freePreviewIds(attached, previewCount) : [];
     const body: Record<string, unknown> = {
       text: text.trim(),
       media_files: mediaFiles,
@@ -234,19 +228,14 @@ export function PostComposer({
     // ordering survives the pick.
     setText(t.text);
     setAttached(templateMediaToVault(t));
-    if (t.price > 0) {
-      setPrice(String(t.price));
-    }
+    setPrice(t.price > 0 ? String(t.price) : "");
     setPreviewCount(Array.isArray(t.previews) ? t.previews.length : 0);
-    if (t.taggedUsers.length > 0) {
-      setTaggedCreators((prev) => {
-        const have = new Set(prev.map((c) => c.id));
-        const additions: TaggedCreatorChoice[] = t.taggedUsers
-          .filter((id) => !have.has(id))
-          .map((id) => ({ id, name: `user${id}`, username: "", avatar: null }));
-        return [...prev, ...additions];
-      });
-    }
+    setTaggedCreators((prev) => {
+      const byId = new Map(prev.map((c) => [c.id, c]));
+      return t.taggedUsers.map(
+        (id) => byId.get(id) ?? { id, name: `user${id}`, username: "", avatar: null },
+      );
+    });
     if (!isPhoneViewport()) setTimeout(() => textareaRef.current?.focus(), 0);
   }
 

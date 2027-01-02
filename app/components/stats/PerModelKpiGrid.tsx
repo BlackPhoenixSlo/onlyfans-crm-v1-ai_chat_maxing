@@ -41,7 +41,7 @@ interface Props {
 /** Paid/free comes from OF's own profile when available (subscribePrice
  *  > 0 ≡ paid, isFree ≡ free). Falls back to "any sub/rebill in window"
  *  while the /me call is in flight or if it failed. */
-function isPaidPage(m: PerModelRow, profile: import("@/hooks/useStats").OfProfile | null | undefined): boolean {
+function isPaidPage(m: PerModelRow, profile: import("@/hooks/useAccountAvatar").OfProfile | null | undefined): boolean {
   if (profile) {
     if (typeof profile.subscribePrice === "number") return profile.subscribePrice > 0;
     if (typeof profile.isFree === "boolean") return !profile.isFree;

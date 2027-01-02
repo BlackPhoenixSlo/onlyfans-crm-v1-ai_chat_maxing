@@ -64,28 +64,35 @@ describe("VaultTile", () => {
     expect(container.innerHTML).not.toContain("/img?");
   });
 
-  it("a photo renders the relay's cached thumb", () => {
+  it("a photo renders the relay's cached thumb with responsive cover srcSet", () => {
     const { container } = mount(tile("photo", PICTURE_FILES, CACHED));
 
     const imgs = container.querySelectorAll("img");
     expect(imgs).toHaveLength(1);
-    expect(imgs[0].getAttribute("src")).toBe(CACHED);
+    expect(imgs[0].getAttribute("src")).toContain(CACHED);
+    expect(imgs[0].getAttribute("src")).toContain("fit=cover");
+    const srcSet = imgs[0].getAttribute("srcset") ?? "";
+    expect(srcSet).toContain("256w");
+    expect(srcSet).toContain("1024w");
+    expect(imgs[0].getAttribute("sizes")).toContain("20vw");
   });
 
-  it("a video renders the relay's cached thumb", () => {
+  it("a video renders the relay's cached thumb with responsive cover srcSet", () => {
     const { container } = mount(tile("video", PICTURE_FILES, CACHED));
 
     const imgs = container.querySelectorAll("img");
     expect(imgs).toHaveLength(1);
-    expect(imgs[0].getAttribute("src")).toBe(CACHED);
+    expect(imgs[0].getAttribute("src")).toContain(CACHED);
+    expect(imgs[0].getAttribute("src")).toContain("fit=cover");
   });
 
-  it("a photo on the live path still proxies the OF url", () => {
+  it("a photo on the live path still proxies the OF url through /admin/img/thumb", () => {
     // No `_thumb` — the uncached/live source. A picture must keep its fallback.
     const { container } = mount(tile("photo", PICTURE_FILES));
 
     const imgs = container.querySelectorAll("img");
     expect(imgs).toHaveLength(1);
-    expect(imgs[0].getAttribute("src")).toContain("/img?");
+    expect(imgs[0].getAttribute("src")).toContain("/admin/img/thumb?");
+    expect(imgs[0].getAttribute("src")).toContain(encodeURIComponent(`${OF_URL}_thumb`));
   });
 });

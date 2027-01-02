@@ -175,41 +175,32 @@ async def seen_media(account_id: str, fan_id: int) -> set[int]:
     return {int(m) for m in out}
 
 
-async def owned_or_seen_media(account_id: str, fan_id: int) -> set[int]:
-    """Media we must NOT re-offer this fan: only what he actually OWNS — a tip/PPV
-    unlock (VaultSend.was_purchased) or a paid Message whose media JSON overlaps.
-    Deliberately EXCLUDES anything merely SENT: a free teaser AND an offered-but-
-    UNBOUGHT PPV (whose VaultSend carries price_cents>0 as the ASKED price, not proof
-    of purchase) can both ride again in a future offer. (Product rule: dedup bought,
-    never sent-that-can-be-resent.)"""
+async def _owned_or_seen_media_in_session(s, account_id: str, fan_id: int) -> set[int]:
     out: set[int] = set()
-    async with get_session() as s:
-        seen_ids = (await s.execute(
-            select(VaultSend.media_id).where(
-                VaultSend.account_id == str(account_id),
-                VaultSend.fan_id == int(fan_id),
-                VaultSend.was_purchased.is_(True))
-        )).scalars().all()
-        paid_rows = (await s.execute(
-            select(Message.media_ids).where(
-                Message.account_id == str(account_id),
-                Message.fan_id == int(fan_id),
-                Message.is_paid.is_(True))
-        )).all()
-        # A NON-FREE delivered content_offer is durable item-level proof of purchase — it survives a
-        # missed/crashed was_purchased flip and covers gate-off accounts (which write no ladder_quote).
-        delivered_items = (await s.execute(
-            select(ContentOffer.item_id).where(
-                ContentOffer.account_id == str(account_id),
-                ContentOffer.fan_id == int(fan_id),
-                ContentOffer.status == "delivered",
-                ContentOffer.resolved_by.in_(OWNED_RESOLVED_BY))
-        )).scalars().all()
-        owned_items = (await s.execute(
-            select(CatalogItem).where(
-                CatalogItem.id.in_([int(i) for i in delivered_items])))
-        ).scalars().all() if delivered_items else []
-        s.expunge_all()
+    seen_ids = (await s.execute(
+        select(VaultSend.media_id).where(
+            VaultSend.account_id == str(account_id),
+            VaultSend.fan_id == int(fan_id),
+            VaultSend.was_purchased.is_(True))
+    )).scalars().all()
+    paid_rows = (await s.execute(
+        select(Message.media_ids).where(
+            Message.account_id == str(account_id),
+            Message.fan_id == int(fan_id),
+            Message.is_paid.is_(True))
+    )).all()
+    delivered_items = (await s.execute(
+        select(ContentOffer.item_id).where(
+            ContentOffer.account_id == str(account_id),
+            ContentOffer.fan_id == int(fan_id),
+            ContentOffer.status == "delivered",
+            ContentOffer.resolved_by.in_(OWNED_RESOLVED_BY))
+    )).scalars().all()
+    owned_items = (await s.execute(
+        select(CatalogItem).where(
+            CatalogItem.id.in_([int(i) for i in delivered_items])))
+    ).scalars().all() if delivered_items else []
+    s.expunge_all()
     out |= {int(x) for x in seen_ids}
     for (mids_json,) in paid_rows:
         try:
@@ -219,6 +210,19 @@ async def owned_or_seen_media(account_id: str, fan_id: int) -> set[int]:
     for it in owned_items:
         out |= set(item_media(it))
     return out
+
+
+async def owned_or_seen_media(account_id: str, fan_id: int, *, session=None) -> set[int]:
+    """Media we must NOT re-offer this fan: only what he actually OWNS — a tip/PPV
+    unlock (VaultSend.was_purchased) or a paid Message whose media JSON overlaps.
+    Deliberately EXCLUDES anything merely SENT: a free teaser AND an offered-but-
+    UNBOUGHT PPV (whose VaultSend carries price_cents>0 as the ASKED price, not proof
+    of purchase) can both ride again in a future offer. (Product rule: dedup bought,
+    never sent-that-can-be-resent.)"""
+    if session is not None:
+        return await _owned_or_seen_media_in_session(session, account_id, fan_id)
+    async with get_session() as s:
+        return await _owned_or_seen_media_in_session(s, account_id, fan_id)
 
 
 # A priced send must be at least half NEW photography (operator ruling
@@ -302,11 +306,11 @@ async def resale_verdict(
     target = {int(x) for x in media_ids if x}
     if not target or not fan_id:
         return ResaleVerdict("", [], [], 0)
-    owned_all = await owned_or_seen_media(account_id, int(fan_id))
     prev = {int(x) for x in (previews or []) if x} & target
     payload = target - prev            # what the price is actually FOR
 
     async with get_session() as s:
+        owned_all = await _owned_or_seen_media_in_session(s, account_id, int(fan_id))
         rows = (await s.execute(
             select(VaultItem.media_id, VaultItem.kind).where(
                 VaultItem.account_id == str(account_id),

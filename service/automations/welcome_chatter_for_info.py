@@ -100,14 +100,14 @@ from ._common import (
     MSG_CLIP, TurnHandoff,                                # the welcome turn handoff, §C3
     build_facts_note, build_structured_nickname, build_tip_ask_block, coerce_ids,
     content_payer_fans,
-    facts_from_fan, hold_with_typing, apply_typo_throttle, is_content_ask,
+    facts_from_fan, get_account_ai_config, hold_with_typing, apply_typo_throttle, is_content_ask,
     is_substantive_msg,
     load_factground_flag, load_painful_texting_flag,
     load_consistency_flags,
     load_nonnative_flags, load_spacing_flags, load_strip_emojis, load_style_flags, load_tip_ask_config,
     load_typing_indicator, load_typing_wpm, load_typo_flags, push_nick_and_notes,
     quarantine_if_undeliverable, resolve_fan_name, resolve_model,
-    load_promo_spam_ids,
+    load_in_resolution_fan_ids, load_promo_spam_ids,
     should_skip_muted_creator, skip_unreachable_fan,
     typing_delay_seconds,
     TURN_NEUTRAL_KINDS, _REACTION_TAG,
@@ -574,7 +574,6 @@ async def _load_persona(account_id: str) -> str:
     """Her full identity preamble — prose, location, canon. All of it is
     account-constant, so it is composed once per run here rather than threaded
     through the builders per fan. ai_chatter imports this same loader."""
-    from ._common import get_account_ai_config
     cfg = await get_account_ai_config(account_id)
     return compose_persona(cfg, fallback=(
         "You are a warm, flirty OnlyFans creator chatting with one of your fans."))
@@ -1637,6 +1636,7 @@ async def _pause_fan(account_id: str, fan_id: int, until: datetime) -> None:
     fan may have NO Fan row yet (gather builds a transient one) — a plain UPDATE
     would match 0 rows and silently fail to pause, re-introducing the double-reply.
     """
+    from ._common import max_pause_expr
     async with get_session() as s:
         await s.execute(
             sqlite_insert(Fan)
@@ -1646,7 +1646,8 @@ async def _pause_fan(account_id: str, fan_id: int, until: datetime) -> None:
                 index_elements=["account_id", "fan_id"],
                 # updated_at = now, NOT the future pause instant (that leaks into
                 # push_to_sheets' "last updated"). Same fix as start_fan_cooldown.
-                set_={"automation_paused_until": until, "updated_at": datetime.utcnow()},
+                set_={"automation_paused_until": max_pause_expr(until),
+                      "updated_at": datetime.utcnow()},
             )
         )
 
@@ -1665,6 +1666,22 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     # sweep). Unlike force_ids this does NOT bypass the gates — a scoped fan still
     # gets the spend/too_long/info checks; it only limits the candidate set.
     only_fan_ids = coerce_ids(payload.get("only_fan_ids"))
+    scoped_only = bool(only_fan_ids)
+    from . import _reply_owner
+    _admitted_epoch = payload.get("_admitted_epoch")
+    raw_force_ids = set(force_ids)
+    if force_ids:
+        force_ids = set(await _reply_owner.filter_fans_for_kind(
+            account_id, _PURPOSE, force_ids, fresh=True
+        ))
+    if scoped_only:
+        only_fan_ids = set(await _reply_owner.filter_fans_for_kind(
+            account_id, _PURPOSE, only_fan_ids, fresh=True
+        ))
+        if not only_fan_ids:
+            return {"status": "skipped", "reason": "empty_scope"}
+    if raw_force_ids and not force_ids and not scoped_only:
+        return {"status": "skipped", "reason": "forced_owner_conflict"}
     # THE TURN HANDOFF (plans/welcome-pacing §C3). send_welcome sets this when one
     # of its own welcome bubbles finished landing ON TOP of the fan's reply: the
     # bubble took the turn, so the gate below would skip him as `not_turn` and
@@ -1758,8 +1775,13 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     banned_words, banned_mode = await load_banned_words(account_id)  # compliance word filter
     blacklist, skip_list = await _load_stop_lists(account_id)
     mid_funnel_fans = await _load_mid_funnel_fans(account_id)  # W7 cross-tick ownership
+    in_resolution_fans = await load_in_resolution_fan_ids(account_id)
     promo_spam = await load_promo_spam_ids(account_id)
-    by_fan = await _gather(account_id, only_fan_ids or None)
+    by_fan = await _gather(account_id, only_fan_ids if scoped_only else None)
+    _owner_kept = set(await _reply_owner.filter_fans_for_kind(
+        account_id, _PURPOSE, list(by_fan), fresh=True
+    ))
+    by_fan = {fid: c for fid, c in by_fan.items() if fid in _owner_kept}
 
     # ── Include-only audience: the SAME snapshot ai_chatter intersects, applied
     # before the ownership partition below — `ai_owns` and `content_payers` are
@@ -1811,7 +1833,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     instant_tried = (await _instant_hours.tried(account_id, _PURPOSE)
                      if hours is not None and sweep else {})
     candidates: list[_Candidate] = []
-    skipped_listed = 0      # blacklist / skip_list / paused
+    skipped_listed = 0      # blacklist / skip_list / mid-funnel
+    skipped_cooldown = 0    # automation_paused_until (cooldown / human yield / quarantine)
     skipped_not_turn = 0    # we (or nobody) spoke last
     turn_handoffs = 0       # …admitted anyway: a welcome bubble ate his reply
     skipped_spam = 0        # promo-spam: creator_we_follow + $0 + no exchange + blasted
@@ -1826,7 +1849,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             continue
         # W7: a fan mid-funnel is owned by reply_mass_funnel across its 2–10 min
         # step waits — don't interleave it here (force_ids can still override).
-        if fan_id in mid_funnel_fans and not forced:
+        if (fan_id in mid_funnel_fans or fan_id in in_resolution_fans) and not forced:
             skipped_listed += 1
             continue
         # Closer-mode ai_chatter is actively answering this fan (open offer or
@@ -1850,7 +1873,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             continue
         f = fans.get(fan_id)
         if f is not None and f.automation_paused_until and f.automation_paused_until > now:
-            skipped_listed += 1
+            skipped_cooldown += 1
             continue
         # Muted creator we follow — a HARD skip even when forced (the scrape also
         # writes a durable skip_list('muted_creator'); this catches the window
@@ -1922,7 +1945,6 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     stickers_sent = 0       # cat reaction gifs delivered (incl. sticker-only replies)
     farewells_sent = 0      # gather-close PPVs that went out with a graduation
     skipped_locked = 0
-    skipped_cooldown = 0
     skipped_banned = 0      # compliance word filter tripped in "block" mode
     instant_replies = 0     # replies paced by the instant reply hours
     stale_drops: Counter = Counter()   # turns that stopped being ours, by reason
@@ -1935,7 +1957,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     lane_instant = _instant_hours.is_instant_run(payload)
     lane = await sell_lane.for_run(account_id, engine=_PURPOSE,
                                    permission_key="welcome_chatter_for_info_sell_on_ask",
-                                   instant=lane_instant)
+                                   instant=lane_instant, fresh=True)
 
     async def _close_with_farewell(fan_id: int, f: Fan | None) -> None:
         """The gather-close PPV + its bookkeeping — ONE copy for both graduation
@@ -2086,8 +2108,6 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 """True when the turn is over: sold, or it stopped being ours
                 (counted in `stale_drops`). False: no sale, the turn goes on."""
                 nonlocal sent, sent_ok, instant_replies
-                if sent + instant_handed_off >= max_replies:
-                    return False
                 res = await lane.sell(client, fan_id, turn, fan=f, dry_run=dry_run,
                                       last_look=lambda: _instant_hours.last_look(look))
                 if res.moved_on:
@@ -2239,6 +2259,9 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 skipped_banned += 1
                 log.warning("of_ai_chat BLOCKED reply — banned word(s) %r account=%s fan=%s",
                             banned_hit_summary(_bw), account_id, fan_id)
+                if not dry_run:   # else every sweep pays for the same blocked reply
+                    await ax.start_fan_cooldown(account_id, fan_id,
+                                                cooldown_s=ax.BLOCKED_REPLY_PAUSE_S)
                 continue
             if _bw:
                 log.info("of_ai_chat masked banned word(s) %r account=%s fan=%s",
@@ -2280,6 +2303,11 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                     account_id, fan_id, quiet_s + typing_s, quiet_s=quiet_s,
                     typing_indicator=typing_indicator, look=look, wait=hold_with_typing)
                 if stopped:
+                    break
+                if not await _reply_owner.still_owns_fan(
+                    account_id, _PURPOSE, fan_id, admitted_epoch=_admitted_epoch
+                ):
+                    stopped = "reply_owner_changed"
                     break
                 try:
                     result = await asyncio.to_thread(client.send_message, fan_id, part)
@@ -2354,6 +2382,11 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                         if not parts:
                             continue
                         stopped = gif_stopped   # no sale rides on a taken-over turn
+                    elif not await _reply_owner.still_owns_fan(
+                        account_id, _PURPOSE, fan_id, admitted_epoch=_admitted_epoch
+                    ):
+                        stale_drops["reply_owner_changed"] += 1
+                        stopped = "reply_owner_changed"
                     else:
                         try:
                             result = await asyncio.to_thread(
@@ -2438,13 +2471,17 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                     await ax.start_fan_cooldown(
                         account_id, fan_id, cooldown_s=_REPLY_COOLDOWN_S
                     )
-                    await ax.release_fan_lease(account_id, fan_id)
+                    await ax.release_fan_lease(
+                        account_id, fan_id, holder="welcome_chatter_for_info"
+                    )
                 except Exception:
                     log.warning("welcome_chatter_for_info cooldown set failed account=%s fan=%s "
                                 "— keeping lease as fallback guard",
                                 account_id, fan_id, exc_info=True)
             else:
-                await ax.release_fan_lease(account_id, fan_id)
+                await ax.release_fan_lease(
+                    account_id, fan_id, holder="welcome_chatter_for_info"
+                )
 
     return {
         "candidates": len(candidates),

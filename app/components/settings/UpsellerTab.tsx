@@ -17,6 +17,7 @@
  */
 
 import { useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Sparkles } from "lucide-react";
 
 import { relay } from "@/lib/relay";
@@ -24,6 +25,7 @@ import { Button, Card } from "@/components/ui/primitives";
 import { EditRawJsonButton } from "@/components/settings/JsonConfigModal";
 import { SingleFolderRow, VaultFolderPicker } from "@/components/settings/VaultFolderPicker";
 import { cn } from "@/lib/utils";
+import { useScriptChatterConfig } from "@/hooks/useScriptChatter";
 import {
   useAiChatterConfig, useCatalogSingles, useSaveSingles,
   type AiChatterConfig,
@@ -51,10 +53,27 @@ const RECOMMENDED: Partial<AiChatterConfig> = {
   rhythm_no_sleep: true,
 };
 
+function samePlain(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
+  const ka = Object.keys(a);
+  const kb = Object.keys(b);
+  if (ka.length !== kb.length) return false;
+  return ka.every(
+    (k) => Object.prototype.hasOwnProperty.call(b, k) && JSON.stringify(a[k]) === JSON.stringify(b[k]),
+  );
+}
+
 export default function UpsellerTab({ accountId }: { accountId: string | null }) {
+  const qc = useQueryClient();
   const cfgQ = useAiChatterConfig(accountId);
-  const { cfg, set, saveCfg, saveCfgM, configLoaded, shippedPack, packText, setPackText,
-    starterSingles, slotHelp } = useSellerConfig(accountId);
+  const scCfgQ = useScriptChatterConfig(accountId);
+  const { eff, cfg, set, saveCfg, saveCfgM, configLoaded, shippedPack, packText, setPackText,
+    packOverrides, starterSingles, slotHelp } = useSellerConfig(accountId);
+  // Prompt-shape (arm G) — the ONE bulk toggle across every model you own. It hits
+  // /admin/ai-chatter-config/prompt-shape-all, which flips the three flags on the
+  // caller's whole account set in one authenticated write (your browser session IS
+  // the auth). Off by default everywhere until pressed here.
+  const [shapeBusy, setShapeBusy] = useState(false);
+  const [shapeMsg, setShapeMsg] = useState<string | null>(null);
   /** THE tab's save control, built once and rendered twice — in flow inside the
    *  Card below, and again in the pinned bar at the bottom of the outer
    *  container. One object means the gate, the label and the feedback cannot
@@ -68,7 +87,7 @@ export default function UpsellerTab({ accountId }: { accountId: string | null })
   const save: SaveControl = {
     onSave: () => saveCfg(),
     saving: saveCfgM.isPending,
-    canSave: configLoaded,
+    canSave: configLoaded && !shapeBusy,
     label: "Save Upseller settings",
     size: "sm",
     saved: saveCfgM.isSuccess,
@@ -77,19 +96,21 @@ export default function UpsellerTab({ accountId }: { accountId: string | null })
       : null,
   };
   /** The same gate, for the tab's OTHER writer: the one-click preset button. */
-  const saveDisabled = saveCfgM.isPending || !configLoaded;
+  const saveDisabled = saveCfgM.isPending || !configLoaded || shapeBusy;
   const scriptsQ = useCatalogSingles(accountId);
   const saveSinglesM = useSaveSingles(accountId);
 
-  // Prompt-shape (arm G) — the ONE bulk toggle across every model you own. It hits
-  // /admin/ai-chatter-config/prompt-shape-all, which flips the three flags on the
-  // caller's whole account set in one authenticated write (your browser session IS
-  // the auth). Off by default everywhere until pressed here.
-  const [shapeBusy, setShapeBusy] = useState(false);
-  const [shapeMsg, setShapeMsg] = useState<string | null>(null);
   // Gather-close PPV: the single-folder picker's open state.
   const [gcPicker, setGcPicker] = useState(false);
   const setPromptShapeAll = async (enabled: boolean) => {
+    const savedOverrides = (eff.script_pack_overrides ?? {}) as Record<string, unknown>;
+    if (
+      !samePlain(cfg as Record<string, unknown>, eff as Record<string, unknown>) ||
+      !samePlain(packOverrides as Record<string, unknown>, savedOverrides)
+    ) {
+      setShapeMsg("Save your changes first.");
+      return;
+    }
     const verb = enabled ? "ENABLE" : "disable";
     if (!confirm(`${verb} prompt-shape (regroup + drop-facts + task-line) on EVERY model you own?`)) return;
     setShapeBusy(true);
@@ -97,6 +118,7 @@ export default function UpsellerTab({ accountId }: { accountId: string | null })
     try {
       const r = await relay.post<{ count: number; enabled: boolean }>(
         "/admin/ai-chatter-config/prompt-shape-all", { enabled });
+      await qc.invalidateQueries({ queryKey: ["ai-chatter", "config"] });
       setShapeMsg(`✓ ${enabled ? "Enabled" : "Disabled"} on ${r.count} model${r.count === 1 ? "" : "s"}.`);
     } catch (e) {
       setShapeMsg(`Failed: ${(e as Error)?.message || "unknown error"}`);
@@ -133,8 +155,19 @@ export default function UpsellerTab({ accountId }: { accountId: string | null })
     if (add.length) saveSinglesM.mutate([...cur, ...add.map((s) => ({ ...s }))]);
   };
 
+  const replyOwner = scCfgQ.data?.reply_owner;
+
   return (
     <div className="space-y-4">
+      {(replyOwner === "script" || replyOwner === "split") && (
+        <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-fg">
+          <b>{replyOwner === "script" ? "Script Chatter owns this account" : "Split A/B active"}</b>{" "}
+          (<code>reply_owner={replyOwner}</code>).{" "}
+          {replyOwner === "script"
+            ? "AI Upseller is parked while Script Chatter runs; your saved tuning below stays intact for rollback."
+            : "Script Chatter handles pilot/treatment fans while AI Upseller handles control fans."}
+        </div>
+      )}
       {/* ── enable + takeover ── */}
       <Card className="p-4 space-y-3">
         <div className="flex items-center gap-2">

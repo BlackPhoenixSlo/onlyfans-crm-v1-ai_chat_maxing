@@ -45,7 +45,7 @@ from typing import Any
 
 from fastapi import APIRouter, Body, HTTPException
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 import container_limits
 import lane_config
@@ -126,6 +126,15 @@ class LaneConfigBody(BaseModel):
     "reset" without a second endpoint to keep in sync with this one.
     """
     values: dict[str, int | None]
+
+    @field_validator("values", mode="before")
+    @classmethod
+    def _reject_booleans(cls, v: Any) -> Any:
+        if isinstance(v, dict):
+            for k, val in v.items():
+                if isinstance(val, bool):
+                    raise ValueError(f"{k} must be an integer, got {val!r}")
+        return v
 
 
 def _payload() -> dict[str, Any]:

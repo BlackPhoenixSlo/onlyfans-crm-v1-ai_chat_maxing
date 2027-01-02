@@ -46,7 +46,7 @@ const relayGet = relay.get as unknown as Mock;
 const relayPost = relay.post as unknown as Mock;
 const relayPatch = relay.patch as unknown as Mock;
 
-const ACC = "2024813";
+const ACC = "ACCOUNT_ID_2";
 const RULE_ID = 91;
 
 let client: QueryClient;
@@ -217,6 +217,345 @@ describe("auto-follow Target → what an EXISTING rule displays", () => {
     await mount([rule({ action: "follow", dry_run: false, targets: { source: "all_stored" } })]);
     expect(targetSelect().value).toBe("all_stored");
   });
+
+  it("displays implicit Smart List targets as smart_list instead of recent_active or all_stored", async () => {
+    await mount([rule({ action: "like_messages", dry_run: true, targets: { smart_list_id: 5 } })]);
+    expect(targetSelect().value).toBe("smart_list");
+  });
+
+  it("normalizes singleton array source ['smart_list'] for both follow and like_messages without showing days", async () => {
+    for (const action of ["follow", "like_messages"] as const) {
+      cleanup();
+      await mount([rule({ action, dry_run: true, targets: { source: ["smart_list"], smart_list_id: 5 } })]);
+      expect(targetSelect().value).toBe("smart_list");
+      expect(screen.queryByText(/no control for/)).toBeNull();
+      expect(screen.queryByText(/Active in last/i)).toBeNull();
+    }
+  });
+
+  it("captures smart_list_uid when picking a Smart List and preserves it on save", async () => {
+    relayGet.mockImplementation((path: string) => {
+      const p = String(path);
+      if (p.startsWith("/admin/automation-rules")) {
+        return Promise.resolve({ rules: [rule({ action: "follow", dry_run: true, targets: { source: "expired" } })] });
+      }
+      if (p.startsWith("/admin/smart-lists")) {
+        return Promise.resolve({
+          lists: [{ id: 3, uid: "uid-orig-3", account_id: ACC, name: "OrigList", rules: { match: "all", rules: [] }, created_at: null, updated_at: null }],
+        });
+      }
+      return Promise.resolve({});
+    });
+    render(<QueryClientProvider client={client}><AutoFollowTab accountId={ACC} /></QueryClientProvider>);
+    await waitFor(() => expect(screen.getByText("Save changes")).toBeTruthy());
+    await act(async () => { fireEvent.change(targetSelect(), { target: { value: "smart_list" } }); });
+    const slSelect = screen.getByText("Smart List").closest("label")!.querySelector("select") as HTMLSelectElement;
+    await act(async () => { fireEvent.change(slSelect, { target: { value: "3" } }); });
+    await clickSave();
+    expect((await savedPayload()).targets).toEqual({
+      source: "smart_list",
+      smart_list_id: 3,
+      smart_list_uid: "uid-orig-3",
+    });
+  });
+
+  it("refuses to display a replacement list on UID mismatch and surfaces smart_list_refused", async () => {
+    relayGet.mockImplementation((path: string) => {
+      const p = String(path);
+      if (p.startsWith("/admin/automation-rules")) {
+        return Promise.resolve({
+          rules: [{
+            ...rule({
+              action: "like_messages",
+              dry_run: true,
+              targets: { source: "smart_list", smart_list_id: 3, smart_list_uid: "uid-orig-3" },
+            }),
+            last_run: {
+              status: "ok",
+              started_at: null,
+              stats: { action: "like_messages", candidates: 0, liked: 0, smart_list_refused: "smart list not found" },
+            },
+          }],
+        });
+      }
+      if (p.startsWith("/admin/smart-lists")) {
+        return Promise.resolve({
+          lists: [{ id: 3, uid: "uid-reused-3", account_id: ACC, name: "ReplacementList", rules: { match: "all", rules: [] }, created_at: null, updated_at: null }],
+        });
+      }
+      return Promise.resolve({});
+    });
+    render(<QueryClientProvider client={client}><AutoFollowTab accountId={ACC} /></QueryClientProvider>);
+    await waitFor(() => expect(screen.getByText("Save changes")).toBeTruthy());
+    const slSelect = screen.getByText("Smart List").closest("label")!.querySelector("select") as HTMLSelectElement;
+    // Must NOT match ReplacementList solely by reused numeric ID 3
+    expect(slSelect.value).toBe("");
+    expect(screen.getByText(/Pick a Smart List above and Save/i)).toBeTruthy();
+    expect(screen.getByText(/Smart List refused \(smart list not found\)/i)).toBeTruthy();
+
+    // Changing only Max actions / run and clicking Save MUST block client-side instead of sending PATCH!
+    const cap = screen.getByText("Max actions / run").closest("label")!.querySelector("input")!;
+    await act(async () => { fireEvent.change(cap, { target: { value: "12" } }); });
+    await clickSave();
+    expect(relayPatch).not.toHaveBeenCalled();
+    expect(screen.getByText(/pick a live Smart List before saving/i)).toBeTruthy();
+  });
+
+  it("requires reselection for missing-source legacy Smart List rules and disables Save while lists load", async () => {
+    // 1. Missing-source legacy rule shows repair prompt, survives action toggle away+back
+    //    (including follow -> ping -> follow), and blocks Save until reselected
+    await mount([rule({
+      action: "follow",
+      dry_run: true,
+      money_gate: false,
+      targets: { smart_list_id: 5 },
+    })]);
+    const slSelect = screen.getByText("Smart List").closest("label")!.querySelector("select") as HTMLSelectElement;
+    expect(slSelect.value).toBe("");
+    expect(screen.getByText(/missing an explicit target source/i)).toBeTruthy();
+    await act(async () => { fireEvent.change(actionSelect(), { target: { value: "like_messages" } }); });
+    await act(async () => { fireEvent.change(actionSelect(), { target: { value: "follow" } }); });
+    expect(targetSelect().value).toBe("smart_list");
+    expect(screen.getByText(/missing an explicit target source/i)).toBeTruthy();
+    await clickSave();
+    expect(relayPatch).not.toHaveBeenCalled();
+
+    // Round 8 P1: follow -> ping -> follow MUST preserve smart_list target & repair guard
+    await act(async () => { fireEvent.change(actionSelect(), { target: { value: "ping" } }); });
+    await act(async () => { fireEvent.change(actionSelect(), { target: { value: "follow" } }); });
+    expect(targetSelect().value).toBe("smart_list");
+    expect(screen.getByText(/Re-select a Smart List above and Save to repair it/i)).toBeTruthy();
+    await clickSave();
+    expect(relayPatch).not.toHaveBeenCalled();
+    expect(screen.getByText(/re-select a Smart List before saving/i)).toBeTruthy();
+
+    // 2. While /admin/smart-lists is still loading (including stacked ['smart_list','recent_active'] rules!),
+    //    Save button stays disabled and never sends PATCH
+    for (const storedTargets of [
+      { source: "smart_list", smart_list_id: 3, smart_list_uid: "uid-orig-3" },
+      { source: ["smart_list", "recent_active"], smart_list_id: 3, smart_list_uid: "uid-orig-3" },
+    ]) {
+      cleanup();
+      let resolveLists!: (v: unknown) => void;
+      relayGet.mockImplementation((path: string) => {
+        const p = String(path);
+        if (p.startsWith("/admin/automation-rules")) {
+          return Promise.resolve({
+            rules: [rule({ action: "like_messages", dry_run: true, targets: storedTargets })],
+          });
+        }
+        if (p.startsWith("/admin/smart-lists")) {
+          return new Promise((res) => { resolveLists = res; });
+        }
+        return Promise.resolve({});
+      });
+      const freshClient = new QueryClient({
+        defaultOptions: { queries: { retry: false, gcTime: 0 }, mutations: { retry: false } },
+      });
+      render(<QueryClientProvider client={freshClient}><AutoFollowTab accountId={ACC} /></QueryClientProvider>);
+      const saveBtn = (await screen.findByText("Save changes")) as HTMLButtonElement;
+      expect(saveBtn.disabled).toBe(true);
+      await act(async () => { fireEvent.click(saveBtn); });
+      expect(relayPatch).not.toHaveBeenCalled();
+      resolveLists({ lists: [] });
+    }
+  });
+
+  it("preserves stale stacked Smart Lists and empty source arrays across follow -> ping -> follow without widening", async () => {
+    // 1. Stale stacked Smart List survives follow -> ping -> follow and still blocks Save
+    relayGet.mockImplementation((path: string) => {
+      const p = String(path);
+      if (p.startsWith("/admin/automation-rules")) {
+        return Promise.resolve({
+          rules: [rule({
+            action: "follow",
+            dry_run: false,
+            money_gate: false,
+            targets: { source: ["smart_list", "expired"], smart_list_id: 3, smart_list_uid: "uid-orig-3" },
+          })],
+        });
+      }
+      if (p.startsWith("/admin/smart-lists")) {
+        return Promise.resolve({
+          lists: [{ id: 3, uid: "uid-replacement-3", account_id: ACC, name: "Replaced", rules: { match: "all", rules: [] }, created_at: null, updated_at: null }],
+        });
+      }
+      return Promise.resolve({});
+    });
+    render(<QueryClientProvider client={client}><AutoFollowTab accountId={ACC} /></QueryClientProvider>);
+    await waitFor(() => expect(screen.getByText("Save changes")).toBeTruthy());
+    await act(async () => { fireEvent.change(actionSelect(), { target: { value: "ping" } }); });
+    await act(async () => { fireEvent.change(actionSelect(), { target: { value: "follow" } }); });
+    await clickSave();
+    expect(relayPatch).not.toHaveBeenCalled();
+    expect(screen.getByText(/pick a live Smart List before saving/i)).toBeTruthy();
+
+    // Switching Action to like_messages + editing Days without explicitly picking
+    // a Target MUST STILL block Save (both on like_messages AND after returning to follow)!
+    await act(async () => { fireEvent.change(actionSelect(), { target: { value: "like_messages" } }); });
+    const daysInput1 = screen.getByText("Active within (days)").closest("label")!.querySelector("input")!;
+    await act(async () => { fireEvent.change(daysInput1, { target: { value: "3" } }); });
+    await clickSave();
+    expect(relayPatch).not.toHaveBeenCalled();
+    expect(screen.getByText(/Pick a Target before saving/i)).toBeTruthy();
+
+    await act(async () => { fireEvent.change(actionSelect(), { target: { value: "follow" } }); });
+    await clickSave();
+    expect(relayPatch).not.toHaveBeenCalled();
+    expect(screen.getByText(/pick a live Smart List before saving/i)).toBeTruthy();
+
+    // 2. Empty source array `[]` snaps display to narrow `expired` (NOT `all_stored`),
+    //    survives follow -> ping -> follow AND follow -> like_messages -> edit Days -> follow,
+    //    and blocks Save instead of PATCHing `all_stored`!
+    cleanup();
+    client.clear();
+    await mount([rule({
+      action: "follow",
+      dry_run: false,
+      money_gate: false,
+      targets: { source: [] },
+    })]);
+    expect(targetSelect().value).toBe("expired");
+    expect(screen.getByText(/no control for/)).toBeTruthy();
+    await act(async () => { fireEvent.change(actionSelect(), { target: { value: "ping" } }); });
+    await act(async () => { fireEvent.change(actionSelect(), { target: { value: "follow" } }); });
+    expect(targetSelect().value).toBe("expired");
+    await clickSave();
+    expect(relayPatch).not.toHaveBeenCalled();
+    expect(screen.getByText(/invalid empty target source/i)).toBeTruthy();
+
+    await act(async () => { fireEvent.change(actionSelect(), { target: { value: "like_messages" } }); });
+    const daysInput2 = screen.getByText("Active within (days)").closest("label")!.querySelector("input")!;
+    await act(async () => { fireEvent.change(daysInput2, { target: { value: "5" } }); });
+    await clickSave();
+    expect(relayPatch).not.toHaveBeenCalled();
+    await act(async () => { fireEvent.change(actionSelect(), { target: { value: "follow" } }); });
+    expect(targetSelect().value).toBe("expired");
+    await clickSave();
+    expect(relayPatch).not.toHaveBeenCalled();
+
+    // 3. Round 10/11 P1: `follow (all_stored) -> like_messages -> follow` restores `all_stored`
+    //    in the dropdown so displayed Target and saved payload never disagree!
+    cleanup();
+    client.clear();
+    await mount([rule({
+      action: "follow",
+      dry_run: false,
+      money_gate: false,
+      targets: { source: "all_stored" },
+    })]);
+    expect(targetSelect().value).toBe("all_stored");
+    await act(async () => { fireEvent.change(actionSelect(), { target: { value: "like_messages" } }); });
+    expect(targetSelect().value).toBe("recent_active");
+    await act(async () => { fireEvent.change(actionSelect(), { target: { value: "follow" } }); });
+    expect(targetSelect().value).toBe("all_stored");
+
+    // 4. Round 11 P1: saved `follow/recent_active/30 days` -> `like_messages` -> edit Days to 3
+    //    -> `follow` -> Save MUST persist `days: 3` (matching the displayed 3)!
+    cleanup();
+    client.clear();
+    relayPatch.mockReset();
+    relayPatch.mockResolvedValue({ id: RULE_ID, kind: "auto_follow" });
+    await mount([rule({
+      action: "follow",
+      dry_run: false,
+      targets: { source: "recent_active", days: 30 },
+    })]);
+    await act(async () => { fireEvent.change(actionSelect(), { target: { value: "like_messages" } }); });
+    const daysInput3 = screen.getByText("Active within (days)").closest("label")!.querySelector("input") as HTMLInputElement;
+    await act(async () => { fireEvent.change(daysInput3, { target: { value: "3" } }); });
+    await act(async () => { fireEvent.change(actionSelect(), { target: { value: "follow" } }); });
+    expect(targetSelect().value).toBe("recent_active");
+    expect((screen.getByText("Active within (days)").closest("label")!.querySelector("input") as HTMLInputElement).value).toBe("3");
+    await clickSave();
+    expect((await savedPayload()).targets).toEqual({ source: "recent_active", days: 3 });
+
+    // 5. Round 11 P2: `follow/Smart List 5` -> `like_messages` -> explicitly select live List 6 -> Save works!
+    cleanup();
+    client.clear();
+    relayPatch.mockReset();
+    relayPatch.mockResolvedValue({ id: RULE_ID, kind: "auto_follow" });
+    relayGet.mockImplementation((path: string) => {
+      const p = String(path);
+      if (p.startsWith("/admin/automation-rules")) {
+        return Promise.resolve({
+          rules: [rule({ action: "follow", dry_run: true, targets: { source: "smart_list", smart_list_id: 5, smart_list_uid: "uid-5" } })],
+        });
+      }
+      if (p.startsWith("/admin/smart-lists")) {
+        return Promise.resolve({
+          lists: [
+            { id: 5, uid: "uid-5", account_id: ACC, name: "Whales", rules: { match: "all", rules: [] }, created_at: null, updated_at: null },
+            { id: 6, uid: "uid-6", account_id: ACC, name: "VIPs", rules: { match: "all", rules: [] }, created_at: null, updated_at: null },
+          ],
+        });
+      }
+      return Promise.resolve({});
+    });
+    render(<QueryClientProvider client={client}><AutoFollowTab accountId={ACC} /></QueryClientProvider>);
+    await waitFor(() => expect(screen.getByText("Save changes")).toBeTruthy());
+    await act(async () => { fireEvent.change(actionSelect(), { target: { value: "like_messages" } }); });
+    const slSel6 = screen.getByText("Smart List").closest("label")!.querySelector("select") as HTMLSelectElement;
+    await act(async () => { fireEvent.change(slSel6, { target: { value: "6" } }); });
+    await clickSave();
+    const p6 = await savedPayload();
+    expect(p6.action).toBe("like_messages");
+    expect(p6.targets).toEqual({ source: "smart_list", smart_list_id: 6, smart_list_uid: "uid-6" });
+
+    // 6. Round 11 P1: explicit `source: null` and whitespace `"  "` are flagged invalid,
+    //    snap to narrow `expired`, and block Save even after switching to `like_messages` & editing Days!
+    for (const badSource of [null, "  "]) {
+      cleanup();
+      client.clear();
+      relayPatch.mockReset();
+      await mount([rule({
+        action: "follow",
+        dry_run: false,
+        money_gate: false,
+        targets: { source: badSource },
+      })]);
+      expect(targetSelect().value).toBe("expired");
+      expect(screen.getByText(/no control for/)).toBeTruthy();
+      await clickSave();
+      expect(relayPatch).not.toHaveBeenCalled();
+      await act(async () => { fireEvent.change(actionSelect(), { target: { value: "like_messages" } }); });
+      const dIn = screen.getByText("Active within (days)").closest("label")!.querySelector("input")!;
+      await act(async () => { fireEvent.change(dIn, { target: { value: "2" } }); });
+      await clickSave();
+      expect(relayPatch).not.toHaveBeenCalled();
+    }
+
+    // 7. Round 12 P1: editing Days on an existing stacked `like_messages/[smart_list,recent_active]/30`
+    //    rule without explicitly picking a Target MUST block Save (never silently retain 30 while UI shows 3)!
+    cleanup();
+    client.clear();
+    relayPatch.mockReset();
+    relayGet.mockImplementation((path: string) => {
+      const p = String(path);
+      if (p.startsWith("/admin/automation-rules")) {
+        return Promise.resolve({
+          rules: [rule({
+            action: "like_messages",
+            dry_run: true,
+            targets: { source: ["smart_list", "recent_active"], smart_list_id: 5, smart_list_uid: "uid-5", days: 30 },
+          })],
+        });
+      }
+      if (p.startsWith("/admin/smart-lists")) {
+        return Promise.resolve({
+          lists: [{ id: 5, uid: "uid-5", account_id: ACC, name: "Whales", rules: { match: "all", rules: [] }, created_at: null, updated_at: null }],
+        });
+      }
+      return Promise.resolve({});
+    });
+    render(<QueryClientProvider client={client}><AutoFollowTab accountId={ACC} /></QueryClientProvider>);
+    await waitFor(() => expect(screen.getByText("Save changes")).toBeTruthy());
+    const stackedDays = screen.getByText("Active within (days)").closest("label")!.querySelector("input") as HTMLInputElement;
+    await act(async () => { fireEvent.change(stackedDays, { target: { value: "3" } }); });
+    await clickSave();
+    expect(relayPatch).not.toHaveBeenCalled();
+    expect(screen.getByText(/custom target.*pick a Target above/i)).toBeTruthy();
+  });
 });
 
 describe("auto-follow — the shared cooldown ledger", () => {
@@ -331,5 +670,47 @@ describe("auto-follow — the backfill drain hint", () => {
       last_run: { status: "ok", started_at: null, stats: { eligible: 300 } },
     })]);
     expect(screen.getByText(/never \(max actions is 0\)/)).toBeTruthy();
+  });
+});
+
+describe("auto-follow when the Smart Lists do not load", () => {
+  const pinned = { action: "follow", dry_run: true, targets: { source: "smart_list", smart_list_id: 5, smart_list_uid: "uid-5" } };
+  async function mountWithListsDown() {
+    await mount([rule(pinned)]);
+    cleanup();
+    client.clear();
+    let down = true;
+    relayGet.mockImplementation((path: string) =>
+      String(path).startsWith("/admin/automation-rules")
+        ? Promise.resolve({ rules: [rule(pinned)] })
+        : down
+          ? Promise.reject(new Error("relay down"))
+          : Promise.resolve({ lists: [{ id: 5, uid: "uid-5", account_id: ACC, name: "Whales", rules: null }] }));
+    render(<QueryClientProvider client={client}><AutoFollowTab accountId={ACC} /></QueryClientProvider>);
+    await screen.findByText(/Could not load Smart Lists\./);
+    return () => { down = false; };
+  }
+
+  it("says so instead of calling the pin deleted, holds the save, and recovers on Retry", async () => {
+    const recover = await mountWithListsDown();
+    expect(screen.queryByText(/deleted or replaced/)).toBeNull();
+    fireEvent.change(screen.getByDisplayValue("50"), { target: { value: "40" } });
+    await clickSave();
+    expect(await screen.findByText(/so the pinned one can't be checked/)).toBeInTheDocument();
+    expect(relayPatch).not.toHaveBeenCalled();
+
+    recover();
+    fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+    await screen.findByDisplayValue("Whales");
+    await clickSave();
+    expect(await savedPayload()).toMatchObject({ daily_cap: 40, targets: pinned.targets });
+  });
+
+  it("still switches the rule off, touching nothing else", async () => {
+    await mountWithListsDown();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Enabled" }));
+    await clickSave();
+    await waitFor(() => expect(relayPatch).toHaveBeenCalledTimes(1));
+    expect(relayPatch.mock.calls[0][1]).toEqual({ is_enabled: false });
   });
 });

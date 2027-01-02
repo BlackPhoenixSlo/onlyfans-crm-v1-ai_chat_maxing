@@ -41,6 +41,7 @@ vi.mock("@/lib/events", () => ({
       set.add(fn);
       return () => set!.delete(fn);
     },
+    onResumeAfterDrop: () => () => {},
   },
 }));
 // Both models belong to THIS principal, so the allowedRef guard (which only
@@ -156,5 +157,59 @@ describe("useInboxRealtime cross-model injection guard", () => {
     const all = client.getQueryData<Infinite>(KEY_ALL)!;
     expect(ids(all)).toEqual([FAN_AB, FAN_B]); // bumped to top
     expect(all.pages[0].rows[0].lastMessage?.text).toBe("back again");
+  });
+
+  it("a burst of messages for one fan refetches its AI status once, after ~1s", () => {
+    vi.useFakeTimers();
+    try {
+      const spy = vi.spyOn(client, "invalidateQueries");
+      renderHook(() => useInboxRealtime(), { wrapper });
+      for (let i = 0; i < 5; i++) {
+        fire({
+          __account_id: MODEL_A,
+          api2_chat_message: {
+            id: 9100 + i, text: `m${i}`, fromUser: { id: FAN_A, name: "f" },
+            createdAt: `2026-06-21T17:22:0${i}.000Z`,
+          },
+        });
+      }
+      const aiStatusCalls = () =>
+        spy.mock.calls.filter(([f]) => (f as { queryKey?: unknown[] })?.queryKey?.[0] === "ai-status");
+      expect(aiStatusCalls()).toHaveLength(0);
+      act(() => { vi.advanceTimersByTime(1_000); });
+      expect(aiStatusCalls()).toHaveLength(1);
+      expect(aiStatusCalls()[0][0]).toEqual({ queryKey: ["ai-status", MODEL_A, FAN_A] });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("treats a replayed message matching priorRow.lastMessage.id as stale (no double unread bump)", () => {
+    const existing = {
+      ...chatRow(FAN_A, MODEL_A),
+      hasUnread: true,
+      unreadMessagesCount: 1,
+      lastMessage: {
+        id: 9500,
+        text: "already polled",
+        createdAt: "2026-06-21T17:22:00.000Z",
+        fromUser: { id: FAN_A },
+      },
+    };
+    client.setQueryData(KEY_A, infinite([existing]));
+    renderHook(() => useInboxRealtime(), { wrapper });
+
+    fire({
+      __account_id: MODEL_A,
+      api2_chat_message: {
+        id: 9500,
+        text: "already polled",
+        fromUser: { id: FAN_A, name: "f" },
+        createdAt: "2026-06-21T17:22:00.000Z",
+      },
+    });
+
+    const a = client.getQueryData<Infinite>(KEY_A)!;
+    expect(a.pages[0].rows[0].unreadMessagesCount).toBe(1);
   });
 });

@@ -992,7 +992,7 @@ async def _welcome_one(ctx: _RunCtx, sub: dict) -> None:
                             "— keeping the lease as the fallback brake",
                             ctx.account_id, fan_id, exc_info=True)
         if rested or not sent_ok:
-            await ax.release_fan_lease(ctx.account_id, fan_id)
+            await ax.release_fan_lease(ctx.account_id, fan_id, holder="send_welcome")
 
 
 class _Candidates(NamedTuple):
@@ -1261,10 +1261,13 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
         hour = _model_hour(_clock_hours(cfg))
         bot_media_id: int | None = None
         if with_image and not dry_run:
+            denied = await denied_ids(account_id)
             bot_media_id = _slot_image_id(cfg, hour)
+            if bot_media_id in denied:
+                bot_media_id = None
             if bot_media_id is None:
                 bot_media_id = await asyncio.to_thread(
-                    _bot_folder_media_id, client, hour, await denied_ids(account_id))
+                    _bot_folder_media_id, client, hour, denied)
 
         # Fans who already texted us get a FRESH per-fan restyle (never the cached
         # slot line); everyone else shares one cached rewrite per slot.

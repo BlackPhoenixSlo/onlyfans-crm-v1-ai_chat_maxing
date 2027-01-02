@@ -25,13 +25,17 @@
  */
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { relay, type OFMessage, type OFMessagesResp } from "@/lib/relay";
 import { type FanId } from "@/lib/fanId";
 import type { SendFailure } from "@/lib/sendFailure";
-import { eventBus } from "@/lib/events";
-import { toUtcIso } from "@/hooks/useInboxRealtime";
+import { useSseConnected } from "@/hooks/useSseConnected";
+import { identityGuard } from "@/lib/rqPersistSync";
+import {
+  insertByCreatedAt,
+  toUtcIso,
+} from "@/hooks/useInboxRealtime";
 import { perfDelivered, perfError, perfLog, perfOpId, perfPaintPending } from "@/lib/perfLog";
 
 // 30 matches OF's own chat-list page size — enough that most chats need
@@ -97,11 +101,8 @@ export function messagesPaintKey(accountId: string, fanId: FanId | null): string
 export function useChatMessages({ accountId, fanId, enabled = true }: UseChatMessagesOpts) {
   const qc = useQueryClient();
 
-  // Mirror eventBus connection status so the poll interval can stretch
-  // out when SSE is delivering pushes (the common case) and snap back
-  // to the 30s aggressive cadence the moment the connection drops.
-  const [sseConnected, setSseConnected] = useState(() => eventBus.isConnected());
-  useEffect(() => eventBus.onStateChange(setSseConnected), []);
+  // Poll slowly while SSE delivers pushes; 30s cadence the moment it drops.
+  const sseConnected = useSseConnected();
 
   // Tracks the oldest positive id we've FETCHED from OF this mount — the
   // load-older cursor. Monotonically lowered (head refetches must not bounce
@@ -124,7 +125,7 @@ export function useChatMessages({ accountId, fanId, enabled = true }: UseChatMes
   // Re-entrancy guard for the scroll-to-top trigger.
   const inflightRef = useRef(false);
 
-  const queryKey = ["messages", accountId, fanId] as const;
+  const queryKey = useMemo(() => ["messages", accountId, fanId] as const, [accountId, fanId]);
 
   const query = useQuery<OFMessage[]>({
     queryKey,
@@ -226,11 +227,11 @@ export function useChatMessages({ accountId, fanId, enabled = true }: UseChatMes
     return oldest == null ? null : Number(oldest);
   }, [qc, queryKey]);
 
-  const loadOlder = useCallback(async (): Promise<{ added: number; hasMore: boolean }> => {
-    if (!accountId || fanId == null) return { added: 0, hasMore: false };
-    if (inflightRef.current) return { added: 0, hasMore };
+  const loadOlder = useCallback(async (): Promise<{ added: number; hasMore: boolean; ids: number[] }> => {
+    if (!accountId || fanId == null) return { added: 0, hasMore: false, ids: [] };
+    if (inflightRef.current) return { added: 0, hasMore, ids: [] };
     const oldest = olderCursor();
-    if (oldest == null) return { added: 0, hasMore: false };
+    if (oldest == null) return { added: 0, hasMore: false, ids: [] };
 
     inflightRef.current = true;
     setIsLoadingOlder(true);
@@ -238,6 +239,7 @@ export function useChatMessages({ accountId, fanId, enabled = true }: UseChatMes
     perfLog(opId, "chat.messages", "requested", {
       accountId, fanId, phase: "older", before_id: oldest, limit: PAGE_SIZE,
     });
+    const sameLogin = identityGuard();
     try {
       const resp = await relay.get<OFMessagesResp>(
         `/api/of/v2/chats/${fanId}/messages?limit=${PAGE_SIZE}&order=desc&before_id=${oldest}`,
@@ -249,12 +251,16 @@ export function useChatMessages({ accountId, fanId, enabled = true }: UseChatMes
       perfDelivered(opId, "chat.messages", {
         count: older.length, hasMore: !!resp.hasMore, phase: "older",
       });
-      if (older.length === 0) return { added: 0, hasMore: !!resp.hasMore };
+      if (older.length === 0) return { added: 0, hasMore: !!resp.hasMore, ids: [] };
 
-      qc.setQueryData<OFMessage[]>(queryKey, (prev = []) =>
-        mergeOlderPage(prev, older),
+      qc.setQueryData<OFMessage[]>(queryKey, (prev) =>
+        prev && sameLogin() ? mergeOlderPage(prev, older) : prev,
       );
-      return { added: older.length, hasMore: !!resp.hasMore };
+      return {
+        added: older.length,
+        hasMore: !!resp.hasMore,
+        ids: older.map((m) => Number(m.id)).filter((id) => Number.isFinite(id)),
+      };
     } catch (err) {
       perfError(opId, "chat.messages", { message: (err as Error)?.message, phase: "older" });
       throw err;
@@ -285,25 +291,30 @@ export function useChatMessages({ accountId, fanId, enabled = true }: UseChatMes
   /** Replace a message by tempId (reconcile optimistic → server). */
   const reconcileLocal = useCallback(
     (tempId: number, serverMsg: OFMessage) => {
-      qc.setQueryData<OFMessage[]>(queryKey, (prev = []) => {
-        const opt = prev.find((m) => m._tempId === tempId);
+      // No thread = the identity was wiped mid-send; writing would bring the old login's row back.
+      qc.setQueryData<OFMessage[]>(queryKey, (prev) => {
+        if (!prev) return prev;
+        const tempKey = String(tempId);
         const serverId = String(serverMsg.id);
-        // SSE can echo the outbound message (real id) before this HTTP
-        // reconcile resolves. If that row already exists, stamping the
-        // same id onto the optimistic row would create two rows with the
-        // same React key. Instead, fold the optimistic media fallback
-        // onto the existing real row and drop the placeholder.
+        const pendingOpt = prev.find((m) => String(m.id) === tempKey);
         const existingReal = prev.find(
-          (m) => m._tempId !== tempId && String(m.id) === serverId,
+          (m) => String(m.id) !== tempKey && String(m.id) === serverId,
         );
         if (existingReal) {
+          const base = pendingOpt
+            ? mergeOptimisticOntoServer(pendingOpt, existingReal)
+            : existingReal;
+          const merged = mergeOptimisticOntoServer(base, serverMsg);
           return prev
-            .filter((m) => m._tempId !== tempId)
-            .map((m) =>
-              m === existingReal && opt ? mergeMedia(opt, m) : m,
-            );
+            .filter((m) => String(m.id) !== tempKey)
+            .map((m) => (m === existingReal ? merged : m));
         }
-        return prev.map((m) => (m._tempId === tempId ? mergeMedia(m, serverMsg) : m));
+        if (pendingOpt) {
+          return prev.map((m) =>
+            String(m.id) === tempKey ? mergeOptimisticOntoServer(m, serverMsg) : m,
+          );
+        }
+        return insertByCreatedAt(prev, { ...serverMsg, _pending: false });
       });
     },
     [qc, queryKey],
@@ -318,9 +329,10 @@ export function useChatMessages({ accountId, fanId, enabled = true }: UseChatMes
    *  500), which is why the bubble tests it rather than the reason text. */
   const failLocal = useCallback(
     (tempId: number, failure?: SendFailure) => {
-      qc.setQueryData<OFMessage[]>(queryKey, (prev = []) => {
-        return prev.map((m) =>
-          m._tempId === tempId
+      const tempKey = String(tempId);
+      qc.setQueryData<OFMessage[]>(queryKey, (prev) => {
+        return prev?.map((m) =>
+          String(m.id) === tempKey
             ? {
                 ...m,
                 _failed: true,
@@ -338,8 +350,9 @@ export function useChatMessages({ accountId, fanId, enabled = true }: UseChatMes
   /** Remove an optimistic message (used before retry). */
   const dropLocal = useCallback(
     (tempId: number) => {
-      qc.setQueryData<OFMessage[]>(queryKey, (prev = []) => {
-        return prev.filter((m) => m._tempId !== tempId);
+      const tempKey = String(tempId);
+      qc.setQueryData<OFMessage[]>(queryKey, (prev) => {
+        return prev?.filter((m) => String(m.id) !== tempKey);
       });
     },
     [qc, queryKey],
@@ -579,19 +592,56 @@ export function mergeOlderPage(prev: OFMessage[], older: OFMessage[]): OFMessage
   return orderThread([...upgraded, ...added]);
 }
 
-/** Merge optimistic media's `files` into a server response — OF's CDN
- *  takes ~2-3s to populate `files.{thumb,source}.url`, so the server
- *  response often comes back with media but no playable URLs. We swap
- *  the optimistic file urls in until the next refresh catches them. */
-function mergeMedia(opt: OFMessage, server: OFMessage): OFMessage {
-  if (!opt?.media?.length || !server?.media?.length) return { ...server, _pending: false, _tempId: opt._tempId };
-  const byId = new Map<number, OFMessage["media"][number]>();
-  for (const om of opt.media) if (typeof om.id === "number") byId.set(om.id, om);
-  const mergedMedia = server.media.map((sm, i) => {
-    if (sm.files?.thumb?.url || sm.files?.source?.url) return sm;
-    const fallback =
-      (typeof sm.id === "number" ? byId.get(sm.id) : undefined) || opt.media[i];
-    return fallback?.files ? { ...sm, files: fallback.files } : sm;
-  });
-  return { ...server, media: mergedMedia, _pending: false, _tempId: opt._tempId };
+function mediaHasUrl(m: OFMessage["media"][number]): boolean {
+  const f = m.files;
+  return Boolean(
+    f?.thumb?.url ||
+    f?.squarePreview?.url ||
+    f?.preview?.url ||
+    f?.full?.url ||
+    f?.source?.url ||
+    m.url,
+  );
 }
+
+/** Fold optimistic media URLs and rich fields onto a server message while
+ *  letting populated authoritative server fields win. */
+function mergeOptimisticOntoServer(opt: OFMessage, server: OFMessage): OFMessage {
+  const optMedia = opt?.media ?? [];
+  const serverMedia = server?.media ?? [];
+  let mergedMedia = serverMedia;
+  if (optMedia.length > 0) {
+    if (serverMedia.length === 0) {
+      mergedMedia = optMedia;
+    } else {
+      const byId = new Map<string, OFMessage["media"][number]>();
+      for (const om of optMedia) {
+        if (om.id != null) byId.set(String(om.id), om);
+      }
+      mergedMedia = serverMedia.map((sm, i) => {
+        if (mediaHasUrl(sm)) return sm;
+        const fallback =
+          (sm.id != null ? byId.get(String(sm.id)) : undefined) ?? optMedia[i];
+        return fallback?.files ? { ...sm, files: fallback.files } : sm;
+      });
+    }
+  }
+  return {
+    ...server,
+    media: mergedMedia,
+    mediaCount: server.mediaCount ?? (mergedMedia.length || opt.mediaCount),
+    lockedText: server.lockedText ?? opt.lockedText,
+    previews: server.previews && server.previews.length > 0 ? server.previews : opt.previews,
+    replyToMessageId: server.replyToMessageId ?? opt.replyToMessageId,
+    replyToMessage: server.replyToMessage ?? opt.replyToMessage,
+    giphyId: server.giphyId ?? opt.giphyId,
+    releaseForms:
+      server.releaseForms && server.releaseForms.length > 0
+        ? server.releaseForms
+        : opt.releaseForms,
+    _pending: false,
+    _tempId: opt._tempId ?? server._tempId,
+  };
+}
+
+

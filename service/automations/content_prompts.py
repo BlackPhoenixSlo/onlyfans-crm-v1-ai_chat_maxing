@@ -72,7 +72,7 @@ from .content_contract import (
 # The ONE place a pack's media is counted and named — the SOLD block below tells
 # him what he bought in the same words the caption above it will use. A second
 # "6 pics + 1 vid" renderer is how the two start disagreeing.
-from .pack_claim import _media_phrase, false_tease
+from .pack_claim import _media_phrase, false_tease, plain_line
 
 log = logging.getLogger("of-relay.automation.content_prompts")
 
@@ -636,14 +636,16 @@ async def read_hook(account_id: str, fan_id: int, *, voice: str = "her",
     if not p.get("hook"):
         return _no("no_hook")
 
-    bridge = " ".join(str(p.get("bridge") or "").split())
-    if false_tease(bridge):
+    said = p.get("bridge")
+    if false_tease(said):
         bridge = ""             # the read is good, only her line lies: sell without it
-    elif not _hook_upsell.bridge_ok(bridge):
-        # Dropping it and shipping a bare claim is the other option, and it is
-        # worse: the bridge IS the hook. A line the composer would have silently
-        # eaten means the read did not do the job it was paid for.
-        return _no("bad_bridge", bridge=bridge[:80])
+    else:
+        bridge = plain_line(said)
+        if not _hook_upsell.bridge_ok(bridge):
+            # Dropping it and shipping a bare claim is the other option, and it is
+            # worse: the bridge IS the hook. A line the composer would have silently
+            # eaten means the read did not do the job it was paid for.
+            return _no("bad_bridge", bridge=str(said)[:80])
 
     source = str(p.get("source") or "").strip().lower()
     if source not in HOOK_SOURCES:

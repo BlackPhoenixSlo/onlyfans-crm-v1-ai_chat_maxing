@@ -375,16 +375,17 @@ Fastt.ready(async function () {
     loadTabs().catch(function () {});
     loadOfFeed().catch(function () {});
   }, 1500);
+  var liveBadgeEl = $('#nt-title').querySelector('.ft-live');
   var es = Fastt.sse(function (ev, name) {
-    if (name === 'ping' || name === 'connected') return;   // heartbeat, not a row
+    if (name === 'ping') {
+      if (liveBadgeEl) liveBadgeEl.title = 'stream alive — last ping ' + new Date().toLocaleTimeString();
+      return;
+    }
+    if (name === 'connected') return;   // heartbeat, not a row
     if (name === 'hasSystemNotifications') { refetch(); return; }
     if (!LIVE_TYPES[name]) return;                          // plumbing — drop
     pushLive(ev, name);
   }, ['hasSystemNotifications', 'stream_start', 'stream_stop']);
-  var liveBadgeEl = $('#nt-title').querySelector('.ft-live');
-  es.addEventListener('ping', function () {
-    if (liveBadgeEl) liveBadgeEl.title = 'stream alive — last ping ' + new Date().toLocaleTimeString();
-  });
 
   // ── Mark all read (local view read-state) ───────────────────────
   $('#nt-markread').addEventListener('click', function () {

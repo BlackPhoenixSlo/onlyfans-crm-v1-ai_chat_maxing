@@ -65,6 +65,35 @@ async def ensure_user_account_link(user_id: str, account_id: str) -> None:
         s.add(UserAccount(user_id=user_id, account_id=account_id))
 
 
+async def recorded_account_ids() -> frozenset[str]:
+    """Every account SQL knows, removed ones included: deleting an account
+    drops its directory and keeps its rows."""
+    async with get_session() as s:
+        return frozenset((await s.execute(
+            select(Account.id).union(select(UserAccount.account_id))
+        )).scalars())
+
+
+def account_record(account_id: str) -> tuple[bool, frozenset[str]]:
+    """(SQL has a row for it, the user ids holding it). Sync, for the capture
+    paths: they run in worker threads, away from the async engine's loop."""
+    from sqlalchemy import create_engine
+
+    from .engine import DATABASE_URL
+
+    eng = create_engine(DATABASE_URL.replace("+aiosqlite", "").replace("+asyncpg", ""))
+    try:
+        with eng.connect() as c:
+            holders = frozenset(c.execute(
+                select(UserAccount.user_id).where(UserAccount.account_id == account_id)
+            ).scalars())
+            known = bool(holders) or c.execute(
+                select(Account.id).where(Account.id == account_id)).first() is not None
+            return known, holders
+    finally:
+        eng.dispose()
+
+
 # ── Event inbox ──────────────────────────────────────────────────────
 
 async def insert_event(
@@ -86,45 +115,57 @@ async def insert_event(
     so a slow SQL write can never stall event broadcast.
     """
     try:
+        vals = _inbox_vals(account_id, source, event_type, payload, provider_event_id)
         async with get_session() as s:
-            # Ensure parent accounts row exists when account_id is set.
-            # An account can be set up on disk (sessions/accounts/<id>/) +
-            # bound to a proxy in proxies.json without ever being inserted
-            # into the accounts table — startup events for such an account
-            # would FK-violate. Idempotent ON CONFLICT no-op; same pattern
-            # used by the wall_media writer at server.py:4392.
-            if account_id:
-                await s.execute(
-                    sqlite_insert(Account)
-                    .values(id=account_id, is_active_default=False)
-                    .on_conflict_do_nothing(index_elements=["id"])
-                )
-            # SQLite path uses ON CONFLICT for the partial unique index.
-            # We don't have a "RETURNING id" until SQLAlchemy 2.x core
-            # supports it on SQLite reliably; we accept a follow-up SELECT
-            # on the conflict path because dedup is rare.
-            stmt = sqlite_insert(EventInbox).values(
-                account_id=account_id,
-                source=source,
-                provider_event_id=provider_event_id,
-                event_type=event_type,
-                payload_json=dump_capped(payload),
-            )
-            if provider_event_id:
-                # Skip insert when a duplicate hits the partial unique idx.
-                stmt = stmt.on_conflict_do_nothing(
-                    index_elements=["source", "provider_event_id"],
-                    index_where=EventInbox.provider_event_id.isnot(None),
-                )
-            result = await s.execute(stmt)
-            return result.lastrowid
+            await _ensure_accounts(s, [account_id])
+            row_id = (await s.execute(_inbox_insert([vals]).returning(EventInbox.id))).scalar_one_or_none()
+            if row_id is None and provider_event_id:
+                row_id = (await s.execute(
+                    select(EventInbox.id).where(
+                        EventInbox.source == source,
+                        EventInbox.provider_event_id == provider_event_id,
+                    )
+                )).scalar_one_or_none()
+            return row_id
     except Exception:
         log.exception("insert_event failed (source=%s type=%s)", source, event_type)
         return None
 
 
+def _inbox_vals(account_id, source, event_type, payload, provider_event_id) -> dict[str, Any]:
+    return {
+        "account_id": account_id,
+        "source": source,
+        "provider_event_id": provider_event_id,
+        "event_type": event_type,
+        "payload_json": dump_capped(payload),
+    }
+
+
+def _inbox_insert(vals: list[dict[str, Any]]):
+    """One INSERT for rows with and without a provider_event_id: a duplicate
+    of the partial unique index is skipped, NULL ids never conflict."""
+    return sqlite_insert(EventInbox).values(vals).on_conflict_do_nothing(
+        index_elements=["source", "provider_event_id"],
+        index_where=EventInbox.provider_event_id.isnot(None),
+    )
+
+
+async def _ensure_accounts(s, account_ids) -> None:
+    """An account can exist on disk without an `accounts` row; its first events
+    would FK-violate. Idempotent no-op otherwise."""
+    ids = sorted({str(a) for a in account_ids if a})
+    if ids:
+        await s.execute(
+            sqlite_insert(Account)
+            .values([{"id": a, "is_active_default": False} for a in ids])
+            .on_conflict_do_nothing(index_elements=["id"])
+        )
+
+
 async def insert_events_batch(rows: list[dict[str, Any]]) -> int:
-    """Persist a batch of raw events in one SQLite transaction.
+    """Persist a batch of raw events in one SQLite transaction. Returns how
+    many rows are stored (new or already present as a dedup).
 
     Falls back to per-row `insert_event` if the batch fails so one bad row
     cannot drop the rest of the batch."""
@@ -132,40 +173,12 @@ async def insert_events_batch(rows: list[dict[str, Any]]) -> int:
         return 0
     try:
         async with get_session() as s:
-            account_ids = sorted({
-                str(r["account_id"]) for r in rows if r.get("account_id")
-            })
-            if account_ids:
-                await s.execute(
-                    sqlite_insert(Account)
-                    .values([{"id": aid, "is_active_default": False} for aid in account_ids])
-                    .on_conflict_do_nothing(index_elements=["id"])
-                )
-            plain_vals: list[dict[str, Any]] = []
-            dedup_vals: list[dict[str, Any]] = []
-            for r in rows:
-                val = {
-                    "account_id": r.get("account_id"),
-                    "source": r["source"],
-                    "provider_event_id": r.get("provider_event_id"),
-                    "event_type": r["event_type"],
-                    "payload_json": dump_capped(r["payload"]),
-                }
-                if val["provider_event_id"]:
-                    dedup_vals.append(val)
-                else:
-                    plain_vals.append(val)
-            if plain_vals:
-                await s.execute(sqlite_insert(EventInbox).values(plain_vals))
-            if dedup_vals:
-                await s.execute(
-                    sqlite_insert(EventInbox)
-                    .values(dedup_vals)
-                    .on_conflict_do_nothing(
-                        index_elements=["source", "provider_event_id"],
-                        index_where=EventInbox.provider_event_id.isnot(None),
-                    )
-                )
+            await _ensure_accounts(s, [r.get("account_id") for r in rows])
+            await s.execute(_inbox_insert([
+                _inbox_vals(r.get("account_id"), r["source"], r["event_type"],
+                            r["payload"], r.get("provider_event_id"))
+                for r in rows
+            ]))
         return len(rows)
     except Exception:
         log.exception("insert_events_batch failed (n=%d); falling back to per-row", len(rows))

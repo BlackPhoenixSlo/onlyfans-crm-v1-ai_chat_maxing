@@ -72,4 +72,19 @@ describe("useMinWidth", () => {
       vp.restore();
     }
   });
+
+  it("a client mount on desktop reports true on its very first render (no flash)", () => {
+    const vp = installMatchMedia(1280);
+    const seen: boolean[] = [];
+    function FirstRender() {
+      seen.push(useMinWidth(768));
+      return null;
+    }
+    try {
+      render(<FirstRender />);
+      expect(seen[0]).toBe(true);
+    } finally {
+      vp.restore();
+    }
+  });
 });

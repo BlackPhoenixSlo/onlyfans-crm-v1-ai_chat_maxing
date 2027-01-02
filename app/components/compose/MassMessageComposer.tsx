@@ -18,16 +18,25 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 
 import { useActiveAccounts } from "@/hooks/useAccounts";
 import { useAllModelsInclude } from "@/hooks/useAllModelsInclude";
-import { useSmartListAudience } from "@/hooks/useSmartListAudience";
+import { resolveSmartLists, useSmartListAudience } from "@/hooks/useSmartListAudience";
 import { useFunnels } from "@/hooks/useFunnels";
 import { useEmployee } from "@/contexts/EmployeeContext";
+import type { FanId } from "@/lib/fanId";
+import { freePreviewIds } from "@/lib/mediaUrl";
 import { relay, type VaultMedia } from "@/lib/relay";
 import { VaultPicker } from "@/components/chat/VaultPicker";
 import { EmojiPickerButton, EmojiQuickRow, insertAtCursor } from "@/components/chat/EmojiBar";
 import { GifPickerButton, GifPickerStrip, type PickedGif } from "@/components/chat/GifPicker";
 import { TemplatePicker, templateMediaToVault, type PickedTemplate } from "@/components/chat/TemplatePicker";
 import { TagCreatorsPicker, TaggedCreatorChips, type TaggedCreatorChoice } from "@/components/chat/TagCreatorsPicker";
-import { ListColumn, SYSTEM_AUDIENCES, SysChip, useFanLists } from "@/components/audience/fanLists";
+import {
+  ListColumn,
+  MASS_EXCLUDE_LIST_NAME,
+  StandingExcludeNote,
+  SYSTEM_AUDIENCES,
+  SysChip,
+  useStandingExclude,
+} from "@/components/audience/fanLists";
 import { localDatetimeToIso, recordSchedule } from "@/lib/scheduleHistory";
 import { isPhoneViewport } from "@/lib/isPhone";
 
@@ -42,6 +51,142 @@ interface FanOutResult {
   ok: boolean;
   error?: string;
 }
+
+export interface GifFailure {
+  id: string;
+  title: string;
+  error: string;
+}
+
+interface MassSubmitSnapshot {
+  targets: string[];
+  platform: string;
+  isAllModels: boolean;
+  text: string;
+  mediaFiles: Array<FanId | Record<string, unknown>>;
+  scheduleRaw: string;
+  includes: string[];
+  excludes: string[];
+  includeSmartIds: number[];
+  excludeSmartIds: number[];
+  includeSmartUids?: Record<number, string>;
+  excludeSmartUids?: Record<number, string>;
+  effectivePrice: number;
+  effectiveLockedText: boolean;
+  previews: FanId[];
+  taggedCreators: Array<{ id: number }>;
+  funnelId: number | null;
+  pickedGifs: PickedGif[];
+  online: boolean;
+  onlineOnly: boolean;
+  unreadLimit: string;
+  recentChatHours: string;
+  recentChatLimit: string;
+  excludeRepliedHours: string;
+  excludeInboundHours: string;
+  unsendAfterHours: string;
+  employeeId?: number;
+}
+
+export interface MassBodyInput {
+  text: string;
+  scheduledIso: string | null;
+  includes: Iterable<string>;
+  excludes: Iterable<string>;
+  effectivePrice: number;
+  effectiveLockedText: boolean;
+  previews: FanId[];
+  mediaFiles: Array<FanId | Record<string, unknown>>;
+  taggedCreators: Array<{ id: number }>;
+  funnelId: number | null;
+  giphyId: string | null;
+  online: boolean;
+  onlineOnly: boolean;
+  unreadLimit: string;
+  recentChatHours: string;
+  recentChatLimit: string;
+  excludeRepliedHours: string;
+  excludeInboundHours: string;
+  unsendAfterHours: string;
+  extraUserIds?: FanId[];
+  extraExcludeUserIds?: FanId[];
+  gifOnly?: boolean;
+  followUpOfMassRunId?: number;
+}
+
+/** Pure wire-body builder for `/api/of/v2/messages/queue`.
+ *  - When `extraUserIds` is non-empty (Smart List include), it becomes the WHOLE
+ *    audience (`user_lists: []`, `require_recipients: true`) and additive online
+ *    knobs (`online_only`, `unread_limit`, `recent_chat_*`) are suppressed so the
+ *    segment can never be widened.
+ *  - When `gifOnly` is true (trailing GIFs after the primary broadcast), text,
+ *    media, price, locked_text, previews, tags, and funnel are cleared so a fan
+ *    is never charged twice. */
+export function buildMassQueueBody(i: MassBodyInput): Record<string, unknown> {
+  const userIds = i.extraUserIds ?? [];
+  const excludeUserIds = i.extraExcludeUserIds ?? [];
+  const segmentIsAudience = userIds.length > 0;
+  const price = i.gifOnly ? 0 : i.effectivePrice;
+  const media = i.gifOnly ? [] : i.mediaFiles;
+
+  const body: Record<string, unknown> = {
+    text: i.gifOnly ? "" : i.text.trim(),
+    scheduled_date: i.scheduledIso,
+    user_lists: segmentIsAudience ? [] : Array.from(i.includes),
+    user_ids: userIds,
+    excluded_users: excludeUserIds,
+    excluded_user_lists: Array.from(i.excludes),
+    price,
+    locked_text: !i.gifOnly && i.effectiveLockedText && price > 0,
+    media_files: media,
+  };
+  if (segmentIsAudience) body.require_recipients = true;
+  if (price > 0 && i.previews.length > 0) body.previews = i.previews;
+  if (!i.gifOnly && i.taggedCreators.length > 0) {
+    body.tagged_users = i.taggedCreators.map((c) => c.id);
+  }
+  if (!i.gifOnly && i.funnelId) body.funnel_id = i.funnelId;
+  if (i.giphyId) body.giphy_id = i.giphyId;
+  if (i.gifOnly && i.followUpOfMassRunId) {
+    body.follow_up_of_mass_run_id = i.followUpOfMassRunId;
+  }
+
+  if (i.online) {
+    const num = (s: string): number | null => {
+      const n = Number(s);
+      return s.trim() !== "" && Number.isFinite(n) && n > 0 ? n : null;
+    };
+    if (!segmentIsAudience) {
+      if (i.onlineOnly) body.online_only = true;
+      const ul = num(i.unreadLimit);
+      if (ul) body.unread_limit = Math.floor(ul);
+      const rch = num(i.recentChatHours);
+      if (rch) body.recent_chat_hours = rch;
+      const rcl = rch && num(i.recentChatLimit);
+      if (rcl) body.recent_chat_limit = Math.floor(rcl);
+    }
+    const erh = num(i.excludeRepliedHours);
+    if (erh) body.exclude_replied_hours = erh;
+    const eih = num(i.excludeInboundHours);
+    if (eih) body.exclude_inbound_hours = eih;
+    const uah = num(i.unsendAfterHours);
+    if (uah) body.unsend_after_hours = uah;
+  }
+  return body;
+}
+
+/** Rule-payload keys the form itself writes. */
+const FORM_KEYS = [
+  "text", "scheduled_date", "user_lists", "excluded_user_lists", "price", "locked_text",
+  "media_files", "previews", "tagged_users", "funnel_id",
+];
+const ONLINE_KEYS = [
+  "online_only", "unread_limit", "recent_chat_hours", "recent_chat_limit",
+  "exclude_replied_hours", "exclude_inbound_hours", "unsend_after_hours",
+];
+/** Payload keys that ADD fans in the send_mass_message automation, so a rule needs no
+ *  list. `online_only` / `filters` only narrow a list: alone they mean everyone online. */
+const RECIPIENT_KEYS = ["included_users", "fan_ids", "list_ids", "recent_chat_hours", "unread_limit"];
 
 function summarizeFanOut(results: FanOutResult[]): string {
   const ok = results.filter((r) => r.ok).length;
@@ -120,11 +265,11 @@ export function MassMessageComposer({
   // Default audience: blast fans + following. The "online" exclude was
   // dropped (ask 2026-05-23) — the system "online" preset is point-in-time
   // and not useful for scheduled or large broadcasts. On re-compose, restore the
-  // saved lists; otherwise the fans+following default.
+  // saved lists, none if it has none: fans+following would widen a send to named fans.
   const [includes, setIncludes] = useState<Set<string>>(() =>
     Array.isArray(seed.user_lists)
       ? new Set((seed.user_lists as unknown[]).map(String))
-      : new Set(["fans", "following"]),
+      : new Set(Object.keys(seed).length > 0 ? [] : ["fans", "following"]),
   );
   const [excludes, setExcludes] = useState<Set<string>>(() =>
     Array.isArray(seed.excluded_user_lists)
@@ -144,6 +289,9 @@ export function MassMessageComposer({
   const [error, setError] = useState<string | null>(null);
   const [progress, setProgress] = useState<string | null>(null);
   const [results, setResults] = useState<FanOutResult[] | null>(null);
+  const [gifFailures, setGifFailures] = useState<GifFailure[]>([]);
+  const [postSendWarnings, setPostSendWarnings] = useState<string[]>([]);
+  const [partialSendMeta, setPartialSendMeta] = useState<{ scheduled: boolean; scheduleRaw: string } | null>(null);
   const [taggedCreators, setTaggedCreators] = useState<TaggedCreatorChoice[]>([]);
   // Picked GIFs. OF's /messages/queue accepts top-level `giphyId` (verified
   // live 2026-05-23). One GIF per broadcast; extra picks fan out as
@@ -165,10 +313,22 @@ export function MassMessageComposer({
   const [unsendAfterHours, setUnsendAfterHours] = useState(seedStr(seed.unsend_after_hours)); // → unsend_after_hours
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
-  // Shared with the PPV Library broadcast picker: one OF call (same cache key),
-  // one definition of "custom list". `...listsQ` keeps the raw query fields
-  // (data/isLoading/isFetching) this component still reads directly.
-  const { customLists, ...listsQ } = useFanLists(accountId);
+  const savedExcludes = Array.isArray(seed.excluded_user_lists);
+  const standing = useStandingExclude(
+    accountId,
+    (id) => setExcludes((prev) => new Set(prev).add(id)),
+    { skip: savedExcludes },
+  );
+  const { customLists } = standing;
+  // What the rule's JSON holds beyond this form (excluded_users, included_users,
+  // and the online knobs when they are not on screen) goes back as it came.
+  const keptPayload = useMemo(
+    () => Object.fromEntries(Object.entries(seed).filter(([k, v]) =>
+      !FORM_KEYS.includes(k) && !(online && ONLINE_KEYS.includes(k)) &&
+      !(Array.isArray(v) && v.length === 0))),
+    [seed, online],
+  );
+  const keptRecipients = RECIPIENT_KEYS.some((k) => keptPayload[k]);
 
   // A list shouldn't be in include AND exclude simultaneously — toggling
   // one auto-removes the other to keep the UI consistent.
@@ -221,14 +381,12 @@ export function MassMessageComposer({
   // these resets would clobber it. They still fire on genuine later changes.
   const acctResetMounted = useRef(false);
   const allModelsResetMounted = useRef(false);
-  // Which account we've already auto-selected the standing MASSPPVEXCLUDE list
-  // for — so we seed it once per account (allowing a manual untick afterward).
-  const massExcludeSeededFor = useRef<string | null>(null);
 
   // When the account changes, re-seed audience to system defaults — the prior
   // set was scoped to a different model's custom lists.
   useEffect(() => {
     if (!acctResetMounted.current) { acctResetMounted.current = true; return; }
+    setError(null);
     setIncludes(new Set(["fans", "following"]));
     setExcludes(new Set());
   }, [accountId]);
@@ -247,29 +405,12 @@ export function MassMessageComposer({
       // Tagged-friend lists are per-account on OF — clearing avoids
       // sending tags valid for one model but rejected by the rest.
       setTaggedCreators([]);
+      // All-models broadcasts send a single GIF per model (no multi-GIF fanout).
+      setPickedGifs((prev) => prev.slice(0, 1));
     }
     setIncludes(new Set(["fans", "following"]));
     setExcludes(new Set());
   }, [allModels]);
-
-  // Auto-select the standing MASSPPVEXCLUDE list (kept per account with this
-  // exact name) into the exclude set — so every mass send skips it by default;
-  // the operator can untick it for a one-off. Seeded once per account, AFTER the
-  // account-reset effect above clears the set and the account's lists settle
-  // (guarded on !isFetching so we read the CURRENT account's lists, not stale
-  // ones). Additive — never removes an operator's own excludes. Mirrors
-  // FunnelLaunchPanel's MASS_EXCLUDE_LIST_NAME.
-  const MASS_EXCLUDE_LIST_NAME = "MASSPPVEXCLUDE";
-  useEffect(() => {
-    if (allModels || !accountId) return;
-    if (listsQ.isLoading || listsQ.isFetching) return;
-    if (massExcludeSeededFor.current === accountId) return;
-    massExcludeSeededFor.current = accountId;
-    const match = (listsQ.data ?? []).find(
-      (l) => String(l.name ?? "").trim().toUpperCase() === MASS_EXCLUDE_LIST_NAME,
-    );
-    if (match) setExcludes((prev) => new Set(prev).add(String(match.id)));
-  }, [accountId, allModels, listsQ.isLoading, listsQ.isFetching, listsQ.data]);
 
   // ── Smart Lists (saved segments) as include/exclude audiences ──────────
   // A Smart List is an internal fan-id segment (spend/recency/status/tag). On
@@ -279,14 +420,32 @@ export function MassMessageComposer({
   // useSmartListAudience — disabled in all-models / compose-into-rule modes
   // (segments are per-account and useInRule freezes a rule without resolving
   // them). Local names kept so the send + render below read unchanged.
+  const selectedAccount = useMemo(
+    () => activeAccounts.find((a) => a.id === accountId) ?? null,
+    [activeAccounts, accountId],
+  );
+  const selectedPlatform = (selectedAccount?.platform ?? "onlyfans").toLowerCase();
+  const isFanslyAccount = !allModels && selectedPlatform === "fansly";
+
   const {
     lists: smartLists,
     include: includeSmartLists,
     exclude: excludeSmartLists,
+    selectedUids: smartUids,
     toggleInclude: toggleSmartInclude,
     toggleExclude: toggleSmartExclude,
-    resolve: resolveSelectedSmartLists,
-  } = useSmartListAudience(accountId, { allModels, composeMode });
+    deletedIds: deletedSmartIds,
+  } = useSmartListAudience(accountId, { allModels, composeMode, platform: selectedPlatform });
+
+  // Multi-GIF follow-ups require a frozen explicit recipient list (Smart List
+  // segment). Native lists, online-only, all-models, and rule modes cannot
+  // guarantee a frozen audience across multiple POSTs, so cap those cleanly.
+  const multiGifAllowed = !allModels && !composeMode && includeSmartLists.size > 0;
+  useEffect(() => {
+    if (!multiGifAllowed) {
+      setPickedGifs((prev) => (prev.length > 1 ? prev.slice(0, 1) : prev));
+    }
+  }, [multiGifAllowed]);
 
   // All-models broadcasts force free + unlocked-text (ask #4). For per-employee
   // sends, a typed price > 0 is the sole paid signal — clearing the field is
@@ -299,10 +458,12 @@ export function MassMessageComposer({
   // tile locked). The ± stepper lets the user opt into a leading free
   // teaser when they want one.
 
-  // Honour the shared include set from ScopeSwitcher: models the user
-  // unchecked there are also dropped from the broadcast fan-out.
+  // Honour the shared include set from ScopeSwitcher and exclude Fansly
+  // accounts, which do not support mass broadcasts.
   const broadcastAccounts = useMemo(
-    () => activeAccounts.filter((a) => isIncluded(a.id)),
+    () => activeAccounts.filter(
+      (a) => isIncluded(a.id) && (a.platform ?? "onlyfans").toLowerCase() !== "fansly",
+    ),
     [activeAccounts, isIncluded],
   );
 
@@ -311,121 +472,137 @@ export function MassMessageComposer({
   // The key set matches what the send_mass_message AUTOMATION reads, so the same
   // object works as a rule payload.
   function buildBody(
-    mediaFiles: Array<number | Record<string, unknown>>,
+    mediaFiles: Array<FanId | Record<string, unknown>>,
     scheduledIso: string | null,
     giphyId: string | null,
-    extraUserIds: number[] = [],
-    extraExcludeUserIds: number[] = [],
+    extraUserIds: FanId[] = [],
+    extraExcludeUserIds: FanId[] = [],
+    gifOnly = false,
+    followUpOfMassRunId?: number,
   ): Record<string, unknown> {
-    // Numeric vault ids only — fresh-claim dicts have no id until OF
-    // resolves them post-send, so they can't appear in `previews`. Match
-    // the order of mediaFiles so OF's id correspondence stays consistent.
-    const previewIds: number[] = effectivePrice > 0 && previewCount > 0
-      ? mediaFiles
-          .slice(0, previewCount)
-          .filter((m): m is number => typeof m === "number" && m > 0)
-      : [];
-    // On the OF wire userLists and userIds are UNIONED, never intersected. So
-    // if we sent both, a Smart List could only ever ADD people to the blast —
-    // picking "Whales" would still message the whole roster. When an include
-    // segment is chosen it therefore becomes the WHOLE audience and the list
-    // chips drop out; that is the only way a segment can narrow a send.
-    const segmentIsAudience = extraUserIds.length > 0;
-    const body: Record<string, unknown> = {
-      text: text.trim(),
-      scheduled_date: scheduledIso,
-      user_lists: segmentIsAudience ? [] : Array.from(includes),
-      // Smart-List members resolved to explicit fan ids (empty unless a saved
-      // segment is toggled into include/exclude).
-      user_ids: extraUserIds,
-      excluded_users: extraExcludeUserIds,
-      excluded_user_lists: Array.from(excludes),
-      price: effectivePrice,
-      locked_text: effectiveLockedText && effectivePrice > 0,
-      media_files: mediaFiles,
-    };
-    if (previewIds.length > 0) body.previews = previewIds;
-    if (taggedCreators.length > 0) {
-      body.tagged_users = taggedCreators.map((c) => c.id);
-    }
-    if (funnelId) body.funnel_id = funnelId;
-    if (giphyId) body.giphy_id = giphyId;
-    // Online / live-targeting fields. Only attach what the operator set so the
-    // relay leaves unused filters untouched. A blank input = "not applied".
-    if (online) {
-      const num = (s: string): number | null => {
-        const n = Number(s);
-        return s.trim() !== "" && Number.isFinite(n) && n > 0 ? n : null;
-      };
-      if (onlineOnly) body.online_only = true;
-      const ul = num(unreadLimit);
-      if (ul) body.unread_limit = Math.floor(ul);
-      const rch = num(recentChatHours);
-      if (rch) body.recent_chat_hours = rch;
-      const rcl = num(recentChatLimit);
-      if (rcl) body.recent_chat_limit = Math.floor(rcl);
-      const erh = num(excludeRepliedHours);
-      if (erh) body.exclude_replied_hours = erh;
-      const eih = num(excludeInboundHours);
-      if (eih) body.exclude_inbound_hours = eih;
-      const uah = num(unsendAfterHours);
-      if (uah) body.unsend_after_hours = uah;
-    }
-    return body;
+    return buildMassQueueBody({
+      text,
+      scheduledIso,
+      includes,
+      excludes,
+      effectivePrice,
+      effectiveLockedText,
+      previews: freePreviewIds(attached, previewCount),
+      mediaFiles,
+      taggedCreators,
+      funnelId,
+      giphyId,
+      online,
+      onlineOnly,
+      unreadLimit,
+      recentChatHours,
+      recentChatLimit,
+      excludeRepliedHours,
+      excludeInboundHours,
+      unsendAfterHours,
+      extraUserIds,
+      extraExcludeUserIds,
+      gifOnly,
+      followUpOfMassRunId,
+    });
   }
 
-  // Shared per-account submit: builds the body, POSTs, optionally records
-  // the schedule pick on success.
-  async function submitOne(
-    forAccountId: string,
-    mediaFiles: Array<number | Record<string, unknown>>,
+  function buildBodyFromSnap(
+    snap: MassSubmitSnapshot,
+    mediaFiles: Array<FanId | Record<string, unknown>>,
     scheduledIso: string | null,
     giphyId: string | null,
-  ) {
-    // Resolve any selected Smart Lists to explicit fan ids (skip in all-models
-    // mode — segments are per-account). Empty when nothing is toggled.
-    let incUserIds: number[] = [];
-    let excUserIds: number[] = [];
-    if (!allModels) {
-      [incUserIds, excUserIds] = await Promise.all([
-        resolveSelectedSmartLists(includeSmartLists),
-        resolveSelectedSmartLists(excludeSmartLists),
-      ]);
-      // A segment that matches nobody must STOP the send. Without this the body
-      // is byte-identical to picking no segment at all, so "message my whales"
-      // silently became "message everyone" — the worst possible failure for a
-      // mass send, and completely invisible to the operator.
-      if (includeSmartLists.size > 0 && incUserIds.length === 0) {
-        throw new Error(
-          "The Smart List you picked matches 0 fans right now — nothing was sent. " +
-          "Adjust the segment or remove it to message an audience list instead.",
-        );
-      }
+    extraUserIds: FanId[] = [],
+    extraExcludeUserIds: FanId[] = [],
+    gifOnly = false,
+    followUpOfMassRunId?: number,
+  ): Record<string, unknown> {
+    return buildMassQueueBody({
+      text: snap.text,
+      scheduledIso,
+      includes: snap.includes,
+      excludes: snap.excludes,
+      effectivePrice: snap.effectivePrice,
+      effectiveLockedText: snap.effectiveLockedText,
+      previews: snap.previews,
+      mediaFiles,
+      taggedCreators: snap.taggedCreators,
+      funnelId: snap.funnelId,
+      giphyId,
+      online: snap.online,
+      onlineOnly: snap.onlineOnly,
+      unreadLimit: snap.unreadLimit,
+      recentChatHours: snap.recentChatHours,
+      recentChatLimit: snap.recentChatLimit,
+      excludeRepliedHours: snap.excludeRepliedHours,
+      excludeInboundHours: snap.excludeInboundHours,
+      unsendAfterHours: snap.unsendAfterHours,
+      extraUserIds,
+      extraExcludeUserIds,
+      gifOnly,
+      followUpOfMassRunId,
+    });
+  }
+
+  async function resolveSnapSegments(
+    snap: MassSubmitSnapshot,
+  ): Promise<{ incUserIds: FanId[]; excUserIds: FanId[] }> {
+    if (snap.isAllModels) return { incUserIds: [], excUserIds: [] };
+    if (snap.platform === "fansly" && (snap.includeSmartIds.length > 0 || snap.excludeSmartIds.length > 0)) {
+      throw new Error("Smart List mass broadcasts are OnlyFans-only — Fansly does not support explicit-recipient broadcasts.");
     }
-    const body = buildBody(mediaFiles, scheduledIso, giphyId, incUserIds, excUserIds);
-    const resp = await relay.post(
+    const aid = snap.targets[0];
+    if (!aid && (snap.includeSmartIds.length > 0 || snap.excludeSmartIds.length > 0)) {
+      throw new Error("No account selected for Smart List resolution.");
+    }
+    const [incUserIds, excUserIds] = await Promise.all([
+      resolveSmartLists(snap.includeSmartIds, aid, snap.includeSmartUids),
+      resolveSmartLists(snap.excludeSmartIds, aid, snap.excludeSmartUids),
+    ]);
+    if (snap.includeSmartIds.length > 0 && incUserIds.length === 0) {
+      throw new Error(
+        "The Smart List you picked matches 0 fans right now — nothing was sent. " +
+        "Adjust the segment or remove it to message an audience list instead.",
+      );
+    }
+    return { incUserIds, excUserIds };
+  }
+
+  // Shared per-account submit: posts pre-resolved body, optionally records
+  // the schedule pick on success.
+  async function postQueue(
+    forAccountId: string,
+    body: Record<string, unknown>,
+    scheduleRaw: string,
+    employeeId?: number,
+  ): Promise<Record<string, unknown>> {
+    const resp = await relay.post<Record<string, unknown>>(
       "/api/of/v2/messages/queue",
       body,
-      { accountId: forAccountId, employeeId: currentEmployee?.id },
+      { accountId: forAccountId, employeeId },
     );
-    if (schedule) recordSchedule(forAccountId, schedule);
+    if (scheduleRaw) recordSchedule(forAccountId, scheduleRaw);
     return resp;
   }
 
   /** Return-payload mode: build the send_mass_message rule payload (vault ids
-   *  only, no schedule) and hand it back — never POSTs. Returns null + sets an
-   *  error when there's nothing usable to send. */
+   *  only, no schedule, no GIF) and hand it back — never POSTs. Returns null +
+   *  sets an error when there's nothing usable to send. */
   function useInRule() {
     setError(null);
+    if (isFanslyAccount) {
+      setError("Fansly accounts do not support mass broadcasts.");
+      return;
+    }
     const trimmed = text.trim();
     const mediaFiles = attached
       .map((m) => m.id)
       .filter((id): id is number => typeof id === "number" && id > 0);
-    if (!trimmed && mediaFiles.length === 0 && pickedGifs.length === 0) {
-      setError("Add text, media, or a GIF");
+    if (!trimmed && mediaFiles.length === 0) {
+      setError("Add text or media");
       return;
     }
-    if (includes.size === 0) {
+    if (includes.size === 0 && !keptRecipients) {
       setError("Pick at least one audience list to include");
       return;
     }
@@ -433,85 +610,138 @@ export function MassMessageComposer({
       setError("Invalid price");
       return;
     }
-    const body = buildBody(mediaFiles, null, pickedGifs[0]?.id ?? null);
+    const body = buildBody(mediaFiles, null, null);
     delete body.scheduled_date; // the rule's cadence schedules it, not this
-    onComposePayload?.(body);
+    // Always empty here (no Smart Lists in a rule): they must not blank the saved ids.
+    delete body.user_ids;
+    delete body.excluded_users;
+    onComposePayload?.({ ...keptPayload, ...body });
   }
 
-  const send = useMutation({
-    mutationFn: async () => {
-      const trimmed = text.trim();
-      if (allModels) {
-        if (broadcastAccounts.length === 0) throw new Error("No active models");
+  const send = useMutation<boolean, Error, MassSubmitSnapshot>({
+    // Never silently pause an offline confirmed broadcast in React Query's
+    // queue where an account switch before reconnect could confuse operators.
+    networkMode: "always",
+    mutationFn: async (snap) => {
+      const trimmed = snap.text.trim();
+      if (snap.isAllModels) {
+        if (snap.targets.length === 0) throw new Error("No active models");
+        if (snap.pickedGifs.length > 1) throw new Error("All-models broadcast supports at most 1 GIF");
       } else {
-        if (!accountId) throw new Error("Pick an account");
+        if (!snap.targets[0]) throw new Error("Pick an account");
+        if (snap.platform === "fansly") {
+          throw new Error("Fansly accounts do not support mass broadcasts — send 1:1 messages instead.");
+        }
+        if (snap.pickedGifs.length > 1 && snap.includeSmartIds.length === 0) {
+          throw new Error("Multiple GIFs require a Smart List audience so recipients stay frozen");
+        }
       }
-      const totalMedia = allModels ? 0 : attached.length;
-      const hasGif = pickedGifs.length > 0;
+      const totalMedia = snap.isAllModels ? 0 : snap.mediaFiles.length;
+      const hasGif = snap.pickedGifs.length > 0;
       if (!trimmed && totalMedia === 0 && !hasGif) throw new Error("Add text, media, or a GIF");
-      // An include Smart List IS an audience — requiring a list chip alongside
-      // it was what forced the union that made segments unable to narrow.
-      if (includes.size === 0 && (allModels || includeSmartLists.size === 0)) {
+      if (snap.includes.length === 0 && (snap.isAllModels || snap.includeSmartIds.length === 0)) {
         throw new Error("Pick at least one audience list or Smart List to include");
       }
-      if (!Number.isFinite(effectivePrice) || effectivePrice < 0) throw new Error("Invalid price");
-      const scheduledIso = schedule ? localDatetimeToIso(schedule) : null;
-      if (schedule && !scheduledIso) throw new Error("Invalid schedule date");
+      if (!Number.isFinite(snap.effectivePrice) || snap.effectivePrice < 0) throw new Error("Invalid price");
+      const scheduledIso = snap.scheduleRaw ? localDatetimeToIso(snap.scheduleRaw) : null;
+      if (snap.scheduleRaw && !scheduledIso) throw new Error("Invalid schedule date");
 
-      // OF accepts ONE GIF per send. When the user picked multiple, the
-      // first rides this broadcast; the rest fan out as standalone GIF-only
-      // sends after the main one returns — same convention as the chat
-      // composer.
-      const firstGif = pickedGifs[0]?.id ?? null;
-      const trailingGifs = pickedGifs.slice(1);
+      const firstGif = snap.pickedGifs[0]?.id ?? null;
+      const trailingGifs = snap.pickedGifs.slice(1);
 
-      if (allModels) {
-        // Text-only fan-out — each included account broadcasts the same
-        // body sequentially. No media until upload-from-computer comes back.
-        const accountIds = broadcastAccounts.map((a) => a.id);
-        setProgress(`Sending to 0 / ${accountIds.length}…`);
+      if (snap.isAllModels) {
+        setProgress(`Sending to 0 / ${snap.targets.length}…`);
         const fanResults: FanOutResult[] = [];
-        for (let i = 0; i < accountIds.length; i++) {
-          const aid = accountIds[i];
+        const allWarnings: string[] = [];
+        for (let i = 0; i < snap.targets.length; i++) {
+          const aid = snap.targets[i];
           try {
-            await submitOne(aid, [], scheduledIso, firstGif);
+            const resp = await postQueue(
+              aid,
+              buildBodyFromSnap(snap, [], scheduledIso, firstGif),
+              snap.scheduleRaw,
+              snap.employeeId,
+            );
+            if (typeof resp?._auto_unsend_warning === "string" && resp._auto_unsend_warning) {
+              allWarnings.push(`${aid}: ${resp._auto_unsend_warning}`);
+            }
+            if (resp?._bookkeeping_warning) {
+              allWarnings.push(`${aid}: Broadcast accepted upstream, but local tracking failed to save — do not resend.`);
+            }
             fanResults.push({ accountId: aid, ok: true });
           } catch (e) {
             fanResults.push({ accountId: aid, ok: false, error: (e as Error).message });
           }
-          setProgress(`Sending to ${i + 1} / ${accountIds.length}…`);
+          setProgress(`Sending to ${i + 1} / ${snap.targets.length}…`);
         }
         setResults(fanResults);
         setProgress(null);
-        if (fanResults.every((r) => r.ok)) return fanResults;
+        if (allWarnings.length > 0) {
+          setPostSendWarnings(allWarnings);
+          setPartialSendMeta({ scheduled: Boolean(snap.scheduleRaw), scheduleRaw: snap.scheduleRaw });
+          return false;
+        }
+        if (fanResults.every((r) => r.ok)) return true;
         throw new Error(summarizeFanOut(fanResults));
       }
 
-      // Single-account path: mixed payload (vault ids + fresh claims).
-      const mediaFiles: Array<number | Record<string, unknown>> = attached.map(
-        (m) => m._claim ?? m.id,
+      // Single-account path: use ONLY the frozen submission snapshot.
+      const targetAccountId = snap.targets[0];
+      const { incUserIds, excUserIds } = await resolveSnapSegments(snap);
+      const primaryResp = await postQueue(
+        targetAccountId,
+        buildBodyFromSnap(snap, snap.mediaFiles, scheduledIso, firstGif, incUserIds, excUserIds, false),
+        snap.scheduleRaw,
+        snap.employeeId,
       );
-      const primary = await submitOne(accountId!, mediaFiles, scheduledIso, firstGif);
-      // Fan out remaining GIFs as text/media-less GIF-only broadcasts so
-      // they all land in the same audience without OF rejecting multi-GIF.
+      const rawRunId = primaryResp?._mass_run_id;
+      const parentRunId = typeof rawRunId === "number" && Number.isInteger(rawRunId) && rawRunId > 0
+        ? rawRunId
+        : undefined;
+      const warnings: string[] = [];
+      if (typeof primaryResp?._auto_unsend_warning === "string" && primaryResp._auto_unsend_warning) {
+        warnings.push(primaryResp._auto_unsend_warning);
+      }
+      if (primaryResp?._bookkeeping_warning) {
+        warnings.push("Broadcast accepted upstream, but local tracking failed to save — do not resend.");
+      }
+      const failed: GifFailure[] = [];
       for (const g of trailingGifs) {
+        if (!parentRunId) {
+          failed.push({
+            id: g.id,
+            title: g.title ?? g.id,
+            error: "Missing primary mass run id — follow-up GIF skipped to prevent audience drift",
+          });
+          continue;
+        }
         try {
-          await submitOne(accountId!, [], scheduledIso, g.id);
+          const gifResp = await postQueue(
+            targetAccountId,
+            buildBodyFromSnap(snap, [], scheduledIso, g.id, incUserIds, excUserIds, true, parentRunId),
+            snap.scheduleRaw,
+            snap.employeeId,
+          );
+          if (typeof gifResp?._auto_unsend_warning === "string" && gifResp._auto_unsend_warning) {
+            warnings.push(`${g.title ?? g.id}: ${gifResp._auto_unsend_warning}`);
+          }
+          if (gifResp?._bookkeeping_warning) {
+            warnings.push(`${g.title ?? g.id}: Follow-up GIF accepted upstream, but local tracking failed to save — do not resend.`);
+          }
         } catch (e) {
-          console.warn("[mass] trailing GIF send failed", e);
+          failed.push({ id: g.id, title: g.title ?? g.id, error: (e as Error).message });
         }
       }
-      return primary;
+      if (failed.length > 0 || warnings.length > 0) {
+        setGifFailures(failed);
+        setPostSendWarnings(warnings);
+        setPartialSendMeta({ scheduled: Boolean(snap.scheduleRaw), scheduleRaw: snap.scheduleRaw });
+        return false;
+      }
+      return true;
     },
-    onSuccess: () => {
-      // Refresh the queued-send + broadcast lists for the account(s) we just
-      // sent from. The old ["messages-queue"] key matched no live query;
-      // scheduled sends live under ["scheduled", accountId] (useScheduledMessages)
-      // and immediate broadcasts under ["mass-messages", accountId, …]
-      // (useMassMessages). All-models mode fans out to broadcastAccounts.
-      const sentFrom = new Set(
-        allModels ? broadcastAccounts.map((a) => a.id) : accountId ? [accountId] : [],
-      );
+    onSettled: (_data, _error, vars) => {
+      const sentFrom = new Set(vars.targets);
       qc.invalidateQueries({
         predicate: (q) => {
           const key = q.queryKey;
@@ -520,6 +750,9 @@ export function MassMessageComposer({
           return sentFrom.has(String(key[1]));
         },
       });
+    },
+    onSuccess: (mayClose) => {
+      if (!mayClose) return;
       reset();
       onClose();
     },
@@ -542,6 +775,9 @@ export function MassMessageComposer({
     setError(null);
     setProgress(null);
     setResults(null);
+    setGifFailures([]);
+    setPostSendWarnings([]);
+    setPartialSendMeta(null);
     setAllModels(false);
     setTaggedCreators([]);
     setPickedGifs([]);
@@ -569,26 +805,20 @@ export function MassMessageComposer({
     // wholesale so the saved FREE-first ordering survives the pick.
     setText(t.text);
     setAttached(templateMediaToVault(t));
-    if (t.price > 0) {
-      setPrice(String(t.price));
-      setLockedText(t.lockedText);
-    }
+    setPrice(t.price > 0 ? String(t.price) : "");
+    setLockedText(t.price > 0 ? t.lockedText : false);
     setPreviewCount(t.previews.length);
-    if (t.taggedUsers.length > 0) {
-      setTaggedCreators((prev) => {
-        const have = new Set(prev.map((c) => c.id));
-        const additions: TaggedCreatorChoice[] = t.taggedUsers
-          .filter((id) => !have.has(id))
-          .map((id) => ({ id, name: `user${id}`, username: "", avatar: null }));
-        return [...prev, ...additions];
-      });
-    }
-    // GIF-only templates seed the picked-GIF state so the broadcast carries
-    // the GIF without the user needing to re-pick it.
-    if (t.gifId) {
-      const url = t.gifUrl ?? "";
-      setPickedGifs([{ id: t.gifId, thumbUrl: url, fullUrl: url, title: t.title }]);
-    }
+    setTaggedCreators((prev) => {
+      const byId = new Map(prev.map((c) => [c.id, c]));
+      return t.taggedUsers.map(
+        (id) => byId.get(id) ?? { id, name: `user${id}`, username: "", avatar: null },
+      );
+    });
+    setPickedGifs(
+      t.gifId && !composeMode
+        ? [{ id: t.gifId, thumbUrl: t.gifUrl ?? "", fullUrl: t.gifUrl ?? "", title: t.title }]
+        : [],
+    );
     if (!isPhoneViewport()) setTimeout(() => textareaRef.current?.focus(), 0);
   }
 
@@ -607,14 +837,14 @@ export function MassMessageComposer({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/50 grid place-items-center p-0 sm:p-4"
+      className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-0 sm:p-4 overflow-hidden"
       onClick={() => { if (!send.isPending) { reset(); onClose(); } }}
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full h-full sm:h-auto max-w-none sm:max-w-[640px] max-h-none sm:max-h-[90vh] flex flex-col bg-panel border-0 sm:border border-border rounded-none sm:rounded-xl shadow-2xl"
+        className="w-full h-[100dvh] max-h-[100dvh] sm:h-auto sm:max-h-[90vh] max-w-none sm:max-w-[640px] flex flex-col overflow-hidden bg-panel border-0 sm:border border-border rounded-none sm:rounded-xl shadow-2xl"
       >
-        <header className="px-4 py-3 border-b border-border flex items-center justify-between">
+        <header className="shrink-0 px-4 py-3 border-b border-border flex items-center justify-between">
           <h2 className="text-sm font-semibold">
             {composeMode
               ? "Compose mass message for rule"
@@ -628,7 +858,7 @@ export function MassMessageComposer({
           >×</button>
         </header>
 
-        <div className="flex-1 overflow-y-auto p-4 space-y-3">
+        <div className="min-h-0 flex-1 overflow-y-auto p-4 space-y-3">
           {/* All-models switch — pivots the modal between single-account
            *  mode (vault + custom-list audiences) and fan-out mode
            *  (uploads only + system audiences only). Hidden in return-payload
@@ -658,25 +888,33 @@ export function MassMessageComposer({
                *  from the all-models aggregate everywhere else). */}
               <div className="flex flex-wrap gap-1.5">
                 {activeAccounts.map((a) => {
-                  const inc = isIncluded(a.id);
+                  const fanslyUnsupported = (a.platform ?? "onlyfans").toLowerCase() === "fansly";
+                  const inc = !fanslyUnsupported && isIncluded(a.id);
                   return (
                     <button
                       key={a.id}
                       type="button"
-                      onClick={() => toggleAllModelsInclude(a.id)}
-                      title={inc ? "Click to exclude from broadcast" : "Click to include"}
+                      disabled={fanslyUnsupported}
+                      onClick={() => { if (!fanslyUnsupported) toggleAllModelsInclude(a.id); }}
+                      title={
+                        fanslyUnsupported
+                          ? "Fansly accounts do not support mass broadcasts"
+                          : inc ? "Click to exclude from broadcast" : "Click to include"
+                      }
                       className={
                         "flex items-center gap-1.5 px-2 py-1 rounded-full text-[11px] border transition-colors " +
-                        (inc
-                          ? "bg-bg-elev-1 border-border text-fg"
-                          : "bg-bg border-border/60 text-fg-dim line-through opacity-60")
+                        (fanslyUnsupported
+                          ? "bg-bg border-border/40 text-fg-dim opacity-50 cursor-not-allowed"
+                          : inc
+                            ? "bg-bg-elev-1 border-border text-fg"
+                            : "bg-bg border-border/60 text-fg-dim line-through opacity-60")
                       }
                     >
                       <span
                         className="w-2 h-2 rounded-full shrink-0"
                         style={{ background: a.color || "#666" }}
                       />
-                      <span>{a.nickname || a.id}</span>
+                      <span>{a.nickname || a.id}{fanslyUnsupported ? " (Fansly)" : ""}</span>
                     </button>
                   );
                 })}
@@ -704,10 +942,12 @@ export function MassMessageComposer({
             <div className="flex items-center gap-1.5 flex-wrap">
               <EmojiQuickRow onInsert={onEmoji} />
               <EmojiPickerButton align="left" onInsert={onEmoji} />
-              <GifPickerButton
-                open={gifPickerOpen}
-                onToggle={() => setGifPickerOpen((v) => !v)}
-              />
+              {!composeMode && (
+                <GifPickerButton
+                  open={gifPickerOpen}
+                  onToggle={() => setGifPickerOpen((v) => !v)}
+                />
+              )}
               <TemplatePicker
                 accountId={accountId}
                 onPick={onPickTemplate}
@@ -721,19 +961,20 @@ export function MassMessageComposer({
                 />
               )}
             </div>
-            {gifPickerOpen && (
+            {!composeMode && gifPickerOpen && (
               <GifPickerStrip
                 accountId={accountId}
                 onClose={() => setGifPickerOpen(false)}
                 onPick={(g) => {
-                  setPickedGifs((prev) =>
-                    prev.some((p) => p.id === g.id) ? prev : [...prev, g],
-                  );
+                  setPickedGifs((prev) => {
+                    if (!multiGifAllowed) return [g];
+                    return prev.some((p) => p.id === g.id) ? prev : [...prev, g];
+                  });
                   setGifPickerOpen(false);
                 }}
               />
             )}
-            {pickedGifs.length > 0 && (
+            {!composeMode && pickedGifs.length > 0 && (
               <div className="flex items-center gap-1.5 flex-wrap bg-bg/60 border border-border rounded-md px-2 py-2">
                 <span className="text-[10px] uppercase tracking-wide text-fg-dim mr-1">gifs</span>
                 {pickedGifs.map((g) => (
@@ -751,9 +992,11 @@ export function MassMessageComposer({
                   </div>
                 ))}
                 <span className="ml-auto text-[10px] text-fg-dim">
-                  {pickedGifs.length > 1
-                    ? `${pickedGifs.length} GIFs — first rides this broadcast; rest fan out as standalone sends`
-                    : "1 GIF attached"}
+                  {!multiGifAllowed
+                    ? "1 GIF attached (1 max in this mode)"
+                    : pickedGifs.length > 1
+                      ? `${pickedGifs.length} GIFs — first rides this broadcast; rest fan out as standalone sends`
+                      : "1 GIF attached"}
                 </span>
               </div>
             )}
@@ -865,13 +1108,13 @@ export function MassMessageComposer({
                 Default: fans + following both included (click to toggle).
               </div>
             </div>
-            {!allModels && (
+            {!allModels && !standing.waiting && (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-border/60">
                 <div>
                   <div className="text-[11px] text-fg-dim mb-1.5">Custom lists — include</div>
                   <ListColumn
                     lists={customLists}
-                    loading={listsQ.isLoading}
+                    loading={standing.isLoading}
                     selected={includes}
                     onToggle={toggleInclude}
                     emptyLabel="No custom lists."
@@ -881,7 +1124,7 @@ export function MassMessageComposer({
                   <div className="text-[11px] text-fg-dim mb-1.5">Custom lists — exclude</div>
                   <ListColumn
                     lists={customLists}
-                    loading={listsQ.isLoading}
+                    loading={standing.isLoading}
                     selected={excludes}
                     onToggle={toggleExclude}
                     emptyLabel="—"
@@ -889,9 +1132,14 @@ export function MassMessageComposer({
                 </div>
               </div>
             )}
+            {!allModels && isFanslyAccount && (
+              <div className="text-[11px] text-warn border border-warn/40 bg-warn/10 rounded-md px-2.5 py-2">
+                Mass broadcasts and Smart List audiences are OnlyFans-only — Fansly does not support mass broadcasts.
+              </div>
+            )}
             {/* Smart Lists — saved dynamic segments, resolved to fan ids on send.
              *  Hidden in compose-into-rule mode (useInRule doesn't resolve them). */}
-            {!allModels && !composeMode && smartLists.length > 0 && (
+            {!allModels && !composeMode && !isFanslyAccount && (smartLists.length > 0 || deletedSmartIds.length > 0) && (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-border/60">
                 <div>
                   <div className="text-[11px] text-fg-dim mb-1.5">Smart Lists — include</div>
@@ -909,6 +1157,9 @@ export function MassMessageComposer({
                       >
                         {l.name}
                       </button>
+                    ))}
+                    {deletedSmartIds.filter((id) => includeSmartLists.has(id)).map((id) => (
+                      <DeletedListChip key={id} onRemove={() => toggleSmartInclude(id)} />
                     ))}
                   </div>
                 </div>
@@ -929,11 +1180,30 @@ export function MassMessageComposer({
                         {l.name}
                       </button>
                     ))}
+                    {deletedSmartIds.filter((id) => excludeSmartLists.has(id)).map((id) => (
+                      <DeletedListChip key={id} onRemove={() => toggleSmartExclude(id)} />
+                    ))}
                   </div>
                 </div>
               </div>
             )}
-            {!allModels && (includes.size > 0 || excludes.size > 0) && (
+            {savedExcludes && standing.listId && !excludes.has(standing.listId) && (
+              <div className="text-[11px] text-warn">
+                This rule does not exclude {MASS_EXCLUDE_LIST_NAME}.
+              </div>
+            )}
+            {Object.keys(keptPayload).length > 0 && (
+              <div className="text-[11px] text-fg-dim">
+                Kept from the rule&apos;s JSON: {Object.keys(keptPayload).join(", ")}
+              </div>
+            )}
+            {!allModels && includeSmartLists.size > 0 ? (
+              <div className="text-[11px] text-fg-dim border-t border-border/60 pt-2">
+                Reach: only the fans in the Smart List{includeSmartLists.size === 1 ? "" : "s"} you
+                picked. The audience lists above are not used
+                {excludes.size > 0 && ", excluded lists still are"}.
+              </div>
+            ) : !allModels && (includes.size > 0 || excludes.size > 0) && (
               <div className="text-[11px] text-fg-dim border-t border-border/60 pt-2">
                 Reach: {includeReach} fan{includeReach === 1 ? "" : "s"} from custom
                 {hasSystem ? " + system audience" : ""}
@@ -951,11 +1221,17 @@ export function MassMessageComposer({
               <div className="text-[11px] uppercase tracking-wide text-accent">
                 Online targeting
               </div>
+              {!allModels && includeSmartLists.size > 0 && (
+                <div className="text-[11px] text-warn">
+                  A Smart List is selected as the whole audience — additive online/unread/recent filters are off; excludes and auto-unsend still apply.
+                </div>
+              )}
 
               <label className="flex items-center gap-2 text-xs cursor-pointer select-none">
                 <input
                   type="checkbox"
                   checked={onlineOnly}
+                  disabled={!allModels && includeSmartLists.size > 0}
                   onChange={(e) => setOnlineOnly(e.target.checked)}
                 />
                 <span className="font-medium">Only fans online right now</span>
@@ -968,6 +1244,7 @@ export function MassMessageComposer({
                   suffix="up to N"
                   value={unreadLimit}
                   onChange={setUnreadLimit}
+                  disabled={!allModels && includeSmartLists.size > 0}
                   placeholder="e.g. 100"
                 />
                 <NumField
@@ -975,6 +1252,7 @@ export function MassMessageComposer({
                   suffix="last N hrs"
                   value={recentChatHours}
                   onChange={setRecentChatHours}
+                  disabled={!allModels && includeSmartLists.size > 0}
                   placeholder="e.g. 2"
                 />
                 <NumField
@@ -982,6 +1260,7 @@ export function MassMessageComposer({
                   suffix="N fans"
                   value={recentChatLimit}
                   onChange={setRecentChatLimit}
+                  disabled={!allModels && includeSmartLists.size > 0}
                   placeholder="(optional)"
                 />
                 <div />
@@ -1038,27 +1317,64 @@ export function MassMessageComposer({
           )}
         </div>
 
-        <footer className="px-4 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:pb-3 border-t border-border flex items-center justify-end gap-2">
+        {/* Post-send warnings or partial GIF failure after primary broadcast
+         *  landed — pinned directly above the footer so it is always visible
+         *  without scrolling and never re-arms primary send. */}
+        {(gifFailures.length > 0 || postSendWarnings.length > 0) && (
+          <div
+            role="alert"
+            className="shrink-0 max-h-40 overflow-y-auto mx-4 my-2 border border-warn/40 bg-warn/10 rounded-md p-3 space-y-1 text-[11px]"
+          >
+            <div className="font-medium text-fg">
+              {partialSendMeta?.scheduled
+                ? `Main broadcast scheduled${partialSendMeta.scheduleRaw ? ` (${partialSendMeta.scheduleRaw})` : ""}`
+                : "Main broadcast sent"}
+              {gifFailures.length > 0
+                ? `, but ${gifFailures.length} follow-up GIF${gifFailures.length === 1 ? "" : "s"} failed:`
+                : ", with warning:"}
+            </div>
+            {postSendWarnings.map((w, i) => (
+              <div key={`warn-${i}`} className="text-warn">
+                ⚠ {w}
+              </div>
+            ))}
+            {gifFailures.map((f) => (
+              <div key={f.id} className="text-err">
+                ✗ {f.title || f.id} — {f.error}
+              </div>
+            ))}
+            <div className="text-fg-dim">
+              Close this composer — {partialSendMeta?.scheduled ? "Schedule" : "Broadcast"} is disabled so the main message cannot be {partialSendMeta?.scheduled ? "scheduled" : "sent"} twice.
+            </div>
+          </div>
+        )}
+
+        <footer className="shrink-0 px-4 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:pb-3 border-t border-border flex items-center justify-end gap-2">
           {progress && <span className="text-fg-dim text-[11px] mr-auto">{progress}</span>}
-          {error && !progress && <span className="text-err text-[11px] mr-auto">{error}</span>}
+          {!progress && (
+            <span className="mr-auto flex flex-col gap-1">
+              {error && <span className="text-err text-[11px]">{error}</span>}
+              {!allModels && <StandingExcludeNote gate={standing} />}
+            </span>
+          )}
           <button
             type="button"
             onClick={() => { reset(); onClose(); }}
             disabled={send.isPending}
             className="text-xs px-3 py-1.5 rounded border border-border hover:border-border-light text-fg-dim hover:text-fg disabled:opacity-50"
           >
-            Cancel
+            {gifFailures.length > 0 || postSendWarnings.length > 0 ? "Close" : "Cancel"}
           </button>
           {composeMode ? (
             <button
               type="button"
               onClick={useInRule}
-              disabled={includes.size === 0}
+              disabled={(includes.size === 0 && !keptRecipients) || isFanslyAccount || !standing.ready}
               className="text-xs px-4 py-1.5 rounded bg-accent text-white font-medium hover:bg-accent-hover disabled:opacity-50"
             >
               Use in rule
             </button>
-          ) : (
+          ) : gifFailures.length === 0 && postSendWarnings.length === 0 ? (
             <button
               type="button"
               onClick={() => {
@@ -1074,10 +1390,58 @@ export function MassMessageComposer({
                     ? `${includeSmartLists.size} Smart List${includeSmartLists.size === 1 ? "" : "s"} only`
                     : `${includes.size} audience group${includes.size === 1 ? "" : "s"}`;
                 if (!confirm(`${action} from ${target}?`)) return;
-                send.mutate();
+                const targets = allModels
+                  ? broadcastAccounts.map((a) => a.id)
+                  : accountId ? [accountId] : [];
+                // Freeze the entire confirmed submission so later state changes
+                // or account switches can never alter what gets sent.
+                const snap: MassSubmitSnapshot = {
+                  targets,
+                  platform: selectedPlatform,
+                  isAllModels: allModels,
+                  text,
+                  mediaFiles: allModels ? [] : attached.map((m) => m._claim ?? m.id),
+                  scheduleRaw: schedule,
+                  includes: Array.from(includes),
+                  excludes: Array.from(excludes),
+                  includeSmartIds: allModels ? [] : Array.from(includeSmartLists),
+                  excludeSmartIds: allModels ? [] : Array.from(excludeSmartLists),
+                  includeSmartUids: allModels
+                    ? {}
+                    : Object.fromEntries(
+                        Array.from(includeSmartLists)
+                          .map((id): [number, string | undefined] => [id, smartUids.get(id)])
+                          .filter((e): e is [number, string] => typeof e[1] === "string" && e[1].length > 0),
+                      ),
+                  excludeSmartUids: allModels
+                    ? {}
+                    : Object.fromEntries(
+                        Array.from(excludeSmartLists)
+                          .map((id): [number, string | undefined] => [id, smartUids.get(id)])
+                          .filter((e): e is [number, string] => typeof e[1] === "string" && e[1].length > 0),
+                      ),
+                  effectivePrice,
+                  effectiveLockedText,
+                  previews: allModels ? [] : freePreviewIds(attached, previewCount),
+                  taggedCreators: taggedCreators.map((c) => ({ id: c.id })),
+                  funnelId,
+                  pickedGifs: [...pickedGifs],
+                  online,
+                  onlineOnly,
+                  unreadLimit,
+                  recentChatHours,
+                  recentChatLimit,
+                  excludeRepliedHours,
+                  excludeInboundHours,
+                  unsendAfterHours,
+                  employeeId: currentEmployee?.id,
+                };
+                send.mutate(snap);
               }}
               disabled={
                 send.isPending ||
+                isFanslyAccount ||
+                (!allModels && !standing.ready) ||
                 (includes.size === 0 && (allModels || includeSmartLists.size === 0)) ||
                 (allModels ? broadcastAccounts.length === 0 : !accountId)
               }
@@ -1087,7 +1451,7 @@ export function MassMessageComposer({
                 ? (isScheduled ? "Scheduling…" : "Broadcasting…")
                 : (isScheduled ? "Schedule" : "Broadcast")}
             </button>
-          )}
+          ) : null}
         </footer>
       </div>
 
@@ -1107,16 +1471,31 @@ export function MassMessageComposer({
 }
 
 
+/** A picked Smart List that is gone: the send refuses it, so it needs a way out. */
+function DeletedListChip({ onRemove }: { onRemove: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onRemove}
+      title="This Smart List was deleted. Click to remove it from the audience."
+      className="px-2.5 py-1 rounded-full text-xs border border-err/40 text-err"
+    >
+      Deleted list ×
+    </button>
+  );
+}
+
 /** Compact labelled numeric input for the Online-targeting panel. Blank = the
  *  filter isn't applied; the parent only forwards positive numbers. */
 function NumField({
-  label, suffix, value, onChange, placeholder,
+  label, suffix, value, onChange, placeholder, disabled = false,
 }: {
   label: string;
   suffix: string;
   value: string;
   onChange: (v: string) => void;
   placeholder?: string;
+  disabled?: boolean;
 }) {
   return (
     <label className="flex flex-col gap-1 text-[11px] text-fg-dim">
@@ -1125,9 +1504,10 @@ function NumField({
         type="text"
         inputMode="numeric"
         value={value}
+        disabled={disabled}
         onChange={(e) => onChange(e.target.value.replace(/[^0-9.]/g, ""))}
         placeholder={placeholder}
-        className="bg-bg border border-border rounded-md px-2 py-1.5 text-base md:text-xs text-fg focus:outline-none focus:border-accent"
+        className="bg-bg border border-border rounded-md px-2 py-1.5 text-base md:text-xs text-fg focus:outline-none focus:border-accent disabled:opacity-50 disabled:cursor-not-allowed"
       />
     </label>
   );

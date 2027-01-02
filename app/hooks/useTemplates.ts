@@ -12,6 +12,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { relay, type OFMessageTemplate } from "@/lib/relay";
+import { identityGuard } from "@/lib/rqPersistSync";
 
 const KEY_PREFIX = "templates";
 
@@ -160,19 +161,20 @@ export function useReplyOnSubscribeFlag(accountId: string | null) {
 
 export function useToggleReplyOnSubscribe(accountId: string | null) {
   const qc = useQueryClient();
-  return useMutation<unknown, Error, boolean, { prev: boolean | undefined }>({
+  return useMutation<unknown, Error, boolean, { prev: boolean | undefined; sameLogin: () => boolean }>({
     mutationFn: (enabled) =>
       relay.patch("/api/of/v2/users/me/reply-on-subscribe", { enabled }, {
         accountId: accountId ?? undefined,
       }),
     onMutate: async (enabled) => {
+      const sameLogin = identityGuard();
       await qc.cancelQueries({ queryKey: [REPLY_ON_SUBSCRIBE_KEY, accountId] });
       const prev = qc.getQueryData<boolean>([REPLY_ON_SUBSCRIBE_KEY, accountId]);
       qc.setQueryData([REPLY_ON_SUBSCRIBE_KEY, accountId], enabled);
-      return { prev };
+      return { prev, sameLogin };
     },
     onError: (_err, _v, ctx) => {
-      if (ctx) qc.setQueryData([REPLY_ON_SUBSCRIBE_KEY, accountId], ctx.prev);
+      if (ctx?.sameLogin()) qc.setQueryData([REPLY_ON_SUBSCRIBE_KEY, accountId], ctx.prev);
     },
     onSettled: () => {
       qc.invalidateQueries({ queryKey: [REPLY_ON_SUBSCRIBE_KEY, accountId] });

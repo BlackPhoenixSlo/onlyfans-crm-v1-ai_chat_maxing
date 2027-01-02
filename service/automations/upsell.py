@@ -729,7 +729,6 @@ class DiscountCtx:
     discount_count_this_item: int = 0      # cuts already given on THIS media
     cuts_last_30d: int = 0                 # the reinforcer governor numerator
     asks_last_30d: int = 0
-    spend_regret: bool = False             # distress is NEVER a discount trigger
 
 
 def may_discount(ctx: DiscountCtx) -> tuple[bool, str]:
@@ -739,8 +738,6 @@ def may_discount(ctx: DiscountCtx) -> tuple[bool, str]:
     (20.7% vs 42.9%). The operator's "they'll learn to haggle" fear is measurably
     backwards (discounted fans later haggle LESS) — so we do NOT penalise a haggle;
     we gate on an ask and rate-limit the REINFORCER, not the price."""
-    if ctx.spend_regret:
-        return False, "distress"           # a broke man is never discounted
     # 1. ASK REQUIRED — a voiced affordability objection (soft decline, stated cap, or a
     #    haggle line). No voiced objection ⇒ no cut; the answer is a PIVOT to a cheaper item.
     has_objection = bool(
@@ -863,18 +860,26 @@ def qualify(ctx: GateCtx, now: datetime) -> tuple[bool, str]:
 
     if ctx.last_ask_at and (now - ctx.last_ask_at).total_seconds() < RUNG_GAP_S:
         return False, "rung_gap"
-    if ctx.asks_today >= MAX_ASKS_PER_FAN_PER_DAY:
-        return False, "fan_daily_asks"       # the hot window cannot lift this
-    if ctx.daily_ask_cents >= DAILY_ASK_CEILING_CENTS:
-        return False, "fan_daily_cents"
-    if ctx.account_offers_last_hour >= LADDER_OFFERS_PER_HOUR_MAX:
-        return False, "account_hourly"       # burst shape is what flags an OF session
-    if ctx.account_offers_today >= LADDER_OFFERS_PER_DAY_MAX:
-        return False, "account_daily"
+    ceiling = ceiling_hit(ctx)
+    if ceiling:
+        return False, ceiling
     if ctx.status != STATUS_HOT and not ctx.ladder_may_open:
         return False, "near_bedtime"         # don't start what we can't finish
 
     return True, "ok"
+
+
+def ceiling_hit(ctx: GateCtx) -> str | None:
+    """The four hard ceilings, which no lift of a pacing refusal may cross."""
+    if ctx.asks_today >= MAX_ASKS_PER_FAN_PER_DAY:
+        return "fan_daily_asks"              # the hot window cannot lift this
+    if ctx.daily_ask_cents >= DAILY_ASK_CEILING_CENTS:
+        return "fan_daily_cents"
+    if ctx.account_offers_last_hour >= LADDER_OFFERS_PER_HOUR_MAX:
+        return "account_hourly"              # burst shape is what flags an OF session
+    if ctx.account_offers_today >= LADDER_OFFERS_PER_DAY_MAX:
+        return "account_daily"
+    return None
 
 
 def tap_expired(status: str, updated_at: datetime | None, now: datetime) -> bool:

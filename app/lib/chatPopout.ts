@@ -15,6 +15,7 @@
  */
 
 import type { MouseEvent } from "react";
+import { flushPersistedQueryCache } from "./rqPersistSync";
 
 /** Stable window name for a fan-chat href — query stripped so the
  *  `?refresh=media` variant and a plain link share the same tab. */
@@ -30,5 +31,6 @@ export function openChatTab(e: MouseEvent, href: string): void {
   if (e.defaultPrevented || e.button !== 0) return;
   if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
   e.preventDefault();
+  flushPersistedQueryCache();
   window.open(href, chatTabName(href))?.focus();
 }

@@ -60,12 +60,13 @@ from . import content_resolver
 from . import _voice  # whose voice this account writes in (NULL → 'her')
 from ._pools import int_list
 from ._vault_pool import denied_ids
+from .pack_claim import drop_false_teases
 from attribution import write_outbound_attribution
 from audiences import contact_guard_excludes, resolve_window_hours
 from automation_registry import register
 from ._common import (
     _sell_customs_from_row, apply_word_restriction, bool_knob,
-    load_painful_texting_flag, load_strip_emojis,
+    load_in_resolution_fan_ids, load_painful_texting_flag, load_strip_emojis,
     quarantine_if_undeliverable, resolve_fan_name,
     resolve_model, send_dropping_bad_media, skip_unreachable_fan, strip_emojis,
 )
@@ -631,7 +632,10 @@ def _bot_folder_media_id(client, hour: int, denied: Collection[int]) -> int | No
 async def _pick_photo(account_id: str, cfg: dict, hour: int) -> tuple[int | None, str]:
     """(media id, its stored description) for this time of day: the configured
     per-slot image first, then the legacy folder picker."""
+    denied = await denied_ids(account_id)
     mid = _slot_image_id(cfg, hour)
+    if mid in denied:
+        mid = None
     if mid is None:
         try:
             client = await asyncio.to_thread(ax._make_client, account_id)
@@ -639,12 +643,18 @@ async def _pick_photo(account_id: str, cfg: dict, hour: int) -> tuple[int | None
             log.debug("send_followup photo client failed account=%s", account_id,
                       exc_info=True)
             return None, ""
-        mid = await asyncio.to_thread(
-            _bot_folder_media_id, client, hour, await denied_ids(account_id))
+        mid = await asyncio.to_thread(_bot_folder_media_id, client, hour, denied)
     if mid is None:
         return None, ""
     described = await content_resolver._descriptions(account_id, [mid])
     return mid, described[0][1] if described else ""
+
+
+def _finished(res, strip_emoji_on: bool) -> str:
+    """The model's nudge as it goes out, for the run and its preview alike."""
+    text = apply_word_restriction(
+        drop_false_teases((getattr(res, "content", "") or "").strip()))
+    return strip_emojis(text) if strip_emoji_on else text
 
 
 # ── Compose-only preview (no send, no state write) ────────────────────
@@ -708,9 +718,7 @@ async def preview_compose(
         fan_id=int(fan_id) if fan_id is not None else 0,
         temperature=_TEMPERATURE,
     )
-    text = apply_word_restriction((getattr(res, "content", "") or "").strip())
-    if strip_emoji_on:
-        text = strip_emojis(text)
+    text = _finished(res, strip_emoji_on)
     return {"text": text, "image": photo,
             "name": name, "slot": _slot_key(hour), "step": step}
 
@@ -760,8 +768,11 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     # ── 2) Eligibility (no client) ───────────────────────────────────────
     blacklist = await _load_blacklist()
     skip_ids = await _load_skip_list(account_id)
+    in_resolution = await load_in_resolution_fan_ids(account_id)
     eligible = [f for f in await _load_eligible_fans(account_id, limit)
-                if f["fan_id"] not in blacklist and f["fan_id"] not in skip_ids]
+                if f["fan_id"] not in blacklist
+                and f["fan_id"] not in skip_ids
+                and f["fan_id"] not in in_resolution]
 
     # Include-only audience — before any LLM spend. (The SQL `limit` above runs
     # first, so a narrow fence can thin a tick; the next tick picks up the rest.)
@@ -797,6 +808,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     image_attached = 0
     first_error: str | None = None
     photo: int | None = None
+    picked = False
     shown = ""
 
     def _note_error(what: str) -> None:
@@ -842,9 +854,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                         account_id, fid, exc_info=True)
             return ""
 
-        text = apply_word_restriction((getattr(res, "content", "") or "").strip())
-        if strip_emoji_on:
-            text = strip_emojis(text)
+        text = _finished(res, strip_emoji_on)
         if not text:
             # Was a SILENT counter bump. An empty draft is a real failure —
             # the model returned nothing, or the emoji/word filters ate the
@@ -931,7 +941,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             continue
         sent_ok = False
         try:
-            if with_image and photo is None:
+            if with_image and not picked:
+                picked = True
                 photo, shown = await _pick_photo(account_id, cfg, hour)
             text = await _draft(fan, next_step, silence_hours)
             if not text:
@@ -980,23 +991,28 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                     break
                 continue
 
+            if not outcome.media_landed and photo is not None:
+                # Refused with no description to rewrite: still off for the run.
+                with_image, photo, shown = False, None, ""
+
+            msg_id = result.get("id") if isinstance(result, dict) else None
+            if not msg_id:
+                _note_error("send: no message id")
+                await quarantine_if_undeliverable(client, account_id, fid)  # as a raised send
+                continue
             if outcome.media_landed:
                 image_attached += 1
-
-            # Optimistic send path: persist the outbound row, then advance state.
-            msg_id = result.get("id") if isinstance(result, dict) else None
-            if msg_id:
-                await write_outbound_attribution(
-                    account_id=account_id,
-                    fan_id=int(fid),
-                    message_id=int(msg_id),
-                    sent_by_employee_id=None,  # → system Automation employee
-                    automation_kind=_PURPOSE,  # followup
-                    body=str(result.get("text") or text),
-                    price_cents=0,
-                    created_at=ax._parse_iso(result.get("createdAt")) or datetime.utcnow(),
-                    emit_live=True,  # WORKER→SSE bridge
-                )
+            await write_outbound_attribution(
+                account_id=account_id,
+                fan_id=int(fid),
+                message_id=int(msg_id),
+                sent_by_employee_id=None,  # → system Automation employee
+                automation_kind=_PURPOSE,  # followup
+                body=str(result.get("text") or text),
+                price_cents=0,
+                created_at=ax._parse_iso(result.get("createdAt")) or datetime.utcnow(),
+                emit_live=True,  # WORKER→SSE bridge
+            )
 
             e.messages_sent[str(next_step)] = now.isoformat()
             if len(e.messages_sent) >= 3:
@@ -1015,7 +1031,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                     log.warning("send_followup cooldown set failed account=%s fan=%s",
                                 account_id, fid, exc_info=True)
             else:
-                await ax.release_fan_lease(account_id, fid)
+                await ax.release_fan_lease(account_id, fid, holder="send_followup")
 
     return {
         "eligible": len(eligible),

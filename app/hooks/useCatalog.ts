@@ -515,10 +515,13 @@ export function useSimulate(accountId: string | null) {
   });
 }
 
+export const aiChatterSessionsKey = (accountId: string | null) =>
+  [KEY, "sessions", accountId] as const;
+
 export function useAiChatterSessions(accountId: string | null) {
   const sseConnected = useSseConnected();
   return useQuery<{ offers: OfferRow[] }>({
-    queryKey: [KEY, "sessions", accountId],
+    queryKey: aiChatterSessionsKey(accountId),
     enabled: !!accountId,
     queryFn: () =>
       relay.get(`/admin/ai-chatter/sessions?account_id=${aid(accountId)}`, BG_CTX),
@@ -535,7 +538,7 @@ export function useCancelOffer(accountId: string | null) {
       relay.post(`/admin/ai-chatter/offers/${offerId}/cancel`,
         { account_id: accountId }),
     onSuccess: () =>
-      qc.invalidateQueries({ queryKey: [KEY, "sessions", accountId] }),
+      qc.invalidateQueries({ queryKey: aiChatterSessionsKey(accountId) }),
   });
 }
 

@@ -207,6 +207,38 @@ describe("useOFUser slim-cache guard", () => {
     });
   });
 
+  it("a late GroupPane mini response lacking displayName/notice keeps the full profile's values", async () => {
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    qc.setQueryData(
+      ["of-user", "acct-a", 7],
+      { id: 7, name: "Fan Seven", displayName: "FullNick", notice: "FullNote", subscribedOnData: { totalSumm: 555 } },
+      { updatedAt: Date.now() - 10 * 60_000 },
+    );
+    relayGet.mockImplementation(async (path: string) => {
+      if (path.startsWith("/api/of/v2/users/list")) {
+        return { "7": { id: 7, name: "Fan Seven", username: "fan7" } };
+      }
+      if (path === "/api/of/v2/users/me") return { id: 1001, name: "Model" };
+      return {};
+    });
+
+    render(
+      <QueryClientProvider client={qc}>
+        <GroupPane accountId="acct-a" fanId={7} onClose={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(qc.getQueryData<Record<string, unknown>>(["of-user", "acct-a", 7])?.username).toBe("fan7");
+    });
+    const cached = qc.getQueryData<Record<string, unknown>>(["of-user", "acct-a", 7]);
+    expect(cached?.displayName).toBe("FullNick");
+    expect(cached?.notice).toBe("FullNote");
+    expect(isSlimOFUser(cached)).toBe(false);
+  });
+
   it("useFan update with empty of-user cache writes _slim: true so useOFUser still fetches full profile", async () => {
     const qc = new QueryClient({
       defaultOptions: { queries: { retry: false } },

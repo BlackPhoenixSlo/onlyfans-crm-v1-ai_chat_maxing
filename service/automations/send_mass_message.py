@@ -60,6 +60,7 @@ from datetime import datetime
 from sqlalchemy import select
 
 from attribution import (
+    close_failed_mass_run,
     reconcile_mass_placeholder,
     stamp_mass_recipients,
     write_mass_optimistic_rows,
@@ -71,7 +72,7 @@ from automations._wordfilter import (  # compliance word filter
     banned_hit_summary, filter_banned, load_banned_words,
 )
 from db.engine import get_session
-from db.models import FunnelAccountMedia, ListMember, MassMessageFunnel, MassRun
+from db.models import FunnelAccountMedia, List, ListMember, MassMessageFunnel, MassRun
 from event_transcoder import _parse_iso, _to_cents
 
 log = logging.getLogger("of-relay.automation.send_mass_message")
@@ -126,11 +127,20 @@ async def _resolve_funnel(s, payload: dict) -> MassMessageFunnel | None:
     return None
 
 
-async def _members_of_lists(s, list_ids: list[int]) -> list[int]:
+async def _members_of_lists(s, account_id: str, raw) -> list[int]:
     """Expand DB list ids → their member fan ids (so explicit-list audiences get
-    an optimistic row each, just like `included_users`)."""
-    if not list_ids:
+    an optimistic row each, just like `included_users`). Refuses an id that is not
+    a list of this account: a foreign one holds another creator's fans, and a
+    missing exclude list would silently exclude nobody."""
+    if not raw:
         return []
+    from audiences import AudienceUnknown
+    list_ids = _int_list(raw)
+    owned = (await s.execute(
+        select(List.id).where(List.id.in_(list_ids), List.account_id == str(account_id))
+    )).scalars().all()
+    if not list_ids or len(list_ids) != len(raw) or set(list_ids) != set(owned):
+        raise AudienceUnknown(f"lists {raw!r}: not all of them belong to this account")
     rows = (
         await s.execute(
             select(ListMember.fan_id).where(ListMember.list_id.in_(list_ids))
@@ -145,6 +155,13 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     mint a `mass_runs` row, and persist one optimistic `messages` row per known
     recipient. Returns a stats dict (lands in `automation_runs.stats_json`)."""
     payload = payload or {}
+    import subscriber_roster as _sr
+    if _sr.account_platform(account_id) == "fansly":
+        log.warning(
+            "send_mass_message: Fansly mass broadcasts are unsupported account=%s",
+            account_id,
+        )
+        return {"status": "skipped", "reason": "fansly_mass_unsupported"}
     # Attribution tag for MassRun / optimistic rows (Mass Messages tab badge). A
     # caller like ppv_send passes its own kind; default is this automation's name.
     attr_kind = str(payload.get("automation_kind") or "send_mass_message")
@@ -152,6 +169,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     # the mass_runs row so the caller's duplicate gate has a ledger that survives a
     # mid-run cancel — see `_last_ppv_send` in ppv_send.py.
     attr_ref = payload.get("automation_ref")
+    from audiences import AudienceUnknown
 
     # ── 1) Resolve text + audience (funnels / lists / fans) ──────────────
     async with get_session() as s:
@@ -164,10 +182,14 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
         # optimistic rows for. OF list NAMES go through untouched as userLists.
         included = _int_list(payload.get("included_users") or payload.get("fan_ids"))
         list_ids = _int_list(payload.get("list_ids"))
-        included += await _members_of_lists(s, list_ids)
-
         excluded = _int_list(payload.get("excluded_users"))
-        excluded += await _members_of_lists(s, _int_list(payload.get("exclude_list_ids")))
+        try:
+            included += await _members_of_lists(s, account_id, payload.get("list_ids"))
+            excluded += await _members_of_lists(s, account_id, payload.get("exclude_list_ids"))
+        except AudienceUnknown as e:
+            log.warning("send_mass_message: %s account=%s — broadcast skipped", e, account_id)
+            return {"status": "error", "reason": "list_not_in_account",
+                    "detail": str(e)[:200]}
 
     # ── 1b) DB/OF-sourced audience + DEFAULT-ON contact guard ────────────
     # recent-chat / unread ADD fans; exclude-replied / exclude-inbound DROP
@@ -185,6 +207,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
         MASSPPVEXCLUDE_LIST,
         resolve_mass_audience,
         resolve_window_hours,
+        split_excluded_lists,
     )
     out_h = resolve_window_hours(
         payload.get("exclude_replied_hours"), BROADCAST_DEFAULT_OUTBOUND_H)
@@ -221,9 +244,17 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
         recipients.append(fid)
 
     user_lists = payload.get("user_lists") or []  # OF built-in names / list ids
-    # OF list names/ids to EXCLUDE server-side (e.g. 'Mass_Exclude') — passed
-    # straight through to OF's excludeUserLists, same as the relay's send path.
+    # OF custom list ids to EXCLUDE server-side (wire field `excludedLists`). OF
+    # ignores a built-in name there, so its members join excl_set below.
     excluded_user_lists = payload.get("excluded_user_lists") or []
+    try:
+        kept, custom_excl, builtin_excl = split_excluded_lists(user_lists, excluded_user_lists)
+    except AudienceUnknown as e:
+        log.warning("send_mass_message: %s account=%s", e, account_id)
+        return {"status": "error", "reason": "exclude_list_unreadable",
+                "detail": str(e)[:200]}
+    if builtin_excl:
+        user_lists, excluded_user_lists = kept, custom_excl
     # Mass Online targeting (same knobs as the relay's online blast): OF resolves
     # the audience server-side, so online_only/filters count as a valid audience
     # even with no explicit recipients/user_lists.
@@ -282,7 +313,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     # `excludedLists`. The whole sync+mint+send runs under a per-account lock so
     # two concurrent broadcasts can't rewrite that list under each other. Build
     # the client first — the sync needs it.
-    from audiences import broadcast_lock, ensure_exclude_list
+    from audiences import (broadcast_lock, drop_exclude_list_members, ensure_exclude_list,
+                           hold_exclude_lists, read_exclude_list_members)
     import audience_include as _audiences
     client = await asyncio.to_thread(ax._make_client, account_id)
     is_list_audience = bool(user_lists or online_only or filters)
@@ -320,6 +352,22 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     # alone does not answer it.
     fence_attached = False
     async with broadcast_lock(account_id):
+        # Read under the lock: a picked pool list can't be refilled mid-crawl.
+        if builtin_excl or (recipients and excluded_user_lists):
+            try:
+                excl_set |= await read_exclude_list_members(client, builtin_excl)
+                recipients = await drop_exclude_list_members(
+                    client, [f for f in recipients if f not in excl_set], excluded_user_lists)
+            except AudienceUnknown as e:
+                log.warning("send_mass_message: exclude list unreadable account=%s (%s) — "
+                            "broadcast skipped", account_id, e)
+                return {"status": "error", "reason": "exclude_list_unreadable",
+                        "detail": str(e)[:200], **audience_stats}
+            if not recipients and not is_list_audience:
+                return {"status": "skipped", "reason": "all_on_exclude_lists",
+                        **audience_stats}
+        # A configured Auto_Exclude pool list must not be refilled under this send.
+        await hold_exclude_lists(account_id, [*user_lists, *excluded_user_lists])
         if audience_pol.mode != "off" and is_list_audience:
             try:
                 fence_ids = await _audiences.audience_fence_for_broadcast(
@@ -383,22 +431,26 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
         # previous OF write (resends/drips/parallel sends never crowd OF's 10s
         # window), with the async retry as a backstop. The wait is
         # asyncio.sleep — loop/threads stay free.
-        result = await ax.of_write_paced(
-            account_id,
-            lambda: client.send_mass_message(
-                text=text,
-                user_lists=list(user_lists),
-                included_users=recipients,
-                excluded_users=sorted(excl_set),
-                excluded_user_lists=list(excluded_user_lists),
-                price=price,
-                media_files=media_files,
-                previews=previews,
-                filters=filters,
-                online_only=online_only,
-            ),
-            send_purpose="fenced",
-        )
+        try:
+            result = await ax.of_write_paced(
+                account_id,
+                lambda: client.send_mass_message(
+                    text=text,
+                    user_lists=list(user_lists),
+                    included_users=recipients,
+                    excluded_users=sorted(excl_set),
+                    excluded_user_lists=list(excluded_user_lists),
+                    price=price,
+                    media_files=media_files,
+                    previews=previews,
+                    filters=filters,
+                    online_only=online_only,
+                ),
+                send_purpose="fenced",
+            )
+        except Exception as e:
+            await close_failed_mass_run(account_id, mass_run_id, e)
+            raise
     # OF's queue id — needed by callers that schedule a forever-window unsend
     # (mass_premade, the relay auto-unsend timer). NOT persisted on mass_runs.
     queue_id = result.get("id") if isinstance(result, dict) else None
@@ -411,6 +463,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     price_cents = _to_cents(price)
 
     # 4a) Real rows for any per-fan ids OF echoed back.
+    # OF already accepted the send — post-wire bookkeeping must never raise and
+    # trigger a job requeue (double-broadcast); log so poll/reconcile heals it.
     echoed_fans: set[int] = set()
     msgs = result.get("messages") if isinstance(result, dict) else None
     if isinstance(msgs, list):
@@ -425,52 +479,71 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             except (TypeError, ValueError):
                 continue
             echoed_fans.add(fan_id)
-            await write_outbound_attribution(
-                account_id=account_id,
-                fan_id=fan_id,
-                message_id=msg_id,
-                sent_by_employee_id=employee_id,
-                body=text,
-                price_cents=price_cents,
-                created_at=created_at,
-                mass_run_id=mass_run_id,
-                automation_kind=attr_kind,
-                emit_live=True,  # WORKER→SSE bridge
-            )
-            await reconcile_mass_placeholder(
-                account_id=account_id, fan_id=fan_id, mass_run_id=mass_run_id,
-            )
+            try:
+                await write_outbound_attribution(
+                    account_id=account_id,
+                    fan_id=fan_id,
+                    message_id=msg_id,
+                    sent_by_employee_id=employee_id,
+                    body=text,
+                    price_cents=price_cents,
+                    created_at=created_at,
+                    mass_run_id=mass_run_id,
+                    automation_kind=attr_kind,
+                    emit_live=True,  # WORKER→SSE bridge
+                )
+                await reconcile_mass_placeholder(
+                    account_id=account_id, fan_id=fan_id, mass_run_id=mass_run_id,
+                )
+            except Exception:
+                log.error(
+                    "send_mass_message: post-wire attribution failed account=%s mass_run=%s queue_id=%s fan=%s msg=%s",
+                    account_id, mass_run_id, queue_id, fan_id, msg_id, exc_info=True,
+                )
 
     # 4b) Optimistic placeholders for the known recipients OF did NOT echo.
     pending = [fid for fid in recipients if fid not in echoed_fans]
     optimistic = 0
     if pending:
-        optimistic = await write_mass_optimistic_rows(
-            account_id=account_id,
-            fan_ids=pending,
-            mass_run_id=mass_run_id,
-            sent_by_employee_id=employee_id,
-            body=text,
-            price_cents=price_cents,
-            created_at=created_at,
-            automation_kind=attr_kind,
-            emit_live=True,  # WORKER→SSE bridge
-        )
+        try:
+            optimistic = await write_mass_optimistic_rows(
+                account_id=account_id,
+                fan_ids=pending,
+                mass_run_id=mass_run_id,
+                sent_by_employee_id=employee_id,
+                body=text,
+                price_cents=price_cents,
+                created_at=created_at,
+                automation_kind=attr_kind,
+                emit_live=True,  # WORKER→SSE bridge
+            )
+        except Exception:
+            log.error(
+                "send_mass_message: post-wire optimistic rows failed account=%s mass_run=%s queue_id=%s pending=%d",
+                account_id, mass_run_id, queue_id, len(pending), exc_info=True,
+            )
 
     # ── 5) Close the mass_runs row (stamp OF's queue id so the Mass Messages
     #        tab can join the cache → this run for automation attribution) ──
-    async with get_session() as s:
-        mr = await s.get(MassRun, mass_run_id)
-        if mr is not None:
-            mr.status = "ok"
-            mr.completed_at = datetime.utcnow()
-            if queue_id is not None:
-                mr.queue_id = int(queue_id)
-            # THE SPLICE RECORD (plans/blast-splice A.1). The text and OF's own
-            # send stamp, on the run, the second OF returns — an hour before the
-            # median per-fan copy exists anywhere we can read it.
-            mr.body = text
-            mr.sent_at = created_at
+    async def _close_mass_run() -> None:
+        async with get_session() as s:
+            mr = await s.get(MassRun, mass_run_id)
+            if mr is not None:
+                mr.status = "ok"
+                mr.completed_at = datetime.utcnow()
+                if queue_id is not None:
+                    mr.queue_id = int(queue_id)
+                # THE SPLICE RECORD (plans/blast-splice A.1). The text and OF's own
+                # send stamp, on the run, the second OF returns — an hour before the
+                # median per-fan copy exists anywhere we can read it.
+                mr.body = text
+                mr.sent_at = created_at
+
+    await ax.retry_post_wire(
+        _close_mass_run,
+        label=f"send_mass_message: post-wire MassRun close account={account_id} mass_run={mass_run_id} queue_id={queue_id}",
+        logger=log,
+    )
 
     # ── 6) …and WHO OF sent it to, read off OF's rosters (A.2) ───────────
     # This is the one thing `audience_filter` cannot tell us: 4 of 27 chat fans on

@@ -14,7 +14,10 @@
  * so an agency managing several creators keeps each cadence isolated.
  */
 
+import { setBoundedStorageItem } from "./boundedStorage";
+
 const STORAGE_PREFIX = "chatterly:schedule:history:";
+const MAX_SCHEDULE_SCOPES = 32;
 const HISTORY_CAP = 8;        // hold extras so deletes don't immediately collapse the prediction
 const DELTA_SAMPLE = 3;       // average over up to the last 3 deltas — recent cadence wins
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -56,10 +59,12 @@ export function loadHistory(scope: string | null | undefined): HistoryEntry[] {
 
 function saveHistory(scope: string | null | undefined, entries: HistoryEntry[]): void {
   if (typeof window === "undefined") return;
-  try {
-    // EVICT-BY: created-at — see plan/17_cache_strategy.md §7
-    window.localStorage.setItem(key(scope), JSON.stringify(entries.slice(0, HISTORY_CAP)));
-  } catch { /* quota — silent */ }
+  setBoundedStorageItem(
+    STORAGE_PREFIX,
+    key(scope),
+    JSON.stringify(entries.slice(0, HISTORY_CAP)),
+    MAX_SCHEDULE_SCOPES,
+  );
 }
 
 /** Push a new pick to the front, dedup against an exact-same most-recent

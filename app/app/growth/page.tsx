@@ -32,18 +32,22 @@ const TABS: Array<{ key: Tab; label: string }> = [
   { key: "overview", label: "📊 Overview" },
 ];
 
-const isTab = (v: string): v is Tab => TABS.some((t) => t.key === v);
+const isTabOrAlias = (v: string): v is Tab | "smart-lists" =>
+  v === "smart-lists" || TABS.some((t) => t.key === v);
 
 export default function GrowthPage() {
   const accounts = useActiveAccounts();
   const [accountId, setAccountId] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>("smart");
-  // Deep link from the help assistant: /growth?tab=auto_follow.
-  useTabParam("tab", isTab, setTab);
+  // Deep links: /growth?tab=smart, /growth?tab=smart-lists (alias), /growth?tab=auto_follow.
+  useTabParam("tab", isTabOrAlias, (t) => setTab(t === "smart-lists" ? "smart" : t));
 
   useEffect(() => {
     if (!accountId && accounts.length > 0) setAccountId(accounts[0].id);
   }, [accounts, accountId]);
+
+  const activeAccount = accounts.find((a) => a.id === accountId) ?? null;
+  const creatorName = activeAccount ? (activeAccount.nickname || activeAccount.name || activeAccount.id) : null;
 
   return (
     <div className="max-w-shell mx-auto p-3 sm:p-6 space-y-5">
@@ -93,7 +97,13 @@ export default function GrowthPage() {
         <div className="text-sm text-fg-dim">No account connected yet.</div>
       ) : (
         <>
-          {tab === "smart" && <SmartListsTab accountId={accountId} />}
+          {tab === "smart" && (
+            <SmartListsTab
+              accountId={accountId}
+              creatorName={creatorName}
+              accountPlatform={activeAccount?.platform ?? null}
+            />
+          )}
           {tab === "trial" && <TrialLinksTab accountId={accountId} />}
           {tab === "tracking" && <TrackingLinksTab accountId={accountId} />}
           {tab === "promotion" && <PromotionTab accountId={accountId} />}

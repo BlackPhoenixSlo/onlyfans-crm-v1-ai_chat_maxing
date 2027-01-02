@@ -39,8 +39,7 @@ import {
   IsRestoringProvider,
 } from "@tanstack/react-query";
 import { ReactQueryDevtools } from "@tanstack/react-query-devtools";
-import { persistQueryClient, removeOldestQuery } from "@tanstack/react-query-persist-client";
-import { createSyncStoragePersister } from "@tanstack/query-sync-storage-persister";
+import { persistQueryClient } from "@tanstack/react-query-persist-client";
 import { useEffect, useState } from "react";
 
 import { UserProvider } from "@/contexts/UserContext";
@@ -50,7 +49,9 @@ import { ScopeProvider } from "@/contexts/ScopeContext";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { installGlobalErrorHandlers } from "@/lib/errorReporter";
 import { perfBoot } from "@/lib/perfLog";
+import { installQueryCacheCap } from "@/lib/queryCacheCap";
 import { registerImageSW } from "@/lib/registerImageSW";
+import { createMergedStoragePersister } from "@/lib/rqPersistSync";
 
 // Bump when the persisted cache shape changes (added/removed fields on
 // OFChatItem, etc.) so old localStorage entries get nuked on read instead
@@ -108,7 +109,11 @@ const PERSIST_PREFIXES = new Set([
 
 function shouldPersistKey(queryKey: readonly unknown[]): boolean {
   const head = queryKey[0];
-  return typeof head === "string" && PERSIST_PREFIXES.has(head);
+  if (typeof head !== "string" || !PERSIST_PREFIXES.has(head)) return false;
+  // Ephemeral fan-search queries (["chats", scope, acct, filter, listId, query, limit])
+  // should never trigger synchronous localStorage serialization while typing.
+  if (head === "chats" && queryKey[5] != null) return false;
+  return true;
 }
 
 export default function Providers({ children }: { children: React.ReactNode }) {
@@ -121,9 +126,9 @@ export default function Providers({ children }: { children: React.ReactNode }) {
         // call site for things that genuinely need freshness (chat list
         // 30s, online presence 30s, etc.)
         staleTime: 3 * 24 * 60 * 60 * 1000,
-        // 7d to match PERSIST_MAX_AGE — keeps queries alive in memory
-        // for as long as their persisted copy is valid.
-        gcTime:    7 * 24 * 60 * 60 * 1000,
+        // Infinity avoids arming one 7-day setTimeout per inactive query;
+        // installQueryCacheCap below handles LRU and 7-day idle eviction.
+        gcTime: Infinity,
         // Don't refetch on window focus — feels noisy with SSE already
         // keeping things live. Re-enable per-query if a screen needs it.
         refetchOnWindowFocus: false,
@@ -183,43 +188,57 @@ export default function Providers({ children }: { children: React.ReactNode }) {
         lastUsed.delete(event.query.queryHash);
       }
     });
+    const unsubCacheCap = installQueryCacheCap(queryClient, lastUsed, {
+      maxIdleMs: PER_QUERY_MAX_IDLE_MS,
+    });
 
-    const persister = createSyncStoragePersister({
+    const dehydrateOptions = {
+      // Never persist paused mutations into shared localStorage: no mutation
+      // registers `setMutationDefaults`, so rehydrating them on reload or in
+      // sibling tabs creates unresumable zombies ("No mutationFn found").
+      shouldDehydrateMutation: () => false,
+      shouldDehydrateQuery: (q: {
+        state: { status: string; dataUpdatedAt: number };
+        queryKey: readonly unknown[];
+        queryHash: string;
+      }) => {
+        if (q.state.status !== "success") return false;
+        if (!shouldPersistKey(q.queryKey)) return false;
+        const used = lastUsed.get(q.queryHash) ?? q.state.dataUpdatedAt;
+        return Date.now() - used < PER_QUERY_MAX_IDLE_MS;
+      },
+    };
+    const { persister, dispose: disposePersister } = createMergedStoragePersister({
       storage: window.localStorage,
       key: "chatterly-rq-cache",
-      // 250ms is short enough that hitting "↗ pop out" right after a
-      // fetch lands still flushes the new data to localStorage before
-      // the new tab reads it. 1000ms (the previous value) was long
-      // enough to miss freshly-loaded queries.
-      throttleTime: 250,
-      // On QuotaExceededError, shed the oldest queries and retry instead of
-      // giving up. Without this the cache pins the origin at the 5MB quota
-      // and every OTHER localStorage write on the site (rail settings, dock
-      // spots, notif history, exclude lists) silently fails forever.
-      retry: removeOldestQuery,
+      queryClient,
+      buster: CACHE_BUSTER,
+      maxAge: PERSIST_MAX_AGE,
+      maxIdleMs: PER_QUERY_MAX_IDLE_MS,
+      dehydrateOptions,
     });
     const [unsubscribe, restorePromise] = persistQueryClient({
       queryClient,
       persister,
       maxAge: PERSIST_MAX_AGE,
       buster: CACHE_BUSTER,
-      dehydrateOptions: {
-        shouldDehydrateQuery: (q) => {
-          // Only persist successful queries on the allowlist. Errored
-          // ones aren't worth carrying over — they'll just re-trigger.
-          if (q.state.status !== "success") return false;
-          if (!shouldPersistKey(q.queryKey)) return false;
-          // Per-query sliding window: drop from the snapshot if it
-          // hasn't been touched in PER_QUERY_MAX_IDLE_MS.
-          const used = lastUsed.get(q.queryHash) ?? q.state.dataUpdatedAt;
-          return Date.now() - used < PER_QUERY_MAX_IDLE_MS;
-        },
-      },
+      dehydrateOptions,
     });
-    restorePromise.finally(() => setIsRestoring(false));
+    restorePromise
+      .then(() => {
+        // Evict any legacy persisted mutations from pre-fix localStorage snapshots
+        // that rehydrated without a mutationFn.
+        const mc = queryClient.getMutationCache();
+        for (const mut of mc.getAll()) {
+          if (!mut.options.mutationFn) mc.remove(mut);
+        }
+      })
+      .finally(() => setIsRestoring(false));
     return () => {
+      unsubCacheCap();
       unsubLastUsed();
       unsubscribe();
+      disposePersister();
     };
   }, [queryClient]);
 

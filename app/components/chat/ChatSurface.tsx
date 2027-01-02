@@ -13,7 +13,7 @@
  */
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { cn, decodeHtmlEntities } from "@/lib/utils";
 import { openGroupTab } from "@/lib/groupChannel";
@@ -42,14 +42,16 @@ import {
 import { useEmployee } from "@/contexts/EmployeeContext";
 import { relay, type OFChatItem, type OFMessage, type OFUserMini } from "@/lib/relay";
 import { markNextRefresh } from "@/lib/refreshBypass";
-import { proxyImage } from "@/lib/mediaUrl";
+import { proxyImageThumb } from "@/lib/mediaUrl";
 import { sameUserId, type FanId } from "@/lib/fanId";
-import { deriveNumericOwnerId, readAccountPlatform } from "@/lib/ownerId";
+import { useOwnerUserId } from "@/hooks/useOwnerUserId";
+import { useMinWidth } from "@/hooks/useMinWidth";
 import { stripHtmlPreview } from "@/lib/htmlPreview";
 import { perfPaintOnce } from "@/lib/perfLog";
+import { identityGuard } from "@/lib/rqPersistSync";
 
 import { MessageList } from "./MessageList";
-import { Composer, type ComposerApi } from "./Composer";
+import { Composer, type ComposerApi, type SendArgs } from "./Composer";
 import { FanDrawer } from "./FanDrawer";
 import { ScheduledForChat } from "./ScheduledForChat";
 import { ChatSearch } from "./ChatSearch";
@@ -66,40 +68,43 @@ export interface QuotedReply {
   authorName: string;
 }
 
-interface MeResp {
-  id: number;
-  name?: string;
-  username?: string;
-}
-
-/** Per-account localStorage key holding the model's OF user id. There is
- *  NO synchronous OF user-id source today — the Account model has no
- *  of_user_id column and `meQ` (/users/me) is async, null on first paint.
- *  Caching the resolved id under this key lets the NEXT chat-open hydrate
- *  it synchronously on mount, so bubbles start on the correct side instead
- *  of all-left-then-spread once meQ lands. */
-const ownerIdCacheKey = (accountId: string) => `of-owner:${accountId}`;
-
-/** Read the cached owner id synchronously (SSR-safe). Returns null when
- *  absent / unparseable so the caller falls back to the async meQ. */
-export function readCachedOwnerId(accountId: string): number | null {
-  if (typeof window === "undefined") return null;
-  try {
-    const raw = window.localStorage.getItem(ownerIdCacheKey(accountId));
-    if (!raw) return null;
-    const n = Number(raw);
-    return Number.isFinite(n) && n > 0 ? n : null;
-  } catch {
-    return null;
-  }
-}
-
 // How many pages of history the ?msg= anchor may pull. Each one is a live
 // OnlyFans request, so this bounds a repeatedly-clicked surface to a handful of
 // upstream calls rather than "page until found".
 const ANCHOR_MAX_PAGES = 6;
 
-export function ChatSurface({
+interface LiveChatMeta {
+  canSend: boolean;
+  cannotSendReason: string | null;
+  lastReadMessageId: number | null;
+}
+
+function readLiveChatMeta(
+  qc: ReturnType<typeof useQueryClient>,
+  accountId: string,
+  fanId: FanId,
+): LiveChatMeta {
+  type Page = { rows: OFChatItem[]; hasMore: boolean };
+  type Infinite = { pages: Page[]; pageParams: unknown[] };
+  for (const q of qc.getQueryCache().findAll({ queryKey: ["chats"] })) {
+    const data = q.state.data as Infinite | undefined;
+    if (!data?.pages) continue;
+    for (const p of data.pages) {
+      for (const c of p.rows) {
+        if ((c.__accountId ?? "") === accountId && sameUserId(c.withUser.id, fanId)) {
+          return {
+            canSend: c.canSendMessage !== false,
+            cannotSendReason: c.canNotSendReason ?? null,
+            lastReadMessageId: c.lastReadMessageId ?? null,
+          };
+        }
+      }
+    }
+  }
+  return { canSend: true, cannotSendReason: null, lastReadMessageId: null };
+}
+
+export const ChatSurface = memo(function ChatSurface({
   accountId, fanId, chat, forceDrawerOpen = false, forcePinnedPanelOpen = false, onBack,
 }: {
   accountId: string;
@@ -129,21 +134,11 @@ export function ChatSurface({
   const { refreshOne: refreshRosterOne, patchLocal: patchRosterLocal } =
     useRosterCountActions();
 
-  const [isMdUp, setIsMdUp] = useState(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return true;
-    return window.matchMedia("(min-width: 768px)").matches;
-  });
-  useEffect(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
-    const mq = window.matchMedia("(min-width: 768px)");
-    setIsMdUp(mq.matches);
-    const onChange = (e: MediaQueryListEvent) => setIsMdUp(e.matches);
-    mq.addEventListener("change", onChange);
-    return () => mq.removeEventListener("change", onChange);
-  }, []);
+  const isMdUp = useMinWidth(768);
 
   const [drawerKeepOpenPref] = useFanDrawerDefault();
   const drawerKeepOpen = forceDrawerOpen || drawerKeepOpenPref;
+  const drawerLocked = drawerKeepOpen && isMdUp;
   const [drawerOpen, setDrawerOpen] = useState(
     () => {
       // Below md the persisted "keep open" preference is overruled, and
@@ -152,10 +147,7 @@ export function ChatSurface({
       // full-screen drawer. User can still tap the header to open the
       // overlay drawer manually. Desktop is unaffected — this guard
       // never matches at >=768px, so the checks below run as before.
-      if (typeof window !== "undefined"
-        && window.matchMedia("(max-width: 767px)").matches) {
-        return false;
-      }
+      if (!isMdUp) return false;
       // forceDrawerOpen (popout window) wins over everything.
       if (forceDrawerOpen) return true;
       return readFanDrawerDefault();
@@ -206,44 +198,17 @@ export function ChatSurface({
   // requiring a chat-switch (which is what triggers the initializer).
   // Same mobile guard as the initializer — never auto-open on small
   // screens; the user must explicitly tap the header.
+  // A resize alone only auto-opens; it never closes a manually opened drawer.
+  const prevKeepOpenRef = useRef(drawerKeepOpen);
   useEffect(() => {
-    if (typeof window !== "undefined"
-      && window.matchMedia("(max-width: 767px)").matches) {
-      return;
-    }
-    setDrawerOpen(drawerKeepOpen);
-  }, [drawerKeepOpen]);
+    const prefChanged = prevKeepOpenRef.current !== drawerKeepOpen;
+    prevKeepOpenRef.current = drawerKeepOpen;
+    if (!isMdUp) return;
+    if (prefChanged || drawerKeepOpen) setDrawerOpen(drawerKeepOpen);
+  }, [drawerKeepOpen, isMdUp]);
 
-  // Resolve the model account's OF user id — needed to decide direction
-  // (outgoing if message.fromUser.id === ownerUserId). Numeric OF account IDs
-  // already carry the creator's user id, so skip /users/me unless non-numeric.
-  const derivedOwnerId = deriveNumericOwnerId(accountId, readAccountPlatform(qc, accountId));
-  const meQ = useQuery<MeResp>({
-    queryKey: ["of-me", accountId],
-    queryFn: () => relay.get<MeResp>("/api/of/v2/users/me", { accountId }),
-    enabled: derivedOwnerId == null,
-    staleTime: 60 * 60 * 1000,
-    refetchOnWindowFocus: false,
-  });
-
-  // Owner id, hydrated SYNCHRONOUSLY from localStorage on mount so the very
-  // first paint already has it (no all-left-then-spread flash while meQ is
-  // in flight). meQ is the source of truth once it lands; until then the
-  // cached value from the previous visit stands in. The component is keyed
-  // per-account by the parent, so this initializer re-reads when the
-  // account changes. ownerUserId below prefers the derived/fresh id.
-  const [cachedOwnerId, setCachedOwnerId] = useState<number | null>(
-    () => readCachedOwnerId(accountId),
-  );
-  useEffect(() => {
-    const id = meQ.data?.id;
-    if (id == null || derivedOwnerId != null || id === cachedOwnerId) return;
-    setCachedOwnerId(id);
-    try {
-      window.localStorage.setItem(ownerIdCacheKey(accountId), String(id));
-    } catch { /* quota / privacy mode — the async meQ still drives this session */ }
-  }, [accountId, meQ.data?.id, derivedOwnerId, cachedOwnerId]);
-  const ownerUserId = derivedOwnerId ?? meQ.data?.id ?? cachedOwnerId;
+  // Outgoing iff message.fromUser.id === ownerUserId.
+  const { ownerUserId, me } = useOwnerUserId(accountId);
 
   const handle = useChatMessages({ accountId, fanId, enabled: true });
 
@@ -292,9 +257,11 @@ export function ChatSurface({
     if (!accountId || fanId == null) return;
     if (seedQ.rows.length === 0) return;
     seedHydratedRef.current = true;
+    const prevUpdatedAt = qc.getQueryState(["messages", accountId, fanId])?.dataUpdatedAt ?? 0;
     qc.setQueryData<OFMessage[]>(
       ["messages", accountId, fanId],
       (prev) => mergeSeedIntoMessages(prev, seedQ.rows),
+      { updatedAt: prevUpdatedAt },
     );
   }, [seedQ.rows, accountId, fanId, qc]);
 
@@ -310,24 +277,31 @@ export function ChatSurface({
   // that runs deeper than OF's window can never move the cursor into a gap
   // or claim there is more history than OF will actually serve. A mirror
   // miss (or error) returns [] and the user simply waits on OF, as before.
+  const handleRef = useRef(handle);
+  handleRef.current = handle;
+
   const loadOlderSeeded = useCallback(async () => {
+    const h = handleRef.current;
     // The hook drops re-entrant calls; don't pay for a second seed fetch
     // that the merge would only dedupe away.
-    if (handle.isLoadingOlder) return handle.loadOlder();
+    if (h.isLoadingOlder) return h.loadOlder();
     // Read the cursor BEFORE loadOlder runs — it lowers the cursor when OF
     // answers, and the seed must page from the same boundary OF does.
-    const cursor = handle.olderCursor();
+    const cursor = h.olderCursor();
     if (cursor != null && accountId && fanId != null) {
+      const sameLogin = identityGuard();
       void fetchOlderSeed(accountId, fanId, cursor).then((rows) => {
-        if (rows.length === 0) return;
+        if (rows.length === 0 || !sameLogin()) return;
+        const prevUpdatedAt = qc.getQueryState(["messages", accountId, fanId])?.dataUpdatedAt ?? 0;
         qc.setQueryData<OFMessage[]>(
           ["messages", accountId, fanId],
-          (prev) => mergeSeedIntoMessages(prev, rows),
+          (prev) => prev && mergeSeedIntoMessages(prev, rows),
+          { updatedAt: prevUpdatedAt },
         );
       });
     }
-    return handle.loadOlder();
-  }, [handle, accountId, fanId, qc]);
+    return h.loadOlder();
+  }, [accountId, fanId, qc]);
 
   // `painted` — the first commit that puts real bubbles on screen. This is
   // the number the thread should be judged on: `delivered` measures OF's
@@ -358,13 +332,13 @@ export function ChatSurface({
   // /users/list. ChatList already reads from this side channel so its rows
   // pick up nickname/name/avatar; the surface header needs the same path
   // because the `chat` prop is the slim row (enrichment writes to this
-  // cache, not back into the chats list cache). queryFn is a placeholder
-  // that never runs (enabled:false) but satisfies react-query v5's
-  // "missing queryFn" warning — the cache is written by enrichWithUsers
-  // + useFan's onSuccess, not by this query.
+  // cache, not back into the chats list cache). No queryFn: this parent's
+  // options commit after FanDrawer's useOFUser, so a rejecting stub would
+  // become the query's fetcher on invalidation; without one, React Query
+  // falls back to useOFUser's. The cache is written by enrichWithUsers,
+  // useFan's onSuccess and useOFUser.
   const profileQ = useQuery<OFUserMini>({
     queryKey: ["of-user", accountId, fanId],
-    queryFn: () => Promise.reject(new Error("observe-only")),
     enabled: false,
     staleTime: Infinity,
   });
@@ -488,7 +462,7 @@ export function ChatSurface({
     accountId,
     fanId,
     fromUserId: ownerUserId ?? undefined,
-    fromUserName: meQ.data?.name ?? meQ.data?.username ?? accountLabel ?? "you",
+    fromUserName: me?.name ?? me?.username ?? accountLabel ?? "you",
     hookHandle: handle,
   });
   const liker = useLikeMessage(accountId, fanId);
@@ -674,77 +648,70 @@ export function ChatSurface({
   }, [accountId, fanId, qc]);
 
   // The `chat` prop is a snapshot captured at click time and never refreshed.
-  // After a scope switch the ChatList serves placeholderData while the new
-  // scope's /chats call is in flight, so the row the user clicks can carry
-  // a stale `canSendMessage: false` from the previous scope. That stale
-  // false latches the Composer's "Sending disabled" banner + disables Send
-  // until the user re-mounts via a sibling chat click. Resolve gating
-  // fields from the live chats cache instead, with a subscription that
-  // re-renders when any ["chats", ...] entry updates so polling/SSE feeds
-  // through here too.
-  const [chatsCacheTick, setChatsCacheTick] = useState(0);
+  // Resolve gating fields + lastReadMessageId from the live chats cache,
+  // comparing the 3 scalar fields so SSE updates for OTHER chats never
+  // re-render this ChatSurface.
+  const [liveMeta, setLiveMeta] = useState<LiveChatMeta>(() =>
+    readLiveChatMeta(qc, accountId, fanId),
+  );
+  const liveMetaRef = useRef(liveMeta);
+  liveMetaRef.current = liveMeta;
   useEffect(() => {
+    const sync = () => {
+      const next = readLiveChatMeta(qc, accountId, fanId);
+      const prev = liveMetaRef.current;
+      if (
+        prev.canSend === next.canSend &&
+        prev.cannotSendReason === next.cannotSendReason &&
+        prev.lastReadMessageId === next.lastReadMessageId
+      ) {
+        return;
+      }
+      liveMetaRef.current = next;
+      setLiveMeta(next);
+    };
+    sync();
+    let queued = false;
     const unsubscribe = qc.getQueryCache().subscribe((event) => {
-      // Only react to the events that change a cached chat row's fields.
-      // `observerResultsUpdated` fires on every dependent component render
-      // and would loop us into useless re-renders.
       if (event.type !== "added" && event.type !== "updated") return;
       const key = event.query.queryKey;
-      if (Array.isArray(key) && key[0] === "chats") {
-        // Defer the setState past the current commit. React Query fires
-        // `observerAdded` synchronously while a consumer component (e.g.
-        // ChatList) is rendering — calling setState on ChatSurface from
-        // inside that callback trips React's "setState while rendering
-        // another component" warning. queueMicrotask lands the update
-        // after the in-flight render finishes.
-        queueMicrotask(() => setChatsCacheTick((t) => t + 1));
+      if (Array.isArray(key) && key[0] === "chats" && key[5] == null) {
+        if (queued) return;
+        queued = true;
+        queueMicrotask(() => {
+          queued = false;
+          sync();
+        });
       }
     });
     return unsubscribe;
-  }, [qc]);
-  const liveChat = useMemo<OFChatItem | null>(() => {
-    type Page = { rows: OFChatItem[]; hasMore: boolean };
-    type Infinite = { pages: Page[]; pageParams: unknown[] };
-    for (const q of qc.getQueryCache().findAll({ queryKey: ["chats"] })) {
-      const data = q.state.data as Infinite | undefined;
-      if (!data?.pages) continue;
-      for (const p of data.pages) {
-        for (const c of p.rows) {
-          if ((c.__accountId ?? "") === accountId && sameUserId(c.withUser.id, fanId)) {
-            return c;
-          }
-        }
-      }
-    }
-    return null;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [accountId, fanId, qc, chatsCacheTick]);
+  }, [qc, accountId, fanId]);
 
   // The chat-list row holds OF's `lastReadMessageId` — the highest msg id
   // the fan has marked read. We prefer the prop (live from inbox), but
   // fall back to the chat-list cache so the popout page can also show ✓✓.
-  const lastReadByPeerId = useMemo<number | null>(() => {
-    if (chat.lastReadMessageId != null) return chat.lastReadMessageId;
-    if (liveChat?.lastReadMessageId != null) return liveChat.lastReadMessageId;
-    return null;
-  }, [chat.lastReadMessageId, liveChat]);
+  const lastReadByPeerId =
+    chat.lastReadMessageId != null ? chat.lastReadMessageId : liveMeta.lastReadMessageId;
 
-  function onQuoteReply(msg: OFMessage) {
+  const onQuoteReply = useCallback((msg: OFMessage) => {
     const preview = stripHtmlPreview(msg.text || "(media)", 140);
     setQuoted({
       messageId: msg.id,
       preview,
       authorName: msg.fromUser?.name || msg.fromUser?.username || "fan",
     });
-  }
+  }, []);
 
-  function jumpToMessage(id: number) {
+  const handleToggleLike = useCallback((msg: OFMessage) => liker.toggle(msg), [liker]);
+  const handleTogglePin = useCallback((msg: OFMessage) => pinner.toggle(msg), [pinner]);
+
+  const jumpToMessage = useCallback((id: number) => {
     setHighlightId(id);
     setSearchOpen(false);
     // Drop the highlight ring after a couple seconds so it doesn't linger
     // through the next scroll-up that brings it back into view.
     setTimeout(() => setHighlightId((cur) => (cur === id ? null : cur)), 3000);
-  }
+  }, []);
 
   // ── ?msg=<id> — open the thread ON a specific message ────────────────────
   //
@@ -793,7 +760,12 @@ export function ChatSurface({
   // so the MessageList's "did the array change" effect doesn't fire
   // every render — the auto-scroll-to-bottom depends on a stable ref.
   const scheduledQ = useServerScheduledSends(accountId, fanId);
-  const cancelScheduled = useCancelServerScheduled();
+  const { mutate: cancelScheduledMutate } = useCancelServerScheduled();
+  const handleCancelScheduled = useCallback((jobId: number) => {
+    if (accountId && fanId != null) {
+      cancelScheduledMutate({ jobId, accountId, fanId });
+    }
+  }, [accountId, fanId, cancelScheduledMutate]);
   // The message stream always reads the real ["messages", ...] cache: DB
   // history is hydrated into it on open (seed-hydration effect above), the
   // OF fetch reconciles into it, and the realtime patcher + send-flow keep
@@ -859,16 +831,72 @@ export function ChatSurface({
     if (!attributionMap) return;
     let needsRefresh = false;
     for (const m of mergedMessages) {
-      if (m.fromUser?.id !== ownerUserId) continue;
+      if (!sameUserId(m.fromUser?.id, ownerUserId)) continue;
       if ((m._tempId ?? 0) < 0) continue;
-      const idNum = typeof m.id === "number" ? m.id : Number(m.id);
-      if (!Number.isFinite(idNum) || idNum <= 0) continue;
-      if (!(String(idNum) in attributionMap)) { needsRefresh = true; break; }
+      const mid = String(m.id ?? "");
+      if (!/^\d+$/.test(mid) || /^0+$/.test(mid)) continue;
+      if (!(mid in attributionMap)) { needsRefresh = true; break; }
     }
     if (needsRefresh) {
       qc.invalidateQueries({ queryKey: ["msg-attribution", accountId, fanId] });
     }
   }, [accountId, fanId, ownerUserId, mergedMessages, attributionMap, qc]);
+
+  const clearQuoted = useCallback(() => setQuoted(null), []);
+  const togglePinned = useCallback(() => setPinnedOpen((v) => !v), []);
+  const closePinned = useCallback(() => setPinnedOpen(false), []);
+  const closeDrawer = useCallback(() => {
+    if (!(drawerLocked && forceDrawerOpen)) setDrawerOpen(false);
+  }, [drawerLocked, forceDrawerOpen]);
+  const handleComposeWith = useCallback(
+    (t: Parameters<ComposerApi["applyTemplate"]>[0]) => composerApiRef.current?.applyTemplate(t),
+    [],
+  );
+  const messagesDataRef = useRef(handle.data);
+  messagesDataRef.current = handle.data;
+  // Close over `quoted` (not a ref) so multi-GIF sends keep the quote snapshot
+  // active at send-start even if a new quote is picked mid-flight; read
+  // `messagesDataRef` so active-chat SSE does not churn this callback.
+  const handleComposerSend = useCallback((args: SendArgs) => {
+    // Close the pinned popover on send (even if send later errors).
+    setPinnedOpen(false);
+    // OF supports native quote-reply via `replyToMessageId`; capture the
+    // original body so the optimistic bubble renders the quote card immediately.
+    const replyMsgId = quoted?.messageId;
+    const replySnapshot = quoted
+      ? (() => {
+          const orig = (messagesDataRef.current ?? []).find((m) => sameUserId(m.id, quoted.messageId));
+          if (!orig) {
+            return {
+              id: quoted.messageId,
+              text: quoted.preview,
+              fromUser: { id: -1, name: quoted.authorName },
+            };
+          }
+          return {
+            id: orig.id,
+            text: orig.text,
+            fromUser: orig.fromUser,
+            createdAt: orig.createdAt,
+            mediaCount: orig.mediaCount,
+          };
+        })()
+      : null;
+    // Trailing GIF sends reuse this closure; keep a quote picked mid-send.
+    setQuoted((q) => (q === quoted ? null : q));
+    return sender.send({
+      text: args.text,
+      price: args.price,
+      lockedText: args.lockedText,
+      attached: args.attached,
+      previews: args.previews,
+      scheduledAt: args.scheduledAt,
+      replyToMessageId: replyMsgId,
+      replyToMessage: replySnapshot,
+      taggedUsers: args.taggedUsers,
+      giphyId: args.giphyId,
+    });
+  }, [quoted, sender.send]);
 
   const headerName = decodeHtmlEntities(
     profile?.displayName ||
@@ -884,7 +912,7 @@ export function ChatSurface({
   );
   const headerAvatarRaw =
     chat.withUser.avatar || profile?.avatar || fanQ.data?.avatar_url || null;
-  const headerAvatar = proxyImage(headerAvatarRaw, accountId);
+  const headerAvatar = proxyImageThumb(headerAvatarRaw, accountId, 36, { fit: "cover" });
 
   return (
     <div className="relative flex h-full min-h-0 min-w-0 bg-bg overflow-hidden">
@@ -1062,7 +1090,7 @@ export function ChatSurface({
           <PinnedBar
             pinned={pinnedMessages}
             open={pinnedOpen}
-            onToggle={() => setPinnedOpen((v) => !v)}
+            onToggle={togglePinned}
           />
         </div>
       )}
@@ -1077,16 +1105,12 @@ export function ChatSurface({
         error={handle.error as Error | null}
         hasOlder={handle.hasOlder}
         loadingOlder={handle.isLoadingOlder}
-        onLoadOlder={() => loadOlderSeeded()}
+        onLoadOlder={loadOlderSeeded}
         onRetry={sender.retry}
-        onCancelScheduled={(jobId) => {
-          if (accountId && fanId != null) {
-            cancelScheduled.mutate({ jobId, accountId, fanId });
-          }
-        }}
-        onToggleLike={(msg) => liker.toggle(msg)}
+        onCancelScheduled={handleCancelScheduled}
+        onToggleLike={handleToggleLike}
         onQuoteReply={onQuoteReply}
-        onTogglePin={(msg) => pinner.toggle(msg)}
+        onTogglePin={handleTogglePin}
         onUnsend={handleUnsend}
         onSendReward={handleSendReward}
         highlightId={highlightId}
@@ -1101,7 +1125,7 @@ export function ChatSurface({
           pinned={pinnedMessages}
           ownerUserId={ownerUserId}
           open={pinnedOpen}
-          onClose={() => setPinnedOpen(false)}
+          onClose={closePinned}
           onJumpTo={jumpToMessage}
         />
       )}
@@ -1111,64 +1135,12 @@ export function ChatSurface({
         fanId={fanId}
         composerApiRef={composerApiRef}
         quoted={quoted}
-        onClearQuoted={() => setQuoted(null)}
-        onSend={(args) => {
-          // Closing the pinned popover on send is the second half of the
-          // hide rule (the first half is click-out, owned by the popover
-          // itself). Keep this before the OF call so the panel disappears
-          // even if send returns an error.
-          setPinnedOpen(false);
-          // OF supports native quote-reply via `replyToMessageId`. Threading
-          // it through the send body makes the fan's OF client render the
-          // quoted message as a card above the reply — same UX as OF web.
-          const replyMsgId = quoted?.messageId;
-          // Capture the original message body for the optimistic bubble so
-          // we render the quote card immediately, without waiting for OF
-          // to echo `replyToMessage` back on the next refetch.
-          const replySnapshot = quoted
-            ? (() => {
-                const orig = (handle.data ?? []).find(
-                  (m) => sameUserId(m.id, quoted.messageId),
-                );
-                if (!orig) {
-                  return {
-                    id: quoted.messageId,
-                    text: quoted.preview,
-                    fromUser: { id: -1, name: quoted.authorName },
-                  };
-                }
-                return {
-                  id: orig.id,
-                  text: orig.text,
-                  fromUser: orig.fromUser,
-                  createdAt: orig.createdAt,
-                  mediaCount: orig.mediaCount,
-                };
-              })()
-            : null;
-          setQuoted(null);
-          return sender.send({
-            text: args.text,
-            price: args.price,
-            lockedText: args.lockedText,
-            attached: args.attached,
-            previews: args.previews,
-            scheduledAt: args.scheduledAt,
-            replyToMessageId: replyMsgId,
-            replyToMessage: replySnapshot,
-            taggedUsers: args.taggedUsers,
-            giphyId: args.giphyId,
-          });
-        }}
+        onClearQuoted={clearQuoted}
+        onSend={handleComposerSend}
         inflight={sender.inflight}
         placeholder={`Message ${headerName}…`}
-        canSend={
-          // Trust the live chat cache; never the prop snapshot. A stale
-          // `canSendMessage: false` from a pre-scope-switch click was
-          // freezing the composer until the user clicked away and back.
-          liveChat ? liveChat.canSendMessage !== false : true
-        }
-        cannotSendReason={liveChat?.canNotSendReason ?? null}
+        canSend={liveMeta.canSend}
+        cannotSendReason={liveMeta.cannotSendReason}
       />
 
       </div>
@@ -1177,21 +1149,19 @@ export function ChatSurface({
        *  tags) are never lost on resize, while keeping a single desktop mount. */}
       {drawerOpen && (
         <FanDrawer
-          pinned={drawerKeepOpen && isMdUp}
-          alwaysOn={drawerKeepOpen && isMdUp && forceDrawerOpen}
+          pinned={drawerLocked}
+          alwaysOn={drawerLocked && forceDrawerOpen}
           open={drawerOpen}
-          onClose={() => {
-            if (!(drawerKeepOpen && isMdUp && forceDrawerOpen)) setDrawerOpen(false);
-          }}
+          onClose={closeDrawer}
           accountId={accountId}
           fanId={fanId}
           chat={chat}
-          onComposeWith={(t) => composerApiRef.current?.applyTemplate(t)}
+          onComposeWith={handleComposeWith}
         />
       )}
     </div>
   );
-}
+});
 
 /** Header "👥 group" button. Routes via the BroadcastChannel coord
  *  layer so clicks NEVER navigate the source tab — including the case
@@ -1199,7 +1169,7 @@ export function ChatSurface({
  *  tab is alive AND has room, the click pushes a slot into it. If the
  *  current group tab is full (8 slots), a fresh group tab is spawned
  *  with this one fan as its first slot. */
-function GroupChatButton({ accountId, fanId }: { accountId: string; fanId: FanId }) {
+const GroupChatButton = memo(function GroupChatButton({ accountId, fanId }: { accountId: string; fanId: FanId }) {
   const [flash, setFlash] = useState<null | "added" | "opened" | "focused">(null);
   const onClick = async () => {
     const res = await openGroupTab(accountId, fanId);
@@ -1251,4 +1221,4 @@ function GroupChatButton({ accountId, fanId }: { accountId: string; fanId: FanId
         : "👥 group"}
     </button>
   );
-}
+});

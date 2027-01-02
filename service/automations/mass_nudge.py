@@ -53,11 +53,11 @@ from audiences import (
     MASSDMEXCLUDE_LIST,
     contact_guard_excludes,
     exclude_list_fan_ids,
+    proactive_exclude_ids,
     resolve_window_hours,
 )
 from automation_registry import register
-from ._common import bool_knob, load_hard_skip_ids
-from . import _customs
+from ._common import bool_knob
 from db.engine import get_session
 from db.models import AccountAiConfig, NudgeState
 from . import welcome_compose  # _model_hour / _model_weekday / _slot_key
@@ -92,8 +92,9 @@ async def _resolve_online_ids(client, max_online: int) -> list[int]:
 async def _bump_nudged(
     account_id: str, fan_ids: list[int], slot: str, now: datetime,
 ) -> None:
-    """Stamp last_nudged_at / last_seen / nudge_count for the recipients so the
-    next run inside the window skips them. Shares NudgeState with nudge_online."""
+    """Stamp last_nudged_at / nudge_count for the recipients so the next run inside
+    the window skips them. Shares NudgeState with nudge_online, whose silent warm-up
+    keys on last_seen_online_at: never stamp that here."""
     if not fan_ids:
         return
     async with get_session() as s:
@@ -101,11 +102,11 @@ async def _bump_nudged(
             await s.execute(
                 sqlite_insert(NudgeState)
                 .values(account_id=str(account_id), fan_id=int(fid),
-                        last_nudged_at=now, last_seen_online_at=now,
+                        last_nudged_at=now,
                         nudge_count=1, last_slot=str(slot), updated_at=now)
                 .on_conflict_do_update(
                     index_elements=["account_id", "fan_id"],
-                    set_={"last_nudged_at": now, "last_seen_online_at": now,
+                    set_={"last_nudged_at": now,
                           "nudge_count": func.coalesce(NudgeState.nudge_count, 0) + 1,
                           "last_slot": str(slot), "updated_at": now})
             )
@@ -201,15 +202,19 @@ def _rotation_idx(n: int) -> int:
     return int(datetime.utcnow().timestamp() // 3600) % n
 
 
-async def _utc_offset(account_id: str) -> int:
+async def _utc_offset(account_id: str) -> float:
+    from . import rhythm
     async with get_session() as s:
-        off = (await s.execute(
-            select(AccountAiConfig.utc_offset).where(AccountAiConfig.account_id == str(account_id))
-        )).scalar_one_or_none()
+        row = (await s.execute(
+            select(AccountAiConfig.timezone, AccountAiConfig.utc_offset)
+            .where(AccountAiConfig.account_id == str(account_id))
+        )).first()
+    if row is None:
+        return 0.0
     try:
-        return int(off or 0)
+        return float(rhythm.tz_hours_for(row[0], row[1]))
     except (TypeError, ValueError):
-        return 0
+        return 0.0
 
 
 async def preview_compose(account_id: str, payload: dict, *, hour: int | None = None) -> dict:
@@ -282,17 +287,9 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
              if str(x).lstrip("-").isdigit()]
     excl = await contact_guard_excludes(
         account_id, outbound_hours=window, inbound_hours=in_window,
-        extra_ids=extra,
+        extra_ids=extra, include_leases=True,
     )
-    # Durably restricted fans (muted peer-creator / hand-restricted) never get a
-    # broadcast either — fold them into the exclusion set.
-    excl |= await load_hard_skip_ids(account_id)
-    # A fan owed an undelivered custom gets no broadcast either. He has paid and is
-    # waiting; a "hey you up 😏" from the account that owes him work reads as being
-    # ignored, and the nudge lane is a proactive TOUCH he did not ask for. The chat
-    # engines already stand down for him (`_customs.is_owed`) — they hold a Fan
-    # row, and this audience path never does.
-    excl |= await _customs.owed_fan_ids(account_id)
+    excl |= await proactive_exclude_ids(account_id)
     # MASSDMEXCLUDE members — mass_nudge is a mass DM, so it honors the DM opt-out.
     excl |= await exclude_list_fan_ids(account_id, MASSDMEXCLUDE_LIST)
     recipients = [fid for fid in online if fid not in excl]
@@ -316,6 +313,14 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 "online": len(online), "excluded": len(online),
                 "recipients": 0, "window_hours": window, **audience_stats}
 
+    async def _stamp(queue_id) -> dict:
+        ok, _ = await ax.retry_post_wire(
+            lambda: _bump_nudged(account_id, recipients, slot, now),
+            label=f"mass_nudge: post-wire cooldown stamp account={account_id} queue_id={queue_id}",
+            logger=log)
+        return {} if ok else {"stamp_failed": True}
+
+    ax.mark_run_dispatched()
     try:
         result = await asyncio.to_thread(lambda: client.send_mass_message(
             text,
@@ -324,12 +329,16 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
         ))
     except Exception as e:
         log.warning("mass_nudge send failed account=%s", account_id, exc_info=True)
-        return {"sent": 0, "skipped": "error", "error": repr(e)[:200], "slot": slot}
+        res = {"status": "error", "sent": 0, "skipped": "error",
+               "error": repr(e)[:200], "slot": slot}
+        if ax.is_uncertain_send(e):
+            # They may hold it: the next cadence tick must not blast them again.
+            res.update(reason="send_uncertain", **await _stamp(None))
+        return res
 
     # 3) Stamp the cooldown for exactly the fans we sent to.
-    await _bump_nudged(account_id, recipients, slot, now)
-
     queue_id = result.get("id") if isinstance(result, dict) else None
+    post_wire_failed: dict = await _stamp(queue_id)
 
     # Attribute this broadcast to mass_nudge in the Mass Messages tab (no
     # per-fan messages rows are written, so this is the only attribution link).
@@ -351,12 +360,20 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     unsend_h = cfg.get("unsend_after_hours")
     unsend_job = None
     if isinstance(unsend_h, (int, float)) and unsend_h > 0 and queue_id:
-        unsend_job = await ax.enqueue_job(
-            account_id, "unsend_messages",
-            payload={"targets": [{"queue_id": int(queue_id)}]},
-            run_at=datetime.utcnow() + timedelta(hours=float(unsend_h)))
+        ok, val = await ax.retry_post_wire(
+            lambda: ax.enqueue_job(
+                account_id, "unsend_messages",
+                payload={"targets": [{"queue_id": int(queue_id)}]},
+                run_at=datetime.utcnow() + timedelta(hours=float(unsend_h))),
+            label=f"mass_nudge: post-wire unsend enqueue account={account_id} queue_id={queue_id}",
+            logger=log)
+        if ok:
+            unsend_job = val
+        else:
+            post_wire_failed["unsend_failed"] = True
 
     return {
+        "status": "partial" if post_wire_failed else "ok",
         "sent": 1,
         "queue_id": queue_id,
         "slot": slot,
@@ -368,5 +385,6 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
         "excluded": len(online) - len(recipients),
         "window_hours": window,
         "unsend_job": unsend_job,
+        **post_wire_failed,
         **audience_stats,
     }

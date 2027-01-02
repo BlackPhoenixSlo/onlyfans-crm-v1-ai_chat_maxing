@@ -191,7 +191,11 @@ async def _effective_cfg(account_id: str, partial: dict) -> dict:
         merged.update(partial)
     async with get_session() as s:
         row = await s.get(AccountAiConfig, account_id)
-    merged["utc_offset"] = (row.utc_offset or 0) if row is not None else 0
+    from automations import rhythm
+    merged["utc_offset"] = (
+        float(rhythm.tz_hours_for(row.timezone, row.utc_offset))
+        if row is not None else 0.0
+    )
     ti: dict = {}
     if row is not None and row.time_images_json:
         try:

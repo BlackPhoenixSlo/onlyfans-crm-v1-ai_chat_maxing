@@ -164,19 +164,20 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 
 // ─── Header pills ──────────────────────────────────────────────
+// A signed-out caller gets `{ok: true}` with no account in it.
+function healthPill(j) {
+  if (!j.ok) return ['pill err', j.error || 'down'];
+  if (!j.user_id) return ['pill warn', 'signed out'];
+  return ['pill ok', `ok · ${j.name} (#${j.user_id})`];
+}
+
 async function refreshHealth() {
   const pill = $('#health-pill');
   try {
     const r = await fetch('/health');
     const j = await r.json();
-    if (j.ok) {
-      state.myUserId = j.user_id;
-      pill.className = 'pill ok';
-      pill.textContent = `ok · ${j.name} (#${j.user_id})`;
-    } else {
-      pill.className = 'pill err';
-      pill.textContent = `${j.error || 'down'}`;
-    }
+    if (j.ok && j.user_id) state.myUserId = j.user_id;
+    [pill.className, pill.textContent] = healthPill(j);
   } catch (e) {
     pill.className = 'pill err';
     pill.textContent = 'unreachable';
@@ -1365,10 +1366,7 @@ loaders.setup = async () => {
       if (r.ok) {
         await status();
         // Refresh health pill in header
-        try { fetch('/health').then(r => r.json()).then(d => {
-          const pill = $('#health-pill');
-          if (pill) { pill.textContent = d.ok ? `ok · ${d.name}` : 'no session'; pill.className = `pill ${d.ok ? 'ok' : 'err'}`; }
-        }); } catch {}
+        refreshHealth();
       }
       // Caller may want the account_id (e.g. to attach a proxy as a follow-up).
       return r.ok ? parsed : null;

@@ -36,7 +36,7 @@ export default function ChatterLoginPage() {
   const sp = useSearchParams();
   const token = sp.get("token") || "";
   const { chatter, login, register } = useChatter();
-  const { user, clearUserLocally } = useUser();
+  const { user } = useUser();
 
   const isRegister = !!token;
 
@@ -79,11 +79,6 @@ export default function ChatterLoginPage() {
     try {
       const u = username.trim().toLowerCase();
       if (isRegister) {
-        // Owner signed in on the same browser? Drop the User cookie
-        // first so AuthGate doesn't keep showing the owner's view after
-        // the chatter is created. Local-only clear — the chatter
-        // register call sets the chatter cookie a moment later.
-        if (user) clearUserLocally();
         await register(u, password, token, displayName.trim() || undefined);
       } else {
         await login(u, password);

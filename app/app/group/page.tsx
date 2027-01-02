@@ -28,6 +28,7 @@ import { ChatList, type ChatListSelection } from "@/components/chat/ChatList";
 import { GroupPane } from "@/components/group/GroupPane";
 import { useDocumentTitle } from "@/hooks/useDocumentTitle";
 import { useInboxRealtime } from "@/hooks/useInboxRealtime";
+import { useMinWidth } from "@/hooks/useMinWidth";
 import { cn } from "@/lib/utils";
 import { relay, type OFChatItem, type OFUserMini } from "@/lib/relay";
 import { proxyImage } from "@/lib/mediaUrl";
@@ -178,12 +179,15 @@ export default function GroupChatPage() {
       initial = initial.filter((s) => {
         const olderOwner = others.find((t) =>
           t.createdAt < createdAtRef.current &&
-          t.slots.some((x) => x.accountId === s.accountId && x.fanId === s.fanId),
+          t.slots.some((x) => x.accountId === s.accountId && sameUserId(x.fanId, s.fanId)),
         );
         return !olderOwner;
       });
     }
     setSlots(initial);
+    // Land on the slot the jump-to-added effect picks, in the same commit, so
+    // phone width never mounts (and marks read) a pane it immediately leaves.
+    setActiveSlotIdx(Math.max(0, initial.length - 1));
     writeSlots(initial);
     setHydrated(true);
   }, []);
@@ -199,12 +203,19 @@ export default function GroupChatPage() {
 
   const addSlot = useCallback((sel: ChatListSelection) => {
     setSlots((cur) => {
-      if (cur.some((s) => s.accountId === sel.accountId && s.fanId === sel.fanId)) {
+      if (cur.some((s) => s.accountId === sel.accountId && sameUserId(s.fanId, sel.fanId))) {
         return cur;
       }
       if (cur.length >= GROUP_SLOT_CAP) return cur;
       return [...cur, { accountId: sel.accountId, fanId: sel.fanId }];
     });
+  }, []);
+
+  // Active index lands with the slots (as on mount), so phone width never
+  // mounts and marks read an intermediate pane.
+  const replaceSlots = useCallback((next: Slot[]) => {
+    setSlots(next);
+    setActiveSlotIdx(next.length - 1);
   }, []);
 
   // Same-tab re-seed. The money rail lives in the root layout, so it also
@@ -215,11 +226,11 @@ export default function GroupChatPage() {
     const onReplace = (e: Event) => {
       const next = (e as CustomEvent<{ slots?: Slot[] }>).detail?.slots;
       if (!Array.isArray(next) || next.length === 0) return;
-      setSlots(next.slice(0, GROUP_SLOT_CAP));
+      replaceSlots(next.slice(0, GROUP_SLOT_CAP));
     };
     window.addEventListener(GROUP_REPLACE_EVENT, onReplace);
     return () => window.removeEventListener(GROUP_REPLACE_EVENT, onReplace);
-  }, []);
+  }, [replaceSlots]);
 
   // Heartbeat (registry refresh) + BroadcastChannel listener. The
   // registry is keyed by this tab's id, so multiple group tabs each
@@ -268,18 +279,19 @@ export default function GroupChatPage() {
           // Destructive re-seed from the money rail: this tab becomes the
           // requested list (newest 8 buyers), dropping whatever it held.
           const next = Array.isArray(msg.slots) ? msg.slots.slice(0, GROUP_SLOT_CAP) : [];
-          if (next.length > 0) setSlots(next);
+          if (next.length > 0) replaceSlots(next);
           try { ch.postMessage({ type: "add-ack", tabId, reqId: msg.reqId, ok: next.length > 0 }); } catch {}
         }
         if (msg.type === "add") {
           // Accept BOTH id shapes: `!== "number"` silently dropped every
           // Fansly `add` broadcast (string snowflakes), so the slot was lost
           // with no error — the same bug the localStorage filter had.
-          if (typeof msg.accountId !== "string"
-              || (typeof msg.fanId !== "number" && typeof msg.fanId !== "string")) return;
+          const fanId = isValidFanId(msg.fanId) ? fanIdFromParam(String(msg.fanId)) : null;
+          if (typeof msg.accountId !== "string" || fanId == null) return;
+          const accountId = msg.accountId;
           let accepted = false;
           setSlots((cur) => {
-            if (cur.some((s) => s.accountId === msg.accountId && s.fanId === msg.fanId)) {
+            if (cur.some((s) => s.accountId === accountId && sameUserId(s.fanId, fanId))) {
               accepted = true;
               return cur;
             }
@@ -288,7 +300,7 @@ export default function GroupChatPage() {
               return cur;
             }
             accepted = true;
-            return [...cur, { accountId: msg.accountId, fanId: msg.fanId }];
+            return [...cur, { accountId, fanId }];
           });
           // ACK lets the source decide whether to spawn an overflow tab
           // when we couldn't actually accept (full since the snapshot).
@@ -321,7 +333,7 @@ export default function GroupChatPage() {
       const others = readAllLiveGroupTabs().filter((t) => t.tabId !== tabId);
       if (others.length === 0) return;
       setSlots((cur) => cur.filter((s) => !others.some((t) =>
-        t.slots.some((x) => x.accountId === s.accountId && x.fanId === s.fanId),
+        t.slots.some((x) => x.accountId === s.accountId && sameUserId(x.fanId, s.fanId)),
       )));
     };
     document.addEventListener("visibilitychange", onVisibility);
@@ -339,7 +351,13 @@ export default function GroupChatPage() {
       if (channel) { try { channel.close(); } catch {} }
       try { if (window.name === GROUP_WINDOW_NAME) window.name = ""; } catch {}
     };
-  }, [hydrated]);
+  }, [hydrated, replaceSlots]);
+
+  const [drafts] = useState(() => new Map<string, string>());
+  useEffect(() => {
+    const live = new Set(slots.map((s) => `${s.accountId}:${s.fanId}`));
+    for (const k of drafts.keys()) if (!live.has(k)) drafts.delete(k);
+  }, [slots, drafts]);
 
   const removeSlot = useCallback((accountId: string, fanId: FanId) => {
     setSlots((cur) =>
@@ -411,6 +429,9 @@ export default function GroupChatPage() {
   // win to justify the CPU. Tabs let only the active pane stay hot;
   // others unmount via the React key=, freeing their hooks.
   const [activeSlotIdx, setActiveSlotIdx] = useState(0);
+  // Mount only the visible layout: each GroupPane marks its chat read on
+  // mount, so a CSS-hidden layout would mark invisible conversations read.
+  const isLgUp = useMinWidth(1024);
   const prevSlotCountRef = useRef(0);
   useEffect(() => {
     const prev = prevSlotCountRef.current;
@@ -432,12 +453,11 @@ export default function GroupChatPage() {
 
   // Observe-only cache reads for tab labels — ChatList's enrichWithUsers
   // has already populated `["of-user", aid, fid]` for any slot that came
-  // from the rail. queryFn rejects but `enabled: false` keeps it from
-  // running; we just want the cached data if present.
+  // from the rail. `enabled: false` and no queryFn (a stub would hijack
+  // GroupPane's / useOFUser's refetch); we just want the cached data if present.
   const slotProfiles = useQueries({
     queries: slots.map((s) => ({
       queryKey: ["of-user", s.accountId, s.fanId] as const,
-      queryFn: (): Promise<OFUserMini> => Promise.reject(new Error("observe-only")),
       enabled: false,
       staleTime: 24 * 60 * 60 * 1000,
     })),
@@ -569,33 +589,34 @@ export default function GroupChatPage() {
                 </p>
               </div>
             </div>
+          ) : isLgUp ? (
+            // Desktop: all panes in a responsive grid.
+            <div className={`hidden lg:grid ${gridCols} gap-2 p-2 h-full overflow-auto`}>
+              {slots.map((s) => (
+                <GroupPane
+                  key={`${s.accountId}:${s.fanId}`}
+                  accountId={s.accountId}
+                  fanId={s.fanId}
+                  onClose={() => removeSlot(s.accountId, s.fanId)}
+                  drafts={drafts}
+                />
+              ))}
+            </div>
           ) : (
-            <>
-              {/* Mobile: only the active slot is mounted. Switching tabs
-               *  remounts via React key=, which also tears down the
-               *  inactive pane's useChatMessages + SSE merge. */}
-              <div className="lg:hidden h-full">
-                {slots[activeSlotIdx] && (
-                  <GroupPane
-                    key={`m:${slots[activeSlotIdx].accountId}:${slots[activeSlotIdx].fanId}`}
-                    accountId={slots[activeSlotIdx].accountId}
-                    fanId={slots[activeSlotIdx].fanId}
-                    onClose={() => removeSlot(slots[activeSlotIdx].accountId, slots[activeSlotIdx].fanId)}
-                  />
-                )}
-              </div>
-              {/* Desktop: all panes in a responsive grid. */}
-              <div className={`hidden lg:grid ${gridCols} gap-2 p-2 h-full overflow-auto`}>
-                {slots.map((s) => (
-                  <GroupPane
-                    key={`${s.accountId}:${s.fanId}`}
-                    accountId={s.accountId}
-                    fanId={s.fanId}
-                    onClose={() => removeSlot(s.accountId, s.fanId)}
-                  />
-                ))}
-              </div>
-            </>
+            // Mobile: only the active slot is mounted. Switching tabs
+            // remounts via React key=, which also tears down the
+            // inactive pane's useChatMessages + SSE merge.
+            <div className="lg:hidden h-full">
+              {slots[activeSlotIdx] && (
+                <GroupPane
+                  key={`m:${slots[activeSlotIdx].accountId}:${slots[activeSlotIdx].fanId}`}
+                  accountId={slots[activeSlotIdx].accountId}
+                  fanId={slots[activeSlotIdx].fanId}
+                  onClose={() => removeSlot(slots[activeSlotIdx].accountId, slots[activeSlotIdx].fanId)}
+                  drafts={drafts}
+                />
+              )}
+            </div>
           )}
         </div>
       </div>

@@ -36,6 +36,7 @@ vi.mock("@/lib/events", () => ({
       set.add(fn);
       return () => set!.delete(fn);
     },
+    onResumeAfterDrop: () => () => {},
   },
 }));
 vi.mock("@/hooks/useAccounts", () => ({
@@ -239,6 +240,24 @@ describe("useInboxRealtime — wired optimistic badge", () => {
     const row = client.getQueryData<Infinite>(chatsKey(MODEL))!.pages[0].rows[0];
     expect(row.unreadMessagesCount).toBe(0); // not bumped
     expect(row.lastMessage?.text).toBe("old"); // preview not clobbered by the old msg
+    expect(relay.get).not.toHaveBeenCalled();
+  });
+
+  it("a replayed inbound whose id matches priorRow.lastMessage.id moves neither roster nor chat unread", () => {
+    const seeded = chatRow(FAN, MODEL, { unread: 0, spokeLast: "fan", at: "2026-06-21T12:00:00.000Z" });
+    seeded.lastMessage = { ...seeded.lastMessage!, id: 6050 };
+    client.setQueryData(chatsKey(MODEL), infinite([seeded]));
+    client.setQueryData(rosterCountsKey("anon"), { counts: { [MODEL]: { unread: 0, owe_reply: 1 } } });
+    renderHook(() => useInboxRealtime(), { wrapper });
+
+    fire({
+      __account_id: MODEL,
+      api2_chat_message: { id: 6050, text: "already polled", fromUser: { id: FAN, name: "f" }, createdAt: "2026-06-21T12:00:00.000Z" },
+    });
+
+    expect(roster(MODEL)).toEqual({ unread: 0, owe_reply: 1 });
+    const row = client.getQueryData<Infinite>(chatsKey(MODEL))!.pages[0].rows[0];
+    expect(row.unreadMessagesCount).toBe(0);
     expect(relay.get).not.toHaveBeenCalled();
   });
 

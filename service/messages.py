@@ -39,7 +39,7 @@ from typing import Any, AsyncIterator, Sequence
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import Select, and_, func, or_, select, tuple_, update
+from sqlalchemy import Select, and_, func, literal_column, or_, select, text, tuple_, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -592,20 +592,9 @@ def _build_messages_query(
         # NULL is_paid coexists with price_cents>0 on legacy rows
         # (OF didn't always echo the flag) — treat NULL as unpaid.
         q = q.where(or_(Message.is_paid.is_(False), Message.is_paid.is_(None)))
-    if fan_query and not for_csv:
+    if fan_query:
         like = f"%{fan_query}%"
         q = q.where(or_(Fan.of_username.like(like), Fan.of_display_name.like(like)))
-    elif fan_query and for_csv:
-        # CSV path didn't outerjoin Fan in the base select — apply via
-        # a subquery on fans to keep filter semantics identical.
-        like = f"%{fan_query}%"
-        fan_ids = (
-            select(Fan.fan_id)
-            .where(Fan.account_id == Message.account_id)
-            .where(or_(Fan.of_username.like(like), Fan.of_display_name.like(like)))
-            .scalar_subquery()
-        )
-        q = q.where(Message.fan_id.in_(fan_ids))
 
     return q
 
@@ -677,6 +666,12 @@ async def _stream_csv(
     return gen(), counters
 
 
+# Literal predicate of the partial keyset indexes ix_messages_acct_created_msg /
+# ix_messages_paid_created_msg; always true (every writer stores message_id > 0).
+KEYSET_HINT = text("messages.message_id > 0")
+KEYSET_PAID_HINT = text("messages.price_cents > 0 AND messages.message_id > 0")
+
+
 async def _collapsed_mass_rows(
     *,
     s: AsyncSession,
@@ -745,7 +740,10 @@ async def _collapsed_mass_rows(
             ),
         )
         .where(Message.mass_run_id.is_not(None))
-        .where(Message.direction == "out")
+        # Unary `+` keeps SQLite on the partial `ix_messages_mass_created`
+        # index (only mass rows) instead of scanning all outbound messages
+        # through `ix_messages_dir_created`.
+        .where(literal_column("+messages.direction") == "out")
         .group_by(Message.account_id, Message.mass_run_id)
     )
     if start is not None:
@@ -753,7 +751,7 @@ async def _collapsed_mass_rows(
     if end is not None:
         q = q.where(Message.created_at <= end)
     if account_ids is not None:
-        q = q.where(Message.account_id.in_(account_ids))
+        q = q.where(literal_column("+messages.account_id").in_(account_ids))
     if employee_id is not None:
         q = q.where(Message.sent_by_employee_id == employee_id)
     if type_ == "paid":
@@ -942,30 +940,38 @@ async def list_paid_messages(
     )
 
     async with get_session() as s:
-        q = _build_messages_query(
-            start=start, end=end,
-            account_ids=account_ids, employee_id=employee_id,
-            status=status, type_=type_, direction=direction,
-            fan_query=fan_query, fan_id=fan_id,
-            for_csv=False,
-        )
-        if do_collapse:
-            # Per-fan mass rows are replaced by the summary rows below.
-            q = q.where(Message.mass_run_id.is_(None))
-        if before is not None:
-            b_at, b_id = before
-            q = q.where(
-                or_(
-                    Message.created_at < b_at,
-                    and_(Message.created_at == b_at, Message.message_id < b_id),
-                )
+        # One keyset seek per account, merged below: a single IN (...) has no
+        # index order across accounts, and a global walk is slow for quiet ones.
+        keyset = bool(account_ids) and fan_id is None and employee_id is None and not fan_query
+        rows = []
+        for ids in ([[a] for a in account_ids] if keyset else [account_ids]):
+            q = _build_messages_query(
+                start=start, end=end,
+                account_ids=ids, employee_id=employee_id,
+                status=status, type_=type_, direction=direction,
+                fan_query=fan_query, fan_id=fan_id,
+                for_csv=False,
             )
-        elif before_id is not None:
-            # Legacy single-key cursor (old client that omitted before_sent_at).
-            q = q.where(Message.message_id < before_id)
-        q = q.order_by(Message.created_at.desc(), Message.message_id.desc()).limit(limit)
-
-        rows = (await s.execute(q)).all()
+            if keyset:
+                q = q.where(KEYSET_PAID_HINT if type_ == "paid" else KEYSET_HINT)
+            if do_collapse:
+                # Per-fan mass rows are replaced by the summary rows below.
+                q = q.where(Message.mass_run_id.is_(None))
+            if before is not None:
+                b_at, b_id = before
+                q = q.where(
+                    or_(
+                        Message.created_at < b_at,
+                        and_(Message.created_at == b_at, Message.message_id < b_id),
+                    )
+                )
+            elif before_id is not None:
+                # Legacy single-key cursor (old client that omitted before_sent_at).
+                q = q.where(Message.message_id < before_id)
+            q = q.order_by(Message.created_at.desc(), Message.message_id.desc()).limit(limit)
+            rows.extend((await s.execute(q)).all())
+        rows.sort(key=lambda r: (r.created_at, r.message_id), reverse=True)
+        rows = rows[:limit]
 
         mass_rows: list[dict[str, Any]] = []
         if do_collapse:

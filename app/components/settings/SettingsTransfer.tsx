@@ -16,6 +16,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/primitives";
+import { parseJsonPreservingUnsafeInts } from "@/lib/fanId";
 import {
   downloadJson,
   fetchSettingsExport,
@@ -95,7 +96,7 @@ export default function SettingsTransfer({
       .then((text) => {
         let doc: SettingsDocument;
         try {
-          doc = JSON.parse(text);
+          doc = parseJsonPreservingUnsafeInts(text) as SettingsDocument;
         } catch {
           setErr("Not valid JSON.");
           return;

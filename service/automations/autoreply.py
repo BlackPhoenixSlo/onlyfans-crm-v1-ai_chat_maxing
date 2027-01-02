@@ -50,7 +50,7 @@ import llm_client
 from ._persona import compose_persona
 from . import _language
 # 🚫 no `_pins` import — pins unwired 2026-08-15, ruling in `_pins.py`'s docstring.
-from . import _customs
+from . import _customs, rhythm
 from . import _voice  # whose voice this account writes in (NULL → 'her')
 from . import _sell_signal  # the model's own "he asked to buy" line (ARMED, OR)
 from . import sell_lane  # THE gate every priced send passes through
@@ -58,7 +58,8 @@ from attribution import write_outbound_attribution
 from automation_registry import register
 from db.engine import get_session
 from db.models import (
-    AccountAiConfig, AutoreplyState, Blacklist, Fan, Message, SkipList, Transaction,
+    AccountAiConfig, AutoreplyState, Blacklist, Fan, Message, RhythmState,
+    SkipList, Transaction,
 )
 from llm_client import LLMCapExceeded
 from ._common import (
@@ -69,12 +70,12 @@ from ._common import (
     NO_NARRATION_RULE, ONPLATFORM_GUARDRAIL,
     STYLE_3LINE, STYLE_MAX_BUBBLES,
     NONNATIVE_OUTPUTS, NONNATIVE_REGISTER, apply_nonnative_spacing, apply_nonnative_style, apply_word_restriction,
-    build_tip_ask_block, hold_with_typing, apply_typo_throttle, is_content_ask,
+    build_tip_ask_block, get_account_ai_config, hold_with_typing, apply_typo_throttle, is_content_ask,
     load_nonnative_flags, load_spacing_flags, load_voice_blocks,
     load_painful_texting_flag,
     load_strip_emojis, load_style_flags, load_tip_ask_config,
     load_typing_indicator, load_typing_wpm, load_typo_flags, load_hard_skip_ids,
-    load_promo_spam_ids,
+    load_in_resolution_fan_ids, load_promo_spam_ids,
     recent_payer_fans, resolve_fan_name, resolve_model, should_skip_muted_creator,
     skip_unreachable_fan, typing_delay_seconds,
 )
@@ -144,7 +145,6 @@ def _step_in_minutes(cfg: dict, fan_id: int, inbound_at: datetime) -> int:
 async def _load_config(account_id: str) -> dict | None:
     """Per-account gate + knobs; returns the merged config when ENABLED, else None
     (absent/NULL/disabled/bad JSON → OFF, the safe default)."""
-    from ._common import get_account_ai_config
     row = await get_account_ai_config(account_id)
     stored: dict = {}
     if row is not None and row.autoreply_config_json:
@@ -156,7 +156,8 @@ async def _load_config(account_id: str) -> dict | None:
     cfg = {**_defaults(), **stored}
     if not cfg.get("enabled"):
         return None
-    cfg["_utc_offset"] = int(getattr(row, "utc_offset", 0) or 0) if row else 0
+    cfg["_timezone"] = getattr(row, "timezone", None) if row else None
+    cfg["_utc_offset"] = getattr(row, "utc_offset", None) if row else None
     return cfg
 
 
@@ -188,7 +189,8 @@ def _in_quiet_hours(cfg: dict, now: datetime) -> bool:
     start, end = int(qh[0]), int(qh[1])
     if start == end:
         return False
-    hour = int((now + timedelta(hours=cfg.get("_utc_offset", 0))).hour)
+    off_h = rhythm.tz_hours_for(cfg.get("_timezone"), cfg.get("_utc_offset"), now)
+    hour = int((now + timedelta(hours=off_h)).hour)
     return start <= hour < end if start < end else (hour >= start or hour < end)
 
 
@@ -518,6 +520,14 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     only = payload.get("only_fan_ids") or payload.get("test_fan")
     only_set = ({int(only)} if isinstance(only, int)
                 else {int(x) for x in only} if only else None)
+    from . import _reply_owner
+    _admitted_epoch = payload.get("_admitted_epoch")
+    if only_set is not None:
+        only_set = set(await _reply_owner.filter_fans_for_kind(
+            account_id, _PURPOSE, only_set, fresh=True
+        ))
+        if not only_set:
+            return {"enabled": True, "candidates": 0, "sent": 0, "reason": "empty_scope"}
     limit = int(payload.get("limit") or _DEFAULT_LIMIT)
     max_sends = int(payload.get("max_sends") or _DEFAULT_MAX_SENDS)
     tail = int(cfg.get("last_n_messages") or _HISTORY_TAIL)
@@ -531,6 +541,10 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     cands = await _candidates(account_id, cfg, now)  # [(fan, our_last_out_at)]
     if only_set is not None:
         cands = [(f, t) for (f, t) in cands if int(f.fan_id) in only_set]
+    _owner_kept = set(await _reply_owner.filter_fans_for_kind(
+        account_id, _PURPOSE, [int(f.fan_id) for (f, _) in cands], fresh=True
+    ))
+    cands = [(f, t) for (f, t) in cands if int(f.fan_id) in _owner_kept]
 
     # Include-only audience (operator decision O1: autoreply IS gated) — before
     # the [:limit] slice so the fence can't eat the tick's budget, and before
@@ -551,6 +565,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     # HARD skips (muted_creator / manual "restrict this fan") explicitly and skip
     # them here too, so a restricted fan is silenced on EVERY automation.
     hard_skip = await load_hard_skip_ids(account_id)
+    hard_skip |= await load_in_resolution_fan_ids(account_id)
     promo_spam = await load_promo_spam_ids(account_id)
     # The info-complete gate used to ACCIDENTALLY shield no-info / promo /
     # unreachable fans from Auto Convo. With info_not_required widening coverage,
@@ -566,6 +581,19 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     # Both sides call recent_payer_fans with the SAME (default) window, so the
     # skip-set and the closer's own-set can never diverge.
     hot_leads = await recent_payer_fans(account_id, cand_ids)
+    # Fans parked on an active ai_chatter RhythmState pause (sleep / break / step-out)
+    # must not be interrupted by autoreply before their wake_at elapses.
+    async with get_session() as s:
+        rhythm_paused = {
+            int(r) for r in (await s.execute(
+                select(RhythmState.fan_id).where(
+                    RhythmState.account_id == str(account_id),
+                    RhythmState.fan_id.in_(cand_ids),
+                    RhythmState.wake_at.is_not(None),
+                    RhythmState.wake_at > now,
+                )
+            )).scalars().all()
+        }
 
     # Spend-window + last-purchase gates (one transactions query for the set).
     win_start = now - timedelta(days=int(cfg["recent_spend_days"]))
@@ -644,6 +672,9 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
         if fid in hot_leads:
             skipped_hot_lead += 1
             continue
+        if fid in rhythm_paused:
+            skipped_cooldown += 1
+            continue
         recent_spend, last_purchase = spend.get(fid, (0, None))
         # recent spend gate
         if recent_spend >= int(cfg["max_recent_spend_cents"]):
@@ -694,6 +725,15 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
         # send it KEEPS the lease to expire by TTL (no sibling double-messages
         # right after us), on anything else it RELEASES for a faster retry.
         sent_ok = False
+
+        async def _give_up_on_message() -> None:
+            """No draft to send: this inbound is done, or every sweep pays for it
+            again. `last_nudge_at` stays, so his next message is answered at once."""
+            if not dry_run:
+                await _save_state(account_id, fid, spell_inbound_at=spell_anchor,
+                                  nudges_sent=max_nudges,
+                                  last_nudge_at=st.last_nudge_at if st else None)
+
         try:
             history = await _history(account_id, fid, tail)
             # He spoke last (the trigger) → his ask is the latest inbound.
@@ -753,8 +793,6 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
 
             async def _sell_and_record(turn: sell_lane.Turn, *, stamp_state: bool) -> bool:
                 nonlocal sent
-                if sent >= max_sends:
-                    return False
                 if not await lane.sell(client, fid, turn, fan=f, dry_run=dry_run):
                     return False
                 sent += 1
@@ -845,6 +883,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                             stamp_state=True)):
                     continue
                 errors += 1
+                await _give_up_on_message()
                 continue
             # Compliance word filter — before the nonnative/typo layers
             # (filter_banned's documented contract), so a typo can't smuggle a
@@ -854,6 +893,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 skipped_banned += 1
                 log.warning("autoreply BLOCKED reply — banned word(s) %r account=%s fan=%s",
                             banned_hit_summary(_bw), account_id, fid)
+                await _give_up_on_message()
                 continue
             if _bw:
                 log.info("autoreply masked banned word(s) %r account=%s fan=%s",
@@ -887,6 +927,11 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 await hold_with_typing(account_id, fid,
                                        typing_delay_seconds(part, typing_wpm),
                                        typing_indicator=typing_indicator)  # "typing"
+                if not await _reply_owner.still_owns_fan(
+                    account_id, _PURPOSE, fid, admitted_epoch=_admitted_epoch
+                ):
+                    skipped_raced += 1
+                    break
                 try:
                     result = await asyncio.to_thread(client.send_message, fid, part)
                 except Exception as e:
@@ -942,7 +987,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                         stamp_state=False)
         finally:
             if not sent_ok:
-                await ax.release_fan_lease(account_id, fid)
+                await ax.release_fan_lease(account_id, fid, holder=_PURPOSE)
 
     return {"enabled": True, "candidates": len(cands), "sent": sent,
             **audience_stats,
@@ -956,7 +1001,6 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
 
 
 async def _load_persona(account_id: str) -> str:
-    from ._common import get_account_ai_config
     cfg = await get_account_ai_config(account_id)
     return compose_persona(cfg, fallback=(
         "You are a warm, flirty OnlyFans creator texting a fan you've been "

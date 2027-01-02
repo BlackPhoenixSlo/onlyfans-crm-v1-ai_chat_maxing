@@ -65,9 +65,10 @@ interface Form {
   enabled: boolean;
   withImage: boolean;
   everyMinutes: number;
-  excludeRepliedHours: number | "";
-  excludeInboundHours: number | "";
-  unsendAfterHours: number | "";
+  /** All three: 0 = off, and stored as 0 (an absent key is the engine's default). */
+  excludeRepliedHours: number;
+  excludeInboundHours: number;
+  unsendAfterHours: number;
 }
 
 function ruleToForm(rule: AutomationRule | null): Form {
@@ -81,7 +82,8 @@ function ruleToForm(rule: AutomationRule | null): Form {
     everyMinutes: every,
     excludeRepliedHours: typeof p.exclude_replied_hours === "number" ? p.exclude_replied_hours : 8,
     excludeInboundHours: typeof p.exclude_inbound_hours === "number" ? p.exclude_inbound_hours : 8,
-    unsendAfterHours: typeof p.unsend_after_hours === "number" ? p.unsend_after_hours : 1,
+    // On a saved rule an absent key means the engine never unsends.
+    unsendAfterHours: typeof p.unsend_after_hours === "number" ? p.unsend_after_hours : rule ? 0 : 1,
   };
 }
 
@@ -92,6 +94,37 @@ export default function OnlineBlastTab() {
     if (!accountId && accounts.length > 0) setAccountId(accounts[0].id);
   }, [accounts, accountId]);
 
+  return (
+    <div className="space-y-5 max-w-2xl">
+      <header className="flex items-start gap-2">
+        <Radio className="size-5 text-accent" />
+        <div>
+          <h2 className="text-lg font-semibold">Online Blast</h2>
+          <p className="text-sm text-fg-dim">
+            ONE broadcast to <b>every fan online right now</b> — OnlyFans resolves the audience
+            server-side, so a single call reaches tens of thousands. Built for large (100k+) accounts;
+            skips anyone you’ve chatted with recently (both directions). No per-fan cap.
+          </p>
+        </div>
+        <div className="ml-auto shrink-0">
+          <EditRuleJsonButton accountId={accountId} kind="online_blast" />
+        </div>
+      </header>
+
+      {accounts.length > 1 && (
+        <Field label="Account">
+          <select className={SELECT_CLS} value={accountId ?? ""} onChange={(e) => setAccountId(e.target.value)}>
+            {accounts.map((a) => <option key={a.id} value={a.id}>{a.nickname || a.id}</option>)}
+          </select>
+        </Field>
+      )}
+
+      <OnlineBlastBody key={accountId ?? "none"} accountId={accountId} />
+    </div>
+  );
+}
+
+function OnlineBlastBody({ accountId }: { accountId: string | null }) {
   const rulesQ = useAutomationRules(accountId);
   const rule = (rulesQ.data ?? []).find((r) => r.kind === "online_blast") ?? null;
 
@@ -121,11 +154,8 @@ export default function OnlineBlastTab() {
    *  take both Save controls away from an operator three screens into an edit,
    *  with nothing on screen to explain it, until a later poll happened to
    *  succeed. `data` is undefined only before the first list arrives, which is
-   *  exactly the window that is dangerous. `isPlaceholderData` is the account-
-   *  switch case: the query keeps the PREVIOUS account's rules while the new
-   *  ones load, and saving against those would edit another account's rule. */
-  const canSave =
-    !!accountId && rulesQ.data !== undefined && !rulesQ.isPlaceholderData;
+   *  exactly the window that is dangerous. */
+  const canSave = !!accountId && rulesQ.data !== undefined;
   const saveDisabled = busy || !canSave;
   /** …and THE label, hoisted for the same reason the gate is: it is a statement
    *  about which branch save() will take, and the two controls must not answer
@@ -211,9 +241,9 @@ export default function OnlineBlastTab() {
     return {
       with_image: form.withImage,
       online_only: true,
-      exclude_replied_hours: form.excludeRepliedHours === "" ? null : Number(form.excludeRepliedHours),
-      exclude_inbound_hours: form.excludeInboundHours === "" ? null : Number(form.excludeInboundHours),
-      unsend_after_hours: form.unsendAfterHours === "" ? null : Number(form.unsendAfterHours),
+      exclude_replied_hours: form.excludeRepliedHours,
+      exclude_inbound_hours: form.excludeInboundHours,
+      unsend_after_hours: form.unsendAfterHours,
       slots,
     };
   }
@@ -271,31 +301,9 @@ export default function OnlineBlastTab() {
   const last = rule?.last_run;
 
   return (
-    <div className="space-y-5 max-w-2xl">
-      <header className="flex items-start gap-2">
-        <Radio className="size-5 text-accent" />
-        <div>
-          <h2 className="text-lg font-semibold">Online Blast</h2>
-          <p className="text-sm text-fg-dim">
-            ONE broadcast to <b>every fan online right now</b> — OnlyFans resolves the audience
-            server-side, so a single call reaches tens of thousands. Built for large (100k+) accounts;
-            skips anyone you’ve chatted with recently (both directions). No per-fan cap.
-          </p>
-        </div>
-        <div className="ml-auto shrink-0">
-          <EditRuleJsonButton accountId={accountId} kind="online_blast" />
-        </div>
-      </header>
-
-      {accounts.length > 1 && (
-        <Field label="Account">
-          <select className={SELECT_CLS} value={accountId ?? ""} onChange={(e) => setAccountId(e.target.value)}>
-            {accounts.map((a) => <option key={a.id} value={a.id}>{a.nickname || a.id}</option>)}
-          </select>
-        </Field>
-      )}
-
-      <Card className="p-4 space-y-5">
+    <>
+      <Card className="p-4">
+        <fieldset disabled={busy} className="space-y-5 min-w-0">
         <div className="space-y-2">
           <div className="flex flex-wrap gap-4">
             <label className="flex items-center gap-2 text-sm cursor-pointer">
@@ -312,12 +320,12 @@ export default function OnlineBlastTab() {
 
         <div className="grid grid-cols-2 gap-3 md:grid-cols-4 md:gap-4">
           <NumField label="Send every (min)" value={form.everyMinutes} onChange={(v) => set("everyMinutes", v)} min={5} />
-          <NumField label="Skip DMed within (hrs)" value={form.excludeRepliedHours === "" ? 0 : form.excludeRepliedHours}
-            onChange={(v) => set("excludeRepliedHours", v > 0 ? v : "")} min={0} />
-          <NumField label="Skip repliers within (hrs)" value={form.excludeInboundHours === "" ? 0 : form.excludeInboundHours}
-            onChange={(v) => set("excludeInboundHours", v > 0 ? v : "")} min={0} />
-          <NumField label="Auto-unsend after (hrs)" value={form.unsendAfterHours === "" ? 0 : form.unsendAfterHours}
-            onChange={(v) => set("unsendAfterHours", v > 0 ? v : "")} min={0} />
+          <NumField label="Skip DMed within (hrs)" value={form.excludeRepliedHours}
+            onChange={(v) => set("excludeRepliedHours", Math.max(0, v))} min={0} />
+          <NumField label="Skip repliers within (hrs)" value={form.excludeInboundHours}
+            onChange={(v) => set("excludeInboundHours", Math.max(0, v))} min={0} />
+          <NumField label="Auto-unsend after (hrs)" value={form.unsendAfterHours}
+            onChange={(v) => set("unsendAfterHours", Math.max(0, v))} min={0} />
         </div>
         <Hint>
           No per-fan cooldown here — the <b>cadence is the cooldown</b>, so run it <b>hourly</b>, not every few
@@ -433,6 +441,7 @@ export default function OnlineBlastTab() {
             {last.error_text && <span className="text-err"> · {last.error_text}</span>}
           </div>
         )}
+        </fieldset>
       </Card>
 
       <Collapsible open={helpOpen} onToggle={() => setHelpOpen((v) => !v)} title="Online Blast vs Mass Nudge (when to use which)">
@@ -499,7 +508,7 @@ export default function OnlineBlastTab() {
         error={saveErr}
         gateNote={gateNote}
       />
-    </div>
+    </>
   );
 }
 

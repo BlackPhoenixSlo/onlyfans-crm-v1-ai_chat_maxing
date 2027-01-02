@@ -21,11 +21,13 @@
  * Inflight counter exposed for the spinner.
  */
 
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
 import { relay, RelayError, type OFChatItem, type OFMedia, type OFMessage, type SendMessageBody, type VaultMedia } from "@/lib/relay";
-import { type FanId } from "@/lib/fanId";
+import { boundedMapSet } from "@/lib/boundedMap";
+import { sameUserId, type FanId } from "@/lib/fanId";
+import { identityGuard } from "@/lib/rqPersistSync";
 import { parseSendFailure, type SendFailure } from "@/lib/sendFailure";
 import { useEmployee } from "@/contexts/EmployeeContext";
 import {
@@ -58,7 +60,7 @@ interface SendOpts {
   attached?: VaultMedia[];
   /** Vault ids (subset of `attached`) sent unlocked when `price > 0`.
    *  Empty / omitted = everything locked. */
-  previews?: number[];
+  previews?: FanId[];
   /** ISO 8601 timestamp. If set + future, the message is queued via
    *  /messages/scheduled instead of /messages — no optimistic bubble. */
   scheduledAt?: string;
@@ -100,6 +102,81 @@ function vaultToOFMedia(v: VaultMedia): OFMedia {
   };
 }
 
+interface RetryStashEntry {
+  body: SendMessageBody;
+  attached: VaultMedia[];
+  replyToMessage?: OFMessage["replyToMessage"];
+  idempotencyKey: string;
+  mintedAt: number;
+}
+
+const MAX_RETRY_STASH = 200;
+/** The relay forgets a send key after 24 h (service/send_idempotency.py), then a
+ *  retry of a send that did land would reach the fan twice. */
+const RETRY_SAFE_MS = 23 * 60 * 60 * 1000;
+// Module-scoped so switching chats (which unmounts ChatSurface + useSendMessage)
+// preserves failed-send retry payloads and never resets tempId back to -1.
+let globalNextTempId = -1;
+const retryStashByKey = new Map<string, RetryStashEntry>();
+const inflightSendKeys = new Set<string>();
+
+function sendScopeKey(accountId: string, fanId: FanId, tempId: number): string {
+  return `${accountId}:${String(fanId)}:${tempId}`;
+}
+
+function mintIdempotencyKey(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `send-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+function allocateTempId(
+  qc: ReturnType<typeof useQueryClient>,
+  accountId: string,
+  fanId: FanId,
+): number {
+  const cached = qc.getQueryData<OFMessage[]>(["messages", accountId, fanId]) ?? [];
+  let minNeg = 0;
+  for (const m of cached) {
+    const id = typeof m.id === "number" ? m.id : Number(m.id);
+    if (Number.isFinite(id) && id < minNeg) minNeg = id;
+    if (m._tempId != null && m._tempId < minNeg) minNeg = m._tempId;
+  }
+  if (globalNextTempId >= minNeg) {
+    globalNextTempId = minNeg - 1;
+  }
+  return globalNextTempId--;
+}
+
+function buildOptimisticMessage(args: {
+  tempId: number;
+  body: SendMessageBody;
+  attached: VaultMedia[];
+  fromUserId: number | string;
+  fromUserName: string;
+  replyToMessage?: OFMessage["replyToMessage"];
+}): OFMessage {
+  const optimisticMedia: OFMedia[] = args.attached.map(vaultToOFMedia);
+  return {
+    id: args.tempId,
+    _tempId: args.tempId,
+    _pending: true,
+    _failed: false,
+    text: args.body.text,
+    fromUser: { id: args.fromUserId, name: args.fromUserName },
+    createdAt: new Date().toISOString(),
+    media: optimisticMedia,
+    mediaCount: optimisticMedia.length,
+    price: args.body.price ?? 0,
+    lockedText: args.body.locked_text ? true : undefined,
+    previews: args.body.previews,
+    replyToMessageId: args.body.reply_to_message_id,
+    replyToMessage: args.replyToMessage ?? null,
+    giphyId: args.body.giphy_id,
+  };
+}
+
 export function useSendMessage(opts: UseSendMessageOpts) {
   const { accountId, fanId, fromUserId, fromUserName, hookHandle } = opts;
   const { appendLocal, reconcileLocal, failLocal, dropLocal } = hookHandle;
@@ -108,23 +185,27 @@ export function useSendMessage(opts: UseSendMessageOpts) {
   const employeeId = currentEmployee?.id ?? null;
   const { patchLocal: patchRosterLocal, refreshOne: refreshRoster } = useRosterCountActions();
 
-  // Decrementing temp-id counter (negative ids never collide with OF).
-  const nextTempIdRef = useRef(-1);
-  // Stash the wire body + attached vault metadata per tempId so Retry
-  // can replay both the request and re-seed the optimistic bubble.
-  const payloadByTempIdRef = useRef<Map<number, { body: SendMessageBody; attached: VaultMedia[] }>>(new Map());
   const [inflight, setInflight] = useState(0);
 
   const doSend = useCallback(
-    async (tempId: number, body: SendMessageBody, capturedAccountId: string, capturedFanId: FanId) => {
+    async (
+      tempId: number,
+      body: SendMessageBody,
+      capturedAccountId: string,
+      capturedFanId: FanId,
+      idempotencyKey: string,
+    ) => {
+      const key = sendScopeKey(capturedAccountId, capturedFanId, tempId);
+      const sameLogin = identityGuard();
+      inflightSendKeys.add(key);
       setInflight((n) => n + 1);
       try {
         const server = await relay.post<OFMessage>(
           `/api/of/v2/chats/${capturedFanId}/messages`,
           body,
-          { accountId: capturedAccountId, employeeId },
+          { accountId: capturedAccountId, employeeId, idempotencyKey },
         );
-        reconcileLocal(tempId, server);
+        if (sameLogin()) reconcileLocal(tempId, server);
         // Record vault sends so the picker can mark "you sent this" /
         // "she bought this" next time. Pull ids straight from OF's response
         // because (a) fresh-claims didn't have a real vault id pre-send,
@@ -137,7 +218,7 @@ export function useSendMessage(opts: UseSendMessageOpts) {
         // pure server data (no `_tempId`) — at which point the label
         // disappears for the 5-min attribution staleTime window.
         qc.invalidateQueries({ queryKey: ["msg-attribution", capturedAccountId, capturedFanId] });
-        payloadByTempIdRef.current.delete(tempId);
+        retryStashByKey.delete(key);
         return true;
       } catch (err) {
         // Leave the optimistic in place but flag it failed so Retry can
@@ -154,13 +235,14 @@ export function useSendMessage(opts: UseSendMessageOpts) {
           console.warn("[send] failed", err);
           failure = { reason: (err as Error)?.message };
         }
-        failLocal(tempId, failure);
+        if (sameLogin()) failLocal(tempId, failure);
         // The optimistic roster decrement in the send path assumed this would
         // land; it didn't → reconcile the badge to OF truth (force past the 8s
         // cooldown — this only fires on the rare failure path).
         void refreshRoster(capturedAccountId, { force: true });
         return false;
       } finally {
+        inflightSendKeys.delete(key);
         setInflight((n) => n - 1);
       }
     },
@@ -186,23 +268,25 @@ export function useSendMessage(opts: UseSendMessageOpts) {
         body.tagged_users = input.taggedUsers;
       }
       if (input.giphyId) body.giphy_id = input.giphyId;
-      const tempId = nextTempIdRef.current--;
-      payloadByTempIdRef.current.set(tempId, { body, attached });
-      const optimisticMedia: OFMedia[] = attached.map(vaultToOFMedia);
-      const optimistic: OFMessage = {
-        id: tempId,
-        _tempId: tempId,
-        _pending: true,
-        text: input.text,
-        fromUser: { id: fromUserId ?? -1, name: fromUserName ?? "you" },
-        createdAt: new Date().toISOString(),
-        media: optimisticMedia,
-        mediaCount: optimisticMedia.length,
-        price: input.price ?? 0,
-        replyToMessageId: input.replyToMessageId,
-        replyToMessage: input.replyToMessage ?? null,
-        giphyId: input.giphyId,
-      };
+      const tempId = allocateTempId(qc, capturedAccountId, capturedFanId);
+      const idempotencyKey = mintIdempotencyKey();
+      const key = sendScopeKey(capturedAccountId, capturedFanId, tempId);
+      boundedMapSet(retryStashByKey, key, {
+        body,
+        attached,
+        replyToMessage: input.replyToMessage,
+        idempotencyKey,
+        mintedAt: Date.now(),
+      }, MAX_RETRY_STASH);
+      const optimistic = buildOptimisticMessage({
+        tempId,
+        body,
+        attached,
+        fromUserId: fromUserId ?? capturedAccountId,
+        fromUserName: fromUserName ?? "you",
+        replyToMessage: input.replyToMessage,
+      });
+      inflightSendKeys.add(key);
       appendLocal(optimistic);
       // Optimistically flip the chat-list row's `lastMessage.fromUser` to
       // us so the yellow "read but unanswered" dot disappears immediately.
@@ -219,7 +303,7 @@ export function useSendMessage(opts: UseSendMessageOpts) {
         fromUserId: fromUserId ?? capturedAccountId,
         fromUserName: fromUserName ?? "you",
         text: input.text,
-        mediaCount: optimisticMedia.length,
+        mediaCount: optimistic.mediaCount ?? 0,
         price: input.price ?? 0,
       });
       // Clear this conversation's roster badge (orange owe-reply, or blue if it
@@ -233,7 +317,7 @@ export function useSendMessage(opts: UseSendMessageOpts) {
           patchRosterLocal(capturedAccountId, (cur) => applyRosterDelta(cur, d));
         }
       }
-      await doSend(tempId, body, capturedAccountId, capturedFanId);
+      await doSend(tempId, body, capturedAccountId, capturedFanId, idempotencyKey);
     },
     [fromUserId, fromUserName, appendLocal, doSend, qc, patchRosterLocal],
   );
@@ -278,6 +362,9 @@ export function useSendMessage(opts: UseSendMessageOpts) {
             );
             // Surface the ghost bubble immediately (and for any other chatter
             // on next poll). Server is the source of truth from here on.
+            // Cancel first: an initial GET still in flight would otherwise land
+            // its pre-enqueue empty list as fresh (invalidate dedupes onto it).
+            await qc.cancelQueries({ queryKey: scheduledSendsKey(accountId, fanId) });
             qc.invalidateQueries({ queryKey: scheduledSendsKey(accountId, fanId) });
           } catch (err) {
             // RETHROW. A scheduled send has no optimistic bubble to turn red —
@@ -307,12 +394,20 @@ export function useSendMessage(opts: UseSendMessageOpts) {
             scheduledBody.tagged_users = input.taggedUsers;
           }
           if (input.giphyId) scheduledBody.giphy_id = input.giphyId;
-          await relay.post(
+          const res = await relay.post<{ job_id?: unknown }>(
             `/api/of/v2/chats/${fanId}/messages/scheduled`,
             scheduledBody,
             { accountId, employeeId },
           );
+          // A first calendar GET still in flight would land after this and be
+          // kept (invalidate only dedupes onto it while there's no data yet).
+          await qc.cancelQueries({ queryKey: ["scheduled", accountId] });
           qc.invalidateQueries({ queryKey: ["scheduled", accountId] });
+          // Fansly answers with our own queued job, rendered from the server-scheduled list.
+          if (res?.job_id != null) {
+            await qc.cancelQueries({ queryKey: scheduledSendsKey(accountId, fanId) });
+            qc.invalidateQueries({ queryKey: scheduledSendsKey(accountId, fanId) });
+          }
         } catch (err) {
           // Same contract as the near-term branch above: no bubble exists to
           // carry the failure, so it must reach the composer.
@@ -330,43 +425,50 @@ export function useSendMessage(opts: UseSendMessageOpts) {
   const retry = useCallback(
     async (tempId: number) => {
       if (!accountId || fanId == null) return;
-      const stash = payloadByTempIdRef.current.get(tempId);
-      if (!stash) return;
-      const { body, attached } = stash;
-      const optimisticMedia: OFMedia[] = attached.map(vaultToOFMedia);
+      const key = sendScopeKey(accountId, fanId, tempId);
+      if (inflightSendKeys.has(key)) return;
+      const stash = retryStashByKey.get(key);
+      if (!stash) {
+        failLocal(tempId, { reason: "Can't retry this one. Check the chat, then send it again." });
+        return;
+      }
+      if (Date.now() - stash.mintedAt > RETRY_SAFE_MS) {
+        failLocal(tempId, { reason: "Too old to retry safely. Check the chat, then send it again." });
+        return;
+      }
+      inflightSendKeys.add(key);
       // We DON'T drop+re-append: the bubble stays put, just stop being red.
       // appendLocal is a no-op when the id already exists, so to actually
       // flip the flags we patch via dropLocal+append.
       dropLocal(tempId);
-      hookHandle.appendLocal({
-        id: tempId,
-        _tempId: tempId,
-        _pending: true,
-        _failed: false,
-        text: body.text,
-        fromUser: { id: fromUserId ?? -1, name: fromUserName ?? "you" },
-        createdAt: new Date().toISOString(),
-        media: optimisticMedia,
-        mediaCount: optimisticMedia.length,
-        price: body.price ?? 0,
-        replyToMessageId: body.reply_to_message_id,
-      });
+      appendLocal(
+        buildOptimisticMessage({
+          tempId,
+          body: stash.body,
+          attached: stash.attached,
+          fromUserId: fromUserId ?? accountId,
+          fromUserName: fromUserName ?? "you",
+          replyToMessage: stash.replyToMessage,
+        }),
+      );
       // A successful RETRY (the first attempt failed → D4's catch restored the
       // badge) lands the send but took no send-time decrement — reconcile the
       // badge to OF truth so the answered fan's orange/blue clears without waiting
       // out the 60s poll.
-      const ok = await doSend(tempId, body, accountId, fanId);
+      const ok = await doSend(tempId, stash.body, accountId, fanId, stash.idempotencyKey);
       if (ok) void refreshRoster(accountId, { force: true });
     },
-    [accountId, fanId, fromUserId, fromUserName, hookHandle, doSend, dropLocal, refreshRoster],
+    [accountId, fanId, fromUserId, fromUserName, appendLocal, doSend, dropLocal, failLocal, refreshRoster],
   );
 
   const cancelOptimistic = useCallback(
     (tempId: number) => {
       dropLocal(tempId);
-      payloadByTempIdRef.current.delete(tempId);
+      if (accountId && fanId != null) {
+        retryStashByKey.delete(sendScopeKey(accountId, fanId, tempId));
+      }
     },
-    [dropLocal],
+    [accountId, fanId, dropLocal],
   );
 
   return { send, retry, cancelOptimistic, inflight };
@@ -466,7 +568,7 @@ function patchChatListAfterSend(
           if (
             !found &&
             (c.__accountId ?? "") === accountId &&
-            c.withUser.id === fanId
+            sameUserId(c.withUser.id, fanId)
           ) {
             found = true;
             return patchRow(c);
@@ -489,7 +591,7 @@ function patchChatListAfterSend(
         if (
           target === null &&
           (c.__accountId ?? "") === accountId &&
-          c.withUser.id === fanId
+          sameUserId(c.withUser.id, fanId)
         ) {
           target = c;
           continue;

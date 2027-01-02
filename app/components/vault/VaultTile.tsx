@@ -21,8 +21,10 @@ import {
 } from "@/components/chat/VaultPicker";
 import { vaultTileThumb } from "@/hooks/useVaultCache";
 import { type VaultMedia } from "@/lib/relay";
-import { proxyImage, proxyScrubFrame } from "@/lib/mediaUrl";
+import { buildThumbSrcSet, proxyImage, proxyScrubFrame, withThumbWidth } from "@/lib/mediaUrl";
 import { fmtDuration } from "@/lib/format";
+import { observeNear } from "@/lib/observeNear";
+import { resolveShareToken } from "@/lib/shareToken";
 
 const SCRUB_FRAMES = 12;
 const SCRUB_INTERVAL_MS = 450;
@@ -78,9 +80,17 @@ export default function VaultTile({
   const dwellRef = useRef<number | null>(null);
   const slideRef = useRef<number | null>(null);
   const hoveringRef = useRef(false);
+  const tileRef = useRef<HTMLDivElement | null>(null);
+  const [inView, setInView] = useState(false);
+
+  useEffect(() => {
+    if (tileRef.current) return observeNear(tileRef.current, 800, setInView);
+  }, []);
 
   // "" for a media with no picture (a voice note) — the placeholder renders.
-  const thumb = vaultTileThumb(m, accountId);
+  const rawThumb = vaultTileThumb(m, accountId);
+  const thumb = withThumbWidth(rawThumb, 320, { dpr: 1, fit: "cover" });
+  const thumbSrcSet = buildThumbSrcSet(rawThumb, [256, 384, 512, 768, 1024], "cover");
   const dur = fmtDuration(m.duration);
   const isVideo = m.type === "video";
   const rawVideoSrc = isVideo ? progressiveVideoSrc(m) : null;
@@ -115,11 +125,7 @@ export default function VaultTile({
     hoveringRef.current = false;
     setHovering(false);
     if (rawVideoSrc && accountId) {
-      const tok =
-        typeof window !== "undefined"
-          ? new URLSearchParams(window.location.search).get("t") ||
-            window.localStorage.getItem("chatterly:share_token")
-          : null;
+      const tok = resolveShareToken();
       const qs = new URLSearchParams();
       qs.set("u", rawVideoSrc);
       if (sessionId) qs.set("sid", sessionId);
@@ -158,6 +164,7 @@ export default function VaultTile({
 
   return (
     <div
+      ref={tileRef}
       onPointerEnter={(e) => {
         if (e.pointerType === "mouse") startHover();
       }}
@@ -171,15 +178,19 @@ export default function VaultTile({
       }`}
     >
       {thumb ? (
-        // eslint-disable-next-line @next/next/no-img-element
-        <img
-          src={thumb}
-          alt=""
-          aria-hidden
-          loading="lazy"
-          decoding="async"
-          className="absolute inset-0 w-full h-full object-cover"
-        />
+        inView ? (
+          // eslint-disable-next-line @next/next/no-img-element
+          <img
+            src={thumb}
+            srcSet={thumbSrcSet}
+            sizes="(min-width: 1024px) 20vw, (min-width: 768px) 25vw, (min-width: 640px) 33vw, 50vw"
+            alt=""
+            aria-hidden
+            loading="lazy"
+            decoding="async"
+            className="absolute inset-0 w-full h-full object-cover"
+          />
+        ) : null
       ) : (
         <div className="absolute inset-0 grid place-items-center text-[10px] text-fg-dim">{m.type}</div>
       )}

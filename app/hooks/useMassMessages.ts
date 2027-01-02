@@ -170,6 +170,7 @@ export function useCancelMassMessage() {
       // showing it as unsendable without waiting for the refetch.
       patchRowInCaches(qc, accountId, id);
       qc.invalidateQueries({ queryKey: [KEY_PREFIX, accountId] });
+      qc.invalidateQueries({ queryKey: ["scheduled", accountId] });
     },
   });
 }

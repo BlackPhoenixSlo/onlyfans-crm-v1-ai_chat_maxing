@@ -12,25 +12,22 @@
  * include them) — picking apart mass-sends is the Settings tab's job.
  */
 
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 
 import { useCancelScheduled, useScheduledMessages } from "@/hooks/useScheduledMessages";
+import { useDeferredMount } from "@/hooks/useDeferredMount";
 import { stripOFHtml } from "@/lib/ofHtml";
 import { proxyImage } from "@/lib/mediaUrl";
 import { type FanId } from "@/lib/fanId";
 
-export function ScheduledForChat({
+export const ScheduledForChat = memo(function ScheduledForChat({
   accountId, fanId,
 }: { accountId: string; fanId: FanId }) {
   // Defer the OF /schedules check slightly so it doesn't compete with the
   // chat's initial message seed/fetch for browser sockets on chat open.
   // Keep passing `[accountId]` so cached scheduled chips render immediately on
   // reopen with no 250ms blink-out; only the network fetch waits on `ready`.
-  const [ready, setReady] = useState(false);
-  useEffect(() => {
-    const t = window.setTimeout(() => setReady(true), 250);
-    return () => window.clearTimeout(t);
-  }, []);
+  const ready = useDeferredMount(250);
   const { rows, queries } = useScheduledMessages([accountId], {
     enabled: ready,
     priority: "background",
@@ -140,4 +137,4 @@ export function ScheduledForChat({
       )}
     </div>
   );
-}
+});

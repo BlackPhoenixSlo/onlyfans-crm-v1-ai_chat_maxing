@@ -40,6 +40,9 @@ const nextConfig: NextConfig = {
   // relay and skip this proxy.
   experimental: {
     proxyClientMaxBodySize: "256mb",
+    // A test fan action can take up to 210 s. The default of 30 s would show
+    // the owner an error while the answer is still being written.
+    proxyTimeout: 210_000,
     staleTimes: {
       dynamic: 60,
       static: 300,

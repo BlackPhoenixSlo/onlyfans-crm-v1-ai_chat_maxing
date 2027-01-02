@@ -86,3 +86,14 @@ export function giphyUrl(giphyId: string): string {
   if (/^https?:\/\//i.test(giphyId)) return giphyId;
   return `https://media.giphy.com/media/${giphyId}/giphy.gif`;
 }
+
+export function giphyThumbUrl(giphyId: string, cssPx = 100, dpr?: number): string {
+  if (/^https?:\/\//i.test(giphyId)) return giphyId;
+  const rawDpr =
+    dpr ?? (typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1);
+  const scale = Math.min(Math.max(rawDpr, 1), 3);
+  if (cssPx * scale <= 200) {
+    return `https://media.giphy.com/media/${giphyId}/200w.gif`;
+  }
+  return `https://media.giphy.com/media/${giphyId}/giphy.gif`;
+}

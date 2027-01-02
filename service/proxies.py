@@ -339,24 +339,6 @@ def remove(label: str) -> bool:
         return True
 
 
-def assign(label: str, session_filename: str | None) -> dict[str, Any]:
-    """Bind a proxy to a session file (LEGACY). Prefer `assign_account`.
-    Enforces 1:1 — if another proxy already owns that session, it is unassigned."""
-    with _lock:
-        data = load()
-        target = None
-        for p in data["proxies"]:
-            if p.get("label") == label:
-                target = p
-            elif session_filename and p.get("assigned_session") == session_filename:
-                p["assigned_session"] = None
-        if target is None:
-            raise KeyError(f"no proxy with label {label!r}")
-        target["assigned_session"] = session_filename
-        save(data)
-        return target
-
-
 def _sync_legacy_singular(p: dict[str, Any]) -> None:
     """Mirror `assigned_account_ids[0]` into the legacy `assigned_account_id`
     so older readers (db/import_legacy.py, any out-of-band tooling) still see

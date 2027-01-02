@@ -4,9 +4,9 @@ Outbound message attribution writer.
 When the relay's `POST /api/of/v2/chats/{chat_id}/messages` handler returns
 successfully from OF, we immediately write a `messages` row stamped with
 the human actor (from `X-Employee-Id`) or — if no header was present —
-the system "Automation" employee. The transcoder pump intentionally skips
-outbound chat_message events (event_transcoder.py:158-170), so this is
-the single source of truth for outbound persistence.
+the system "Automation" employee (NULL when a chatter session cannot be
+resolved). The transcoder pump intentionally skips outbound chat_message
+events, so send-time writes like this one own outbound persistence.
 
 Design notes:
   • Idempotent: insert-or-ignore against (account_id, fan_id, message_id)
@@ -30,7 +30,7 @@ from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from db.engine import get_session
-from db.models import Chat, Message, Transaction
+from db.models import Chat, Fan, Message, Transaction
 
 log = logging.getLogger("of-relay.attribution")
 
@@ -102,6 +102,7 @@ async def _advance_chat_preview(
     message_id: int,
     body: str,
     created_at: datetime,
+    session=None,
 ) -> None:
     """Advance the inbox `chats` preview for an OUTBOUND send.
 
@@ -155,8 +156,12 @@ async def _advance_chat_preview(
         )
     )
     try:
-        async with get_session() as s:
-            await s.execute(stmt)
+        if session is not None:
+            async with session.begin_nested():
+                await session.execute(stmt)
+        else:
+            async with get_session() as s:
+                await s.execute(stmt)
     except Exception:
         log.debug(
             "chat preview advance skipped (account=%s fan=%s msg=%s)",
@@ -168,13 +173,12 @@ async def _advance_chat_preview(
 _DEFAULT_MANUAL_YIELD_S = 60
 
 
-async def _manual_yield_seconds(account_id: str) -> int:
+async def _manual_yield_seconds(account_id: str, *, session) -> int:
     """Per-account manual-chatter stand-down in seconds (Instant reply settings).
     Default 60s; 0 disables the yield. Bad/absent config → default."""
     try:
         from db.models import AccountAiConfig
-        async with get_session() as s:
-            cfg = await s.get(AccountAiConfig, str(account_id))
+        cfg = await session.get(AccountAiConfig, str(account_id))
         if cfg and cfg.webhook_config_json:
             mins = (json.loads(cfg.webhook_config_json) or {}).get("manual_yield_minutes")
             if mins is not None:
@@ -291,6 +295,7 @@ async def _backfill_attribution(
     automation_kind: str | None,
     mass_run_id: int | None,
     funnel_step: str | None,
+    session,
 ) -> None:
     """Tag a row somebody else inserted first.
 
@@ -327,15 +332,16 @@ async def _backfill_attribution(
     if not have:
         return                      # nothing to say about this row
     try:
-        async with get_session() as s:
-            await s.execute(
-                update(Message)
-                .where(Message.account_id == str(account_id),
-                       Message.fan_id == int(fan_id),
-                       Message.message_id == int(message_id))
-                .values(**{k: func.coalesce(getattr(Message, k), v)
-                           for k, v in have.items()})
-            )
+        stmt = (
+            update(Message)
+            .where(Message.account_id == str(account_id),
+                   Message.fan_id == int(fan_id),
+                   Message.message_id == int(message_id))
+            .values(**{k: func.coalesce(getattr(Message, k), v)
+                       for k, v in have.items()})
+        )
+        async with session.begin_nested():
+            await session.execute(stmt)
         log.info("attribution backfilled onto an existing row: account=%s fan=%s "
                  "msg=%s kind=%s", account_id, fan_id, message_id, automation_kind)
     except Exception:
@@ -435,6 +441,15 @@ async def write_outbound_attribution(
     # automation-fired broadcast (Automation sentinel) correctly yields no tag.
     mass_tag = await mass_sender_tag(sent_by_employee_id) if mass_run_id is not None else ""
 
+    human_takeover = False
+    if mass_run_id is None and sent_by_employee_id is not None:
+        try:
+            from employees import get_automation_employee_id
+            human_takeover = sent_by_employee_id != await get_automation_employee_id()
+        except Exception:
+            log.debug("w7 hard-yield sentinel lookup failed", exc_info=True)
+            human_takeover = automation_kind is None  # only automations name themselves
+
     try:
         async with get_session() as s:
             stmt = sqlite_insert(Message).values(
@@ -460,26 +475,44 @@ async def write_outbound_attribution(
                 index_elements=["account_id", "fan_id", "message_id"],
             )
             res = await s.execute(stmt)
-        # Advance the inbox preview — only on a real insert, so a duplicate
-        # re-run can't re-bump the chat. Keeps the local `/admin/chats/recent`
-        # seed in step with the just-sent text instead of lagging on the fan's
-        # last inbound message. Own session/try-except (never breaks the write).
-        if (res.rowcount or 0) > 0:
-            await _advance_chat_preview(
-                account_id=str(account_id), fan_id=int(fan_id),
-                message_id=int(message_id), body=body, created_at=created_at,
-            )
-        else:
-            # Somebody inserted this row first — tag it anyway. See the docstring
-            # on _backfill_attribution: losing the tag does not just skew stats,
-            # it MUTES the engine on that fan.
-            await _backfill_attribution(
-                account_id=str(account_id), fan_id=int(fan_id),
-                message_id=int(message_id),
-                sent_by_employee_id=sent_by_employee_id,
-                automation_kind=automation_kind,
-                mass_run_id=mass_run_id, funnel_step=funnel_step,
-            )
+            inserted = (res.rowcount or 0) > 0
+            # Run preview + cooldown inside the same transaction using SAVEPOINTs
+            # so a chats/fans FK error rolls back only the nested step, not messages.
+            if inserted:
+                await _advance_chat_preview(
+                    account_id=str(account_id), fan_id=int(fan_id),
+                    message_id=int(message_id), body=body, created_at=created_at,
+                    session=s,
+                )
+                if human_takeover:
+                    try:
+                        secs = await _manual_yield_seconds(str(account_id), session=s)
+                        async with s.begin_nested():
+                            await s.execute(
+                                update(Fan)
+                                .where(
+                                    Fan.account_id == str(account_id),
+                                    Fan.fan_id == int(fan_id),
+                                    Fan.subscription_status == "expired",
+                                )
+                                .values(automation_paused_until=None, subscription_status=None)
+                            )
+                            if secs > 0:
+                                from automation_executor import start_fan_cooldown
+                                await start_fan_cooldown(
+                                    str(account_id), int(fan_id), cooldown_s=secs, session=s,
+                                )
+                    except Exception:
+                        log.debug("w7 hard-yield cooldown skipped", exc_info=True)
+            else:
+                await _backfill_attribution(
+                    account_id=str(account_id), fan_id=int(fan_id),
+                    message_id=int(message_id),
+                    sent_by_employee_id=sent_by_employee_id,
+                    automation_kind=automation_kind,
+                    mass_run_id=mass_run_id, funnel_step=funnel_step,
+                    session=s,
+                )
         log.info(
             "attribution: account=%s fan=%s msg=%s emp=%s mass_run=%s",
             account_id, fan_id, message_id, sent_by_employee_id, mass_run_id,
@@ -487,40 +520,13 @@ async def write_outbound_attribution(
         # Emit ONLY when a row was actually inserted — on_conflict_do_nothing
         # makes a re-run/duplicate a no-op, and re-broadcasting it would re-bump
         # an already-shown chat to the top of the inbox for nothing.
-        if emit_live and (res.rowcount or 0) > 0:
+        if emit_live and inserted:
             from events import publish_db_message  # local import avoids a cycle
             await publish_db_message(
                 account_id=str(account_id), fan_id=int(fan_id),
                 message_id=int(message_id), body=body, created_at=created_at,
                 price_cents=int(price_cents),
             )
-
-        # W7 HARD YIELD — manual chatter always wins. A HUMAN sending a 1:1 chat
-        # message rests the fan so no automation (any tier) fires on a fan a
-        # human is handling. Reuses W3's per-fan cooldown. Scope is deliberate:
-        #   • mass_run_id is None  → only genuine 1:1 sends; a manual BROADCAST
-        #     attributes the triggering human per-recipient with mass_run_id SET,
-        #     and we must NOT cooldown the whole audience (they should reply).
-        #   • sent_by_employee_id != Automation sentinel → excludes automation
-        #     sends (they resolve to the sentinel above and set their OWN
-        #     cooldown post-send); NULL (degraded chatter resolution) excluded.
-        # Own try/except so a sentinel-lookup hiccup never breaks the (already
-        # committed) send. Late imports avoid the attribution↔executor cycle.
-        if (res.rowcount or 0) > 0 and mass_run_id is None and sent_by_employee_id is not None:
-            try:
-                from employees import get_automation_employee_id
-                auto_id = await get_automation_employee_id()
-                if sent_by_employee_id != auto_id:
-                    # Stand-down duration is per-account (Instant reply settings,
-                    # webhook_config_json.manual_yield_minutes); default 1 min. 0
-                    # disables the manual yield for that account.
-                    secs = await _manual_yield_seconds(str(account_id))
-                    if secs > 0:
-                        from automation_executor import start_fan_cooldown
-                        await start_fan_cooldown(
-                            str(account_id), int(fan_id), cooldown_s=secs)
-            except Exception:
-                log.debug("w7 hard-yield cooldown skipped", exc_info=True)
     except Exception:
         log.exception(
             "attribution write failed (account=%s fan=%s msg=%s)",
@@ -692,6 +698,7 @@ async def record_broadcast_mass_run(
     body: str | None = None,
     sent_at: datetime | None = None,
     recipients: Iterable[int] | None = None,
+    audience_filter: dict | str | None = None,
 ) -> int | None:
     """Insert a `mass_runs` row that exists purely to ATTRIBUTE a broadcast to
     its automation in the Mass Messages tab.
@@ -716,6 +723,12 @@ async def record_broadcast_mass_run(
     """
     if queue_id is None:
         return None
+    if isinstance(audience_filter, dict):
+        af_json = json.dumps(audience_filter)
+    elif isinstance(audience_filter, str) and audience_filter.strip():
+        af_json = audience_filter
+    else:
+        af_json = "{}"
     try:
         from db.models import MassRun  # local import: avoids a models import cycle
         employee_id: int | None = None
@@ -729,6 +742,7 @@ async def record_broadcast_mass_run(
                 account_id=str(account_id),
                 started_by_employee_id=employee_id,
                 automation_kind=automation_kind,
+                audience_filter=af_json,
                 queue_id=int(queue_id),
                 recipient_count=int(recipient_count),
                 status="ok",
@@ -752,6 +766,32 @@ async def record_broadcast_mass_run(
             account_id, queue_id, automation_kind,
         )
         return None
+
+
+async def close_failed_mass_run(
+    account_id: str, mass_run_id: int | None, exc: BaseException | None = None,
+) -> None:
+    """Mark a `running` run `error` when nothing went out: OF refused it (no `exc`), or
+    `exc` proves it. After an unclear send (timeout, 5xx) it stays `running`: OF may
+    still be reading its lists, so it holds them (of_list_ownership ends that after a
+    day). Never raises."""
+    import automation_executor as ax  # local import: avoids a cycle
+    if mass_run_id is None or (exc is not None and ax.may_have_sent(exc)):
+        return
+    try:
+        from db.models import MassRun  # local import: avoids a models import cycle
+        async with get_session() as s:
+            await s.execute(
+                update(MassRun)
+                .where(
+                    MassRun.id == int(mass_run_id),
+                    MassRun.account_id == str(account_id),
+                    MassRun.status == "running",
+                )
+                .values(status="error")
+            )
+    except Exception:
+        log.warning("failed to mark mass_run=%s error", mass_run_id, exc_info=True)
 
 
 async def adopt_thread_placeholders(s, *, account_id: str, fan_id: int) -> int:

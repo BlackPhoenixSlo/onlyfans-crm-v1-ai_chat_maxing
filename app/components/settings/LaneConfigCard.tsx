@@ -28,6 +28,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Card } from "@/components/ui/primitives";
 import { cn } from "@/lib/utils";
 import { relay } from "@/lib/relay";
+import { identityGuard } from "@/lib/rqPersistSync";
 
 interface Knob {
   name: string;
@@ -135,7 +136,8 @@ export default function LaneConfigCard() {
   const save = useMutation({
     mutationFn: (values: Record<string, number | null>) =>
       relay.post<LaneConfigResp>("/admin/lane-config", { values }),
-    onSuccess: (data) => {
+    onMutate: identityGuard,
+    onSuccess: (data, _values, sameLogin) => {
       setErr(null);
       // Server state wins after a save — a clamped value (background below
       // total) would otherwise keep showing the number that was typed rather
@@ -143,7 +145,7 @@ export default function LaneConfigCard() {
       // `q.data`: a refetch must never wipe what someone is halfway through
       // typing, and an effect keyed on the query would do exactly that.
       setDraft({});
-      qc.setQueryData(["admin", "lane-config"], data);
+      if (sameLogin()) qc.setQueryData(["admin", "lane-config"], data);
       // The lanes table shows live caps; they have not moved, but the tab's
       // copy keys off this query too.
       qc.invalidateQueries({ queryKey: ["admin", "lanes"] });

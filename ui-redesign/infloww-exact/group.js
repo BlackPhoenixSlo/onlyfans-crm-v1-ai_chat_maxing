@@ -103,10 +103,17 @@ Fastt.ready(async function(){
     if(locked) chips += '<span title="PPV ' + Fastt.fmtMoney(price) + '">🔒 ' + Fastt.fmtMoney(price) + '</span>';
     if(m.isTip) chips += '<span>💸 ' + Fastt.fmtMoney(Number(m.tipAmount) || 0) + '</span>';
     if(mediaCount > 0) chips += '<span title="' + mediaCount + ' media attached">📎 ' + mediaCount + '</span>';
-    return '<div class="gb ' + (out ? 'out' : 'in') + '">' +
+    return '<div class="gb ' + (out ? 'out' : 'in') + '"' + (m.id ? ' data-mid="' + esc(m.id) + '"' : '') + '>' +
       (text ? esc(text) : (chips ? '' : '<span style="opacity:.6">(media)</span>')) +
       (chips ? '<div class="chips">' + chips + '</div>' : '') +
       '<span class="btime">' + esc(t) + '</span></div>';
+  }
+
+  function appendMsg(bodyEl, m, aid){
+    if(m.id && bodyEl.querySelector('[data-mid="' + m.id + '"]')) return;
+    if(bodyEl.querySelector('.pane-state')) bodyEl.innerHTML = '';
+    bodyEl.insertAdjacentHTML('beforeend', gMsgHtml(m, aid));
+    bodyEl.scrollTop = bodyEl.scrollHeight;
   }
 
   // ── a single pane element (self-loading) ────────────────────
@@ -264,12 +271,9 @@ Fastt.ready(async function(){
         if(gifId) body.giphy_id = gifId;
         var r = await apost('/api/of/v2/chats/' + fanId + '/messages', body, aid);
         if(r && !r.fromUser) r.fromUser = {id: Number(aid)};
-        var state = bodyEl.querySelector('.pane-state');
-        if(state) bodyEl.innerHTML = '';
-        bodyEl.insertAdjacentHTML('beforeend', gMsgHtml(r || {
+        appendMsg(bodyEl, r || {
           text: text, createdAt: new Date().toISOString(), fromUser: {id: Number(aid)},
-          mediaCount: mids.length}, aid));
-        bodyEl.scrollTop = bodyEl.scrollHeight;
+          mediaCount: mids.length}, aid);
         taEl.value = ''; attach = {}; gifId = null; renderAtt();
         Fastt.saved('Sent ✓');
       }catch(e){ Fastt.oops(e); }
@@ -703,10 +707,7 @@ Fastt.ready(async function(){
     var el = paneFor(String(aid), String(fanId));
     if(!el) return;
     var bodyEl = el.querySelector('.pane-body');
-    var state = bodyEl.querySelector('.pane-state');
-    if(state) bodyEl.innerHTML = '';
-    bodyEl.insertAdjacentHTML('beforeend', gMsgHtml(msg, aid));
-    bodyEl.scrollTop = bodyEl.scrollHeight;
+    appendMsg(bodyEl, msg, aid);
     // keep only the last ~20 rendered so long-lived panes stay light
     var kids = bodyEl.querySelectorAll('.gb');
     if(kids.length > 20){ for(var i = 0; i < kids.length - 20; i++) kids[i].remove(); }

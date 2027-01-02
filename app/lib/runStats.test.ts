@@ -438,4 +438,14 @@ describe("runStatsChunks — a backfill preview that is standing still", () => {
       "12 eligible in the backfill pool — a dry run re-checks this same head each tick");
     expect(e?.tone).toBe("warn");
   });
+
+  it("surfaces smart_list_refused as an err chunk ahead of zero counters", () => {
+    const chunks = runStatsChunks({
+      action: "like_messages",
+      candidates: 0,
+      liked: 0,
+      smart_list_refused: "smart list not found",
+    });
+    expect(chunks[0]).toEqual({ text: "Smart List refused (smart list not found)", tone: "err" });
+  });
 });

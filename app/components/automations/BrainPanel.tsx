@@ -43,6 +43,7 @@ import { type VaultMedia } from "@/lib/relay";
 import { proxyImage } from "@/lib/mediaUrl";
 import AudienceSection from "@/components/automations/AudienceSection";
 import FanProfilesSection from "@/components/automations/FanProfilesSection";
+import { RulesGateNote } from "@/components/automations/RulesGateNote";
 import {
   clockColumns, clockOptions, localTimeAtOffset, localTimeIn, storedClock, utcLabel, zoneOffsetNow,
 } from "@/lib/creatorClock";
@@ -325,6 +326,7 @@ const PURPOSE_LABEL: Record<string, string> = {
   followup: "Follow-ups",
   reply_mass_funnel: "Mass-funnel replies",
   help_assistant: "Help chatbot",
+  script_writer: "Script reply writer",
 };
 
 // A brain is "blank" (never filled in) when it has no voice at all — so we seed
@@ -423,6 +425,7 @@ export default function BrainPanel() {
   // ── Welcome AUTOMATION (the send_welcome rule), surfaced here in the Brain
   // now that its settings live here too. Find-or-create one rule per account. ──
   const rulesQ = useAutomationRules(accountId);
+  const rulesReady = rulesQ.data !== undefined;
   const welcomeRule =
     rulesQ.data?.find((r) => r.kind === "send_welcome") ?? null;
   // Separate mutation instances per section so each Save button's pending
@@ -568,7 +571,7 @@ export default function BrainPanel() {
       setWelcomeGifId("");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [welcomeRule?.id, welcomeRule?.is_enabled, welcomeRule?.every_seconds,
+  }, [accountId, welcomeRule?.id, welcomeRule?.is_enabled, welcomeRule?.every_seconds,
       JSON.stringify(welcomeRule?.payload)]);
   // Seed the step-delay hours + enable/cadence/with_image from the rule (defaults
   // when no rule exists yet). Keyed on rule identity so a poll won't stomp edits.
@@ -593,7 +596,7 @@ export default function BrainPanel() {
       setFollowupWithImage(true);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [followupRule?.id, followupRule?.is_enabled, followupRule?.every_seconds, JSON.stringify(followupRule?.payload)]);
+  }, [accountId, followupRule?.id, followupRule?.is_enabled, followupRule?.every_seconds, JSON.stringify(followupRule?.payload)]);
   // THE SELECTED LANE. The dropdown is form state until Save, so the stored
   // column still holds the old lane while the operator is looking at the new one.
   // Before the form exists there is no selection yet and the stored column IS the
@@ -708,12 +711,15 @@ export default function BrainPanel() {
 
   async function save() {
     if (!form) return;
+    const savedFor = accountId;
     setMsg(null);
     try {
       const res = await saveM.mutateAsync(form);
+      if (accountRef.current !== savedFor) return;
       setForm(res.config); // reflect server-side normalisation
       setMsg("Saved.");
     } catch (e) {
+      if (accountRef.current !== savedFor) return;
       setMsg((e as Error)?.message || "Save failed");
     }
   }
@@ -724,7 +730,7 @@ export default function BrainPanel() {
   // shape here; richer knobs stay in the rules UI. The payload is MERGED over the
   // rule's existing one so saving from here can't drop a knob set over there.
   async function saveWelcome() {
-    if (!accountId) return;
+    if (!accountId || !rulesReady) return;
     // ⚠️ MONEY, and the only spend this panel can arm. Following back a new
     // subscriber who is themself a PRICED creator buys their subscription, and
     // with the price-check unticked nothing reads the price first — so the
@@ -741,6 +747,7 @@ export default function BrainPanel() {
       + "followed back WITHOUT reading their price first, so any of them who is "
       + "a paid creator CHARGES THIS ACCOUNT their subscription price. Save anyway?",
     )) return;
+    const savedFor = accountId;
     setWelcomeMsg(null);
     const every_seconds = Math.max(60, Math.round(welcomeMinutes * 60));
     try {
@@ -785,8 +792,10 @@ export default function BrainPanel() {
                      gif_id: welcomeGifId },
         });
       }
+      if (accountRef.current !== savedFor) return;
       setWelcomeMsg("Saved.");
     } catch (e) {
+      if (accountRef.current !== savedFor) return;
       setWelcomeMsg((e as Error)?.message || "Save failed");
     }
   }
@@ -997,7 +1006,8 @@ export default function BrainPanel() {
   // Find-or-create the account's send_followup rule, writing the 3 step-delay
   // hours onto its payload.step_hours (merged over any existing payload knobs).
   async function saveFollowup() {
-    if (!accountId) return;
+    if (!accountId || !rulesReady) return;
+    const savedFor = accountId;
     setFollowupMsg(null);
     const step_hours = stepHours.map((h) => Math.max(1, Math.round(h)));
     const every_seconds = Math.max(60, Math.round(followupMinutes * 60));
@@ -1019,8 +1029,10 @@ export default function BrainPanel() {
           is_enabled: followupEnabled,
         });
       }
+      if (accountRef.current !== savedFor) return;
       setFollowupMsg("Saved.");
     } catch (e) {
+      if (accountRef.current !== savedFor) return;
       setFollowupMsg((e as Error)?.message || "Save failed");
     }
   }
@@ -1500,11 +1512,12 @@ export default function BrainPanel() {
                 size="sm"
                 variant="primary"
                 onClick={saveWelcome}
-                disabled={welcomeSaving || !accountId}
+                disabled={welcomeSaving || !accountId || !rulesReady}
               >
                 {welcomeSaving ? "Saving…" : welcomeRule ? "Save welcome" : "Enable welcome"}
               </Button>
             </div>
+            <RulesGateNote rulesQ={rulesQ} />
             <p className="text-[11px] text-fg-dim">
               Auto-message every new subscriber, using the persona, welcome rules &amp;
               time-of-day lines/images above.
@@ -1934,11 +1947,12 @@ export default function BrainPanel() {
                 size="sm"
                 variant="primary"
                 onClick={saveFollowup}
-                disabled={followupSaving || !accountId}
+                disabled={followupSaving || !accountId || !rulesReady}
               >
                 {followupSaving ? "Saving…" : "Save follow-ups"}
               </Button>
             </div>
+            <RulesGateNote rulesQ={rulesQ} />
             <p className="text-[11px] text-fg-dim">
               How long a fan stays quiet before each re-engagement nudge. Up to three,
               each escalating in warmth. Enable + cadence are owned here — turn it on

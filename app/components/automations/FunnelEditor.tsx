@@ -24,6 +24,7 @@ import { Badge, Button, Card, Input } from "@/components/ui/primitives";
 import { cn } from "@/lib/utils";
 import { FunnelLaunchPanel } from "@/components/automations/FunnelLaunchPanel";
 import { FunnelMediaPane } from "@/components/automations/FunnelMediaPane";
+import { RulesGateNote } from "@/components/automations/RulesGateNote";
 import {
   useCreateFunnel,
   useDeleteFunnel,
@@ -707,7 +708,7 @@ export function MassFunnelsTab({ accountId }: { accountId: string | null }) {
 
   /** Flip the per-account reply-walker on/off (create the rule on first enable). */
   async function setWalker(enabled: boolean) {
-    if (!accountId) return;
+    if (!accountId || rulesQ.data === undefined) return;
     setWalkerErr(null);
     try {
       if (walker) {
@@ -788,11 +789,12 @@ export function MassFunnelsTab({ accountId }: { accountId: string | null }) {
                 {walkerBusy ? "…" : "Disable"}
               </Button>
             ) : (
-              <Button size="sm" variant="primary" onClick={() => setWalker(true)} disabled={walkerBusy}>
+              <Button size="sm" variant="primary" onClick={() => setWalker(true)} disabled={walkerBusy || rulesQ.data === undefined}>
                 {walkerBusy ? "Enabling…" : "Enable (every 2 min)"}
               </Button>
             )}
           </span>
+          <RulesGateNote rulesQ={rulesQ} />
           {walkerErr && <div className="w-full text-[11px] text-err">{walkerErr}</div>}
         </div>
       )}
@@ -877,13 +879,14 @@ export function MassFunnelsTab({ accountId }: { accountId: string | null }) {
                           size="sm"
                           variant="primary"
                           onClick={() => setWalker(true)}
-                          disabled={walkerBusy}
+                          disabled={walkerBusy || rulesQ.data === undefined}
                         >
                           {walkerBusy ? "Enabling…" : "Enable reply-walking"}
                         </Button>
                       </div>
                     )}
                     <FunnelLaunchPanel
+                      key={accountId ?? ""}
                       funnel={f}
                       accountId={accountId}
                       onClose={() => setLaunching(null)}

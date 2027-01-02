@@ -11,6 +11,7 @@
  */
 "use client";
 
+import { memo } from "react";
 import { useAiStatus, type AiState, type AiStatus } from "@/hooks/useAiStatus";
 import { cn } from "@/lib/utils";
 import type { FanId } from "@/lib/fanId";
@@ -49,7 +50,7 @@ const GATE_WHY: Record<string, string> = {
   hard_stop:
     "He threatened a chargeback or told the account to stop. Only an operator clearing skip_list brings him back.",
   offers_paused:
-    "He disputed a charge or said stop. No offers for 12 hours — but if HE asks for content, it's honoured.",
+    "He disputed a charge, asked for a refund or threatened to report the account. No offers for 12 hours — but if HE asks for content, it's honoured.",
   no_inbound: "He hasn't said anything yet.",
   rung_gap: "The last ask was seconds ago. No second price stacks on top of it.",
   near_bedtime:
@@ -252,7 +253,7 @@ function teaserChip(t: NonNullable<AiStatus["teaser"]>): Chip | null {
   };
 }
 
-export default function AiStatusStrip({ accountId, fanId }: Props) {
+const AiStatusStrip = memo(function AiStatusStrip({ accountId, fanId }: Props) {
   const { data, isLoading, error } = useAiStatus(accountId, fanId);
 
   // Never fail SILENTLY. Returning null on error is how a broken strip becomes
@@ -273,13 +274,18 @@ export default function AiStatusStrip({ accountId, fanId }: Props) {
   const daily = data.cadence.daily ? dailyChip(data.cadence.daily) : null;
   const teaser = data.teaser ? teaserChip(data.teaser) : null;
   const engineName =
-    data.engine === "ai_upseller" ? "AI Upseller"
+    data.engine === "script_chatter" ? "Script Chatter"
+    : data.engine === "ai_upseller" ? "AI Upseller"
     : data.engine === "ai_chatter" ? "AI Chatter"
     : "AI off";
+  const engineIcon =
+    data.engine === "none" ? "⭘"
+    : data.engine === "script_chatter" ? "📜"
+    : "🤖";
 
   return (
     <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] leading-tight">
-      <span className="text-fg-dim">{data.engine === "none" ? "⭘" : "🤖"} {engineName}</span>
+      <span className="text-fg-dim">{engineIcon} {engineName}</span>
 
       <span className={cn("font-medium", TONE[data.state])} title={data.detail ?? undefined}>
         {DOT[data.state]} {data.label}
@@ -417,4 +423,6 @@ export default function AiStatusStrip({ accountId, fanId }: Props) {
       </div>
     </div>
   );
-}
+});
+
+export default AiStatusStrip;

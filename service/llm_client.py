@@ -51,12 +51,12 @@ import logging
 import os
 import re
 import time
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 
 import httpx
-from sqlalchemy import select, update as sa_update
+from sqlalchemy import literal_column, select, update as sa_update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 import chat_text
@@ -627,8 +627,8 @@ async def _reserve(day: str, account_id: str | None, reserve_cents: int, cap_cen
     This is the whole point: concurrent workers can't each pass an independent
     read.
 
-    Returns the new running cost_cents on success. Raises LLMCapExceeded if the
-    reservation didn't fit. SQLite serializes writers, so the increment + check
+    Returns the rowid of the bumped row for `_adjust_daily`. Raises LLMCapExceeded
+    if the reservation didn't fit. SQLite serializes writers, so the increment + check
     are race-free even under the worker fan-out.
     """
     stmt = (
@@ -651,13 +651,14 @@ async def _reserve(day: str, account_id: str | None, reserve_cents: int, cap_cen
             },
             where=(GrokDailyCost.cost_cents + reserve_cents <= cap_cents),
         )
-        .returning(GrokDailyCost.cost_cents)
+        .returning(GrokDailyCost.cost_cents, literal_column("rowid"))
     )
     # Raised only after the session commits: get_session rolls back on an
     # exception, which would undo the is_capped write.
     capped: LLMCapExceeded | None = None
     async with get_session() as s:
-        total = (await s.execute(stmt)).scalar_one_or_none()
+        got = (await s.execute(stmt)).first()
+        total, rowid = got if got is not None else (None, None)
 
         if total is None:
             # DO UPDATE skipped (cap breach on an existing row). Flag it (05 §7
@@ -685,14 +686,12 @@ async def _reserve(day: str, account_id: str | None, reserve_cents: int, cap_cen
         elif total > cap_cents:
             # Only reachable on the fresh-INSERT path (the DO UPDATE WHERE can
             # never return an over-cap total): a single call's reserve alone
-            # exceeds the cap. Back out the row we just inserted and report.
+            # exceeds the cap. Back out the row we just inserted and report. By
+            # rowid: house (NULL account) rows never conflict, so one key can
+            # match many rows.
             await s.execute(
                 sa_update(GrokDailyCost)
-                .where(
-                    GrokDailyCost.day == day,
-                    GrokDailyCost.account_id == account_id,
-                    GrokDailyCost.provider == lane,
-                )
+                .where(literal_column("rowid") == rowid)
                 .values(
                     cost_cents=GrokDailyCost.cost_cents - reserve_cents,
                     call_count=GrokDailyCost.call_count - count,
@@ -704,7 +703,7 @@ async def _reserve(day: str, account_id: str | None, reserve_cents: int, cap_cen
 
     if capped is not None:
         raise capped
-    return total
+    return rowid
 
 
 async def _reserve_mc(day: str, account_id: str | None, reserve_mc: int, now: datetime, lane: str,
@@ -713,18 +712,20 @@ async def _reserve_mc(day: str, account_id: str | None, reserve_mc: int, now: da
     return await _reserve(day, account_id, int(reserve_mc), cap_mc, now, lane, count=count)
 
 
-async def _adjust_daily(day: str, account_id: str | None, cost_delta: int,
+async def _adjust_daily(rowid: int, day: str, account_id: str | None, cost_delta: int,
                         count_delta: int, now: datetime, lane: str) -> None:
     """Reconcile the rollup after the call: apply the (actual - reserved) cost
     delta on success, or release the whole reservation on failure. No-op when
     both deltas are zero (the common case while seed prices are 0). Scoped to the
-    (day, account_id, lane) row the matching _reserve created."""
+    row the matching _reserve returned: the day holds several house (NULL account)
+    rows under one key."""
     if cost_delta == 0 and count_delta == 0:
         return
     async with get_session() as s:
         await s.execute(
             sa_update(GrokDailyCost)
             .where(
+                literal_column("rowid") == rowid,
                 GrokDailyCost.day == day,
                 GrokDailyCost.account_id == account_id,
                 GrokDailyCost.provider == lane,
@@ -873,14 +874,28 @@ async def _finalize_call(call_id: int | None, **values: Any) -> None:
         log.exception("llm_client: failed to finalize grok_calls id=%s", call_id)
 
 
+class _Settle(NamedTuple):
+    row: dict
+    cost_delta: int
+    call_delta: int
+
+
+async def _settle(call_id: int | None, settle: _Settle, rowid: int,
+                  day: str, account_id: str | None, now: datetime, lane: str) -> None:
+    await _finalize_call(call_id, **settle.row)
+    await _adjust_daily(rowid, day, account_id, settle.cost_delta, settle.call_delta, now, lane)
+
+
 @dataclass(frozen=True)
 class ExternalHold:
     day: str
     account_id: str | None
     lane: str
-    reserve_mc: int
     now: datetime
     call_id: int | None
+    # daily-cost rowid -> millicents reserved on it. The call is counted and priced on
+    # the first; house (NULL account) top-ups each land on a row of their own.
+    reserved: dict[int, int]
 
     async def done(
         self,
@@ -903,14 +918,11 @@ class ExternalHold:
             tokens_out=tokens_out,
             cost_cents=actual_mc,
         )
-        if not ok and actual_mc == 0:
-            await _adjust_daily(
-                self.day, self.account_id, -self.reserve_mc, -1, self.now, self.lane
-            )
-        else:
-            await _adjust_daily(
-                self.day, self.account_id, actual_mc - self.reserve_mc, 0, self.now, self.lane
-            )
+        calls = -1 if not ok and actual_mc == 0 else 0
+        for rowid, reserved_mc in self.reserved.items():
+            await _adjust_daily(rowid, self.day, self.account_id, actual_mc - reserved_mc, calls,
+                                self.now, self.lane)
+            actual_mc = calls = 0
 
 
 class ExternalMeter:
@@ -927,8 +939,17 @@ class ExternalMeter:
     async def admit(self, reserve_mc: int) -> None:
         """Reserve one more dispatch on this hold before sending it; raises LLMCapExceeded if it won't fit."""
         h = self.hold
-        await _reserve_mc(h.day, h.account_id, reserve_mc, h.now, h.lane, count=0)
-        self.hold = replace(h, reserve_mc=h.reserve_mc + int(reserve_mc))
+
+        async def _reserve_and_note() -> None:
+            rowid = await _reserve_mc(h.day, h.account_id, reserve_mc, h.now, h.lane, count=0)
+            h.reserved[rowid] = h.reserved.get(rowid, 0) + int(reserve_mc)
+
+        task = asyncio.create_task(_reserve_and_note())
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await asyncio.wait({task})  # noted before __aexit__ settles, or the row stays reserved
+            raise
 
     async def __aenter__(self) -> "ExternalMeter":
         self._t0 = time.monotonic()
@@ -957,7 +978,7 @@ async def reserve_external(
     now = datetime.utcnow()
     day = now.strftime("%Y-%m-%d")
     lane = spend_lane(purpose)
-    await _reserve_mc(day, account_id, reserve_mc, now, lane)
+    rowid = await _reserve_mc(day, account_id, reserve_mc, now, lane)
     try:
         call_id = await _insert_pending_call(
             purpose=purpose,
@@ -971,15 +992,15 @@ async def reserve_external(
             now=now,
         )
     except BaseException:
-        await asyncio.shield(_adjust_daily(day, account_id, -int(reserve_mc), -1, now, lane))
+        await asyncio.shield(_adjust_daily(rowid, day, account_id, -int(reserve_mc), -1, now, lane))
         raise
     return ExternalHold(
         day=day,
         account_id=account_id,
         lane=lane,
-        reserve_mc=int(reserve_mc),
         now=now,
         call_id=call_id,
+        reserved={rowid: int(reserve_mc)},
     )
 
 
@@ -1029,10 +1050,8 @@ async def _chat_once(
     day = now.strftime("%Y-%m-%d")
     lane = spend_lane(purpose)
 
-    # ── 2. Atomic pre-flight cap reservation (in millicents) ────────────
     est_in = _estimate_input_tokens(messages)
     reserve_mc = _cost_millicents(model, est_in, _ASSUMED_OUTPUT_TOKENS)
-    await _reserve_mc(day, account_id, reserve_mc, now, lane)  # raises LLMCapExceeded
 
     # ── Build the OpenAI-compatible body ────────────────────────────────
     body: dict[str, Any] = {
@@ -1053,125 +1072,153 @@ async def _chat_once(
         body["reasoning_effort"] = effort
     eff_temp = float(body.get("temperature", temperature))
 
-    # ── 3. Pending audit row ────────────────────────────────────────────
-    call_id = await _insert_pending_call(
-        purpose=purpose, provider=prov.name, account_id=account_id, fan_id=fan_id,
-        model=model, endpoint=endpoint, temperature=eff_temp,
-        request_body=body, now=now,
-    )
+    # Every exit (done, error, cancelled by a caller's wait_for, a crash) settles
+    # the audit row and the reservation exactly once, in the `finally`, shielded
+    # so a cancel landing mid-settle cannot leave the row pending or the cap held.
+    # The two writes before the call are one shielded future the settle waits for:
+    # a cancel landing just after one commits still sees what it wrote.
+    call_id, settle, data, cost_rowid, gone = None, None, None, None, False
 
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-    }
+    async def _open() -> None:
+        nonlocal call_id, cost_rowid
+        cost_rowid = await _reserve_mc(day, account_id, reserve_mc, now, lane)  # raises LLMCapExceeded
+        if gone:
+            return  # the caller left before the call: release, with nothing to audit
+        call_id = await _insert_pending_call(
+            purpose=purpose, provider=prov.name, account_id=account_id, fan_id=fan_id,
+            model=model, endpoint=endpoint, temperature=eff_temp,
+            request_body=body, now=now,
+        )
 
-    # ── 4. Fire (retry transient faults; see _LLM_MAX_ATTEMPTS) ─────────
-    # The reservation + audit row above are made ONCE. Only the network round
-    # trip repeats; a permanent failure finalizes and releases exactly once,
-    # below, when the attempts run out.
-    max_attempts = mdl.max_attempts or _LLM_MAX_ATTEMPTS
-    timeout_s = mdl.timeout_s or _REQUEST_TIMEOUT_S
-    data = None
-    for attempt in range(max_attempts):
-        last = attempt + 1 >= max_attempts
-        t0 = time.monotonic()
-        resp = None
-        try:
-            async with httpx.AsyncClient(timeout=timeout_s) as client:
-                resp = await client.post(url, headers=headers, json=body)
-            latency_ms = int(round((time.monotonic() - t0) * 1000))
-            resp.raise_for_status()
-            data = resp.json()
-            break
-        except httpx.HTTPStatusError as e:
-            latency_ms = int(round((time.monotonic() - t0) * 1000))
-            # e.response.text is the provider's error body (not our prompt) → safe to keep.
-            snippet = (e.response.text or "")[:500]
-            msg = f"{prov.name} HTTP {e.response.status_code}: {snippet}"
-            if e.response.status_code in _RETRYABLE_STATUS and not last:
-                log.warning("llm_client: %s HTTP %s — retry %d/%d model=%s purpose=%s",
-                            prov.name, e.response.status_code, attempt + 1,
-                            max_attempts, model, purpose)
-                await asyncio.sleep(_LLM_RETRY_BACKOFF_S * (attempt + 1))
-                continue
-            # On an error row, upgrade the receipt to carry the image-redacted
-            # body: `error_text` is the PROVIDER's sentence, not ours, so this
-            # is the only at-rest record of what we actually sent.
-            await _finalize_call(call_id, status="error", error_text=msg[:2000],
-                                 latency_ms=latency_ms,
-                                 prompt_json=_redacted_json(body))
-            await _adjust_daily(day, account_id, -reserve_mc, -1, now, lane)  # release reservation
-            log.warning("llm_client: %s call failed model=%s purpose=%s status=%s latency=%dms",
-                        prov.name, model, purpose, e.response.status_code, latency_ms)
-            raise LLMHTTPError(msg, status=e.response.status_code) from e
-        except (httpx.RequestError, ValueError) as e:
-            # httpx.RequestError = timeout / connection / transport, all transient.
-            # ValueError = resp.json() on a non-JSON body; a re-fire may get a clean one.
-            latency_ms = int(round((time.monotonic() - t0) * 1000))
-            msg = f"{prov.name} request error: {type(e).__name__}: {e}"
-            if isinstance(e, ValueError) and resp is None:
-                # Raised building the request, not by a body: local, not transient.
-                await _finalize_call(call_id, status="error", error_text=msg[:2000],
-                                     latency_ms=latency_ms,
-                                     prompt_json=_redacted_json(body))
-                await _adjust_daily(day, account_id, -reserve_mc, -1, now, lane)
-                raise LLMConfigError(msg) from e
-            if not last:
-                log.warning("llm_client: %s %s — retry %d/%d model=%s purpose=%s latency=%dms",
-                            prov.name, type(e).__name__, attempt + 1,
-                            max_attempts, model, purpose, latency_ms)
-                await asyncio.sleep(_LLM_RETRY_BACKOFF_S * (attempt + 1))
-                continue
-            await _finalize_call(call_id, status="error", error_text=msg[:2000],
-                                 latency_ms=latency_ms,
-                                 prompt_json=_redacted_json(body))
-            await _adjust_daily(day, account_id, -reserve_mc, -1, now, lane)
-            log.warning("llm_client: %s call errored model=%s purpose=%s latency=%dms (%s)",
-                        prov.name, model, purpose, latency_ms, type(e).__name__)
-            raise LLMHTTPError(msg) from e
+    async def _close() -> None:
+        await asyncio.gather(opened, return_exceptions=True)
+        if cost_rowid is not None:
+            await _settle(call_id, settle, cost_rowid, day, account_id, now, lane)
 
-    # ── 5. Parse + cost + finalize ──────────────────────────────────────
-    choice = (data.get("choices") or [{}])[0]
-    message = choice.get("message") or {}
-    raw_content = message.get("content") or ""
-    reasoning_content = message.get("reasoning_content")  # DeepSeek thinking
-    content = _clean_content(raw_content)
-    if response_format is None and mdl.clean_chat_text:
-        content = _clean_chat_text(content, finish_reason=choice.get("finish_reason"))
+    def _failed(msg: str, latency_ms: int | None = None) -> _Settle:
+        # On an error row, upgrade the receipt to carry the image-redacted body:
+        # `error_text` is the PROVIDER's sentence, not ours, so this is the only
+        # at-rest record of what we actually sent.
+        row = {"status": "error", "error_text": msg[:2000], "prompt_json": _redacted_json(body)}
+        if latency_ms is not None:
+            row["latency_ms"] = latency_ms
+        if data is not None:
+            return _Settle(row, 0, 0)  # 2xx body = billed call: keep the estimate charged
+        return _Settle(row, -reserve_mc, -1)  # release the reservation
 
-    usage = data.get("usage") or {}
-    tokens_in = usage.get("prompt_tokens")
-    tokens_out = usage.get("completion_tokens")
-    cache_hit_tokens = _cache_hit_tokens(usage)
-    reasoning_tokens = _reasoning_tokens(usage)
+    opened = asyncio.ensure_future(_open())
+    try:
+        # ── 2+3. Atomic pre-flight cap reservation (millicents), pending audit row ─
+        await asyncio.shield(opened)
 
-    actual_mc = _cost_millicents(model, tokens_in or 0, tokens_out or 0,
-                                 cache_hit_tokens or 0)
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
 
-    parsed: Any | None = None
-    if response_format and response_format.get("type") == "json_object":
-        try:
-            parsed = json.loads(content)
-        except (json.JSONDecodeError, TypeError):
-            # Don't crash the caller — surface raw content + parsed=None. Log
-            # only the length (never the body — it's PII per 05 §8).
-            log.warning("llm_client: response_format=json_object but content did "
-                        "not parse (model=%s purpose=%s len=%d)",
-                        model, purpose, len(content or ""))
+        # ── 4. Fire (retry transient faults; see _LLM_MAX_ATTEMPTS) ─────────
+        # The reservation + audit row above are made ONCE. Only the network round
+        # trip repeats; a permanent failure settles once, when the attempts run out.
+        max_attempts = mdl.max_attempts or _LLM_MAX_ATTEMPTS
+        timeout_s = mdl.timeout_s or _REQUEST_TIMEOUT_S
+        for attempt in range(max_attempts):
+            last = attempt + 1 >= max_attempts
+            t0 = time.monotonic()
+            resp = None
+            try:
+                async with httpx.AsyncClient(timeout=timeout_s) as client:
+                    resp = await client.post(url, headers=headers, json=body)
+                    # Before the client closes: a cancel during teardown must find
+                    # the billed 200 already held.
+                    latency_ms = int(round((time.monotonic() - t0) * 1000))
+                    resp.raise_for_status()
+                    data = resp.json()
+                break
+            except httpx.HTTPStatusError as e:
+                latency_ms = int(round((time.monotonic() - t0) * 1000))
+                # e.response.text is the provider's error body (not our prompt) → safe to keep.
+                snippet = (e.response.text or "")[:500]
+                msg = f"{prov.name} HTTP {e.response.status_code}: {snippet}"
+                if e.response.status_code in _RETRYABLE_STATUS and not last:
+                    log.warning("llm_client: %s HTTP %s — retry %d/%d model=%s purpose=%s",
+                                prov.name, e.response.status_code, attempt + 1,
+                                max_attempts, model, purpose)
+                    await asyncio.sleep(_LLM_RETRY_BACKOFF_S * (attempt + 1))
+                    continue
+                settle = _failed(msg, latency_ms)
+                log.warning("llm_client: %s call failed model=%s purpose=%s status=%s latency=%dms",
+                            prov.name, model, purpose, e.response.status_code, latency_ms)
+                raise LLMHTTPError(msg, status=e.response.status_code) from e
+            except (httpx.RequestError, ValueError) as e:
+                # httpx.RequestError = timeout / connection / transport, all transient.
+                # ValueError = resp.json() on a non-JSON body; a re-fire may get a clean one.
+                latency_ms = int(round((time.monotonic() - t0) * 1000))
+                msg = f"{prov.name} request error: {type(e).__name__}: {e}"
+                if isinstance(e, ValueError) and resp is None:
+                    # Raised building the request, not by a body: local, not transient.
+                    settle = _failed(msg, latency_ms)
+                    raise LLMConfigError(msg) from e
+                if not last:
+                    log.warning("llm_client: %s %s — retry %d/%d model=%s purpose=%s latency=%dms",
+                                prov.name, type(e).__name__, attempt + 1,
+                                max_attempts, model, purpose, latency_ms)
+                    await asyncio.sleep(_LLM_RETRY_BACKOFF_S * (attempt + 1))
+                    continue
+                settle = _failed(msg, latency_ms)
+                log.warning("llm_client: %s call errored model=%s purpose=%s latency=%dms (%s)",
+                            prov.name, model, purpose, latency_ms, type(e).__name__)
+                raise LLMHTTPError(msg) from e
 
-    await _finalize_call(
-        call_id,
-        status="done",
-        response_text=(content or "")[:_RESP_TEXT_CAP],
-        latency_ms=latency_ms,
-        tokens_in=tokens_in,
-        tokens_out=tokens_out,
-        cache_hit_tokens=cache_hit_tokens,
-        cost_cents=actual_mc,  # millicents (see _cost_millicents)
-    )
-    # Reconcile the rollup with the real cost (delta vs. the estimate reserved).
-    await _adjust_daily(day, account_id, actual_mc - reserve_mc, 0, now, lane)
+        # ── 5. Parse + cost ─────────────────────────────────────────────────
+        choice = (data.get("choices") or [{}])[0]
+        message = choice.get("message") or {}
+        raw_content = message.get("content") or ""
+        reasoning_content = message.get("reasoning_content")  # DeepSeek thinking
+        content = _clean_content(raw_content)
+        if response_format is None and mdl.clean_chat_text:
+            content = _clean_chat_text(content, finish_reason=choice.get("finish_reason"))
+
+        usage = data.get("usage") or {}
+        tokens_in = usage.get("prompt_tokens")
+        tokens_out = usage.get("completion_tokens")
+        cache_hit_tokens = _cache_hit_tokens(usage)
+        reasoning_tokens = _reasoning_tokens(usage)
+
+        actual_mc = _cost_millicents(model, tokens_in or 0, tokens_out or 0,
+                                     cache_hit_tokens or 0)
+
+        parsed: Any | None = None
+        if response_format and response_format.get("type") == "json_object":
+            try:
+                parsed = json.loads(content)
+            except (json.JSONDecodeError, TypeError):
+                # Don't crash the caller — surface raw content + parsed=None. Log
+                # only the length (never the body — it's PII per 05 §8).
+                log.warning("llm_client: response_format=json_object but content did "
+                            "not parse (model=%s purpose=%s len=%d)",
+                            model, purpose, len(content or ""))
+
+        # Reconcile the rollup with the real cost (delta vs. the estimate reserved).
+        settle = _Settle({
+            "status": "done",
+            "response_text": (content or "")[:_RESP_TEXT_CAP],
+            "latency_ms": latency_ms,
+            "tokens_in": tokens_in,
+            "tokens_out": tokens_out,
+            "cache_hit_tokens": cache_hit_tokens,
+            "cost_cents": actual_mc,  # millicents (see _cost_millicents)
+        }, actual_mc - reserve_mc, 0)
+    except BaseException as e:
+        if settle is None:
+            settle = _failed("cancelled" if isinstance(e, asyncio.CancelledError)
+                             else f"{type(e).__name__}: {e}")
+            if isinstance(e, asyncio.CancelledError):
+                log.warning("llm_client: %s call cancelled account=%s", prov.name, account_id)
+        raise
+    finally:
+        gone = True
+        await asyncio.shield(_close())
 
     log.info("llm_client: %s %s purpose=%s latency=%dms in=%s out=%s cache_hit=%s "
              "reasoning=%s cost=%dmc",

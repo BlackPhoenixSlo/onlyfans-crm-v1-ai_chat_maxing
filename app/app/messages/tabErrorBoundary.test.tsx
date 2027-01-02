@@ -22,6 +22,12 @@ vi.mock("@/lib/relay", () => ({
   proxyImage: () => "",
 }));
 
+// The page always renders under <UserProvider> (components/providers.tsx);
+// PPV's MessagesFilters reads the roster through useRoster → useUser.
+vi.mock("@/contexts/UserContext", () => ({
+  useUser: () => ({ user: { user_id: "u1", username: "owner", is_admin: true }, loading: false }),
+}));
+
 vi.mock("@/hooks/useAccounts", () => ({
   useActiveAccounts: () => [],
   useAccounts: () => ({ data: [], isLoading: false }),

@@ -24,6 +24,7 @@ fields default to OF's own empty value, never a fabricated one.
 from __future__ import annotations
 
 import functools as _functools
+import math
 import time
 import json as _json
 import os as _os
@@ -1471,52 +1472,63 @@ class FanslyShimClient(VaultMixin, FanslyClient):
         Text, GIFs, vault media and PPV pricing all send; the rejections below
         are the cases Fansly genuinely cannot express, refused loudly rather
         than quietly downgraded into a send that only looks like it worked."""
-        # A broadcast group id is freshly minted and is NOT in any DM listing,
-        # so the usual fan-id -> group resolution would burn a
-        # /messaging/groups scan and find nothing. Take it as-is.
-        group_id = str(chat_id) if _broadcast else self._group_for_send(chat_id)
-        media_files = list(media_files or [])
-        check_sendable(media_files=media_files, price=price,
-                       previews=previews, locked_text=locked_text)
-        vault_ids = vault_ids_of(media_files)
-        price_usd = float(price or 0)
-        # A Fansly GIF is just a message whose content is the klipy URL: the
-        # composer posts https://klipy.com/gifs/<slug> as plain content (no
-        # attachment) and Fansly renders it. giphy_id carries that slug (or a
-        # full url) from our gif_search/gif_trending picker.
-        content = text or ""
-        if giphy_id:
-            # The picker sends the DIRECT gif url as giphy_id; recover the native
-            # KLIPY page url for the wire so it matches Fansly's own client.
-            gif_url = _klipy_wire_url(str(giphy_id))
-            content = f"{content} {gif_url}".strip() if content else gif_url
-        # Mint one accountMedia grant per attachment. This is the step that
-        # makes vault media sendable at all — see _attach_media.
-        attachments = []
-        if vault_ids:
-            fan_id = self._fan_id_for_group(group_id)
-            if not fan_id:
-                raise FanslyAPIError(
-                    f"Can't attach media to group {group_id}: its recipient "
-                    f"didn't resolve, and Fansly needs the accountId to "
-                    f"whitelist who may view the attachment."
+        # Everything before `super().send_message(...)` is pre-dispatch prep
+        # (group resolution, validation, `/account/media` grants). Mark any
+        # failure here with `_of_pre_dispatch = True` so scheduled-send retry
+        # logic knows ZERO `/message` POST left the process.
+        try:
+            # A broadcast group id is freshly minted and is NOT in any DM listing,
+            # so the usual fan-id -> group resolution would burn a
+            # /messaging/groups scan and find nothing. Take it as-is.
+            group_id = str(chat_id) if _broadcast else self._group_for_send(chat_id)
+            media_files = list(media_files or [])
+            check_sendable(media_files=media_files, price=price,
+                           previews=previews, locked_text=locked_text)
+            vault_ids = vault_ids_of(media_files)
+            price_usd = float(price or 0)
+            # A Fansly GIF is just a message whose content is the klipy URL: the
+            # composer posts https://klipy.com/gifs/<slug> as plain content (no
+            # attachment) and Fansly renders it. giphy_id carries that slug (or a
+            # full url) from our gif_search/gif_trending picker.
+            content = text or ""
+            if giphy_id:
+                # The picker sends the DIRECT gif url as giphy_id; recover the native
+                # KLIPY page url for the wire so it matches Fansly's own client.
+                gif_url = _klipy_wire_url(str(giphy_id))
+                content = f"{content} {gif_url}".strip() if content else gif_url
+            # Mint one accountMedia grant per attachment. This is the step that
+            # makes vault media sendable at all — see _attach_media.
+            attachments = []
+            if vault_ids:
+                fan_id = self._fan_id_for_group(group_id)
+                if not fan_id:
+                    raise FanslyAPIError(
+                        f"Can't attach media to group {group_id}: its recipient "
+                        f"didn't resolve, and Fansly needs the accountId to "
+                        f"whitelist who may view the attachment."
+                    )
+                # OF's `previews` — the attachments shown FREE as the teaser on a
+                # paid send. Only meaningful when a price is set; on a free send
+                # every tile is already visible, so passing them would be noise.
+                content_ids = self._attach_media(
+                    vault_ids, fan_id=fan_id, price_usd=price_usd,
+                    preview_ids=previews if price_usd > 0 else None,
                 )
-            # OF's `previews` — the attachments shown FREE as the teaser on a
-            # paid send. Only meaningful when a price is set; on a free send
-            # every tile is already visible, so passing them would be noise.
-            content_ids = self._attach_media(
-                vault_ids, fan_id=fan_id, price_usd=price_usd,
-                preview_ids=previews if price_usd > 0 else None,
-            )
-            # `pos` orders the tiles. Multi-attachment is PROVEN live (two
-            # attachments, pos 0 + 1, both read back with their own grant and a
-            # signed url) — no bundle (contentType 2) is needed for it, despite
-            # bundles existing on the READ side. One grant per attachment.
-            attachments = [
-                {"messageId": None, "pos": i, "contentId": cid,
-                 "contentType": self._MEDIA_CONTENT_TYPE}
-                for i, cid in enumerate(content_ids)
-            ]
+                # `pos` orders the tiles. Multi-attachment is PROVEN live (two
+                # attachments, pos 0 + 1, both read back with their own grant and a
+                # signed url) — no bundle (contentType 2) is needed for it, despite
+                # bundles existing on the READ side. One grant per attachment.
+                attachments = [
+                    {"messageId": None, "pos": i, "contentId": cid,
+                     "contentType": self._MEDIA_CONTENT_TYPE}
+                    for i, cid in enumerate(content_ids)
+                ]
+        except Exception as exc:
+            try:
+                setattr(exc, "_of_pre_dispatch", True)
+            except Exception:
+                pass
+            raise
         # Named explicitly rather than riding **_ignored: a broadcast that
         # silently took the plain /message path would post to the broadcast
         # group as an ordinary message.
@@ -2184,16 +2196,20 @@ class FanslyShimClient(VaultMixin, FanslyClient):
     # subscribers_chart has no Fansly equivalent (totals only, no per-day
     # series) and lives with the other permanent no-ops below.
 
-    def _subscribers_payload(self, *, before: str | None = None) -> dict:
+    def _subscribers_payload(self, *, before: str | None = None) -> Any:
         params: dict[str, Any] = {}
         if before:
             params["before"] = str(before)
-        return self._request("GET", "/subscribers", params=params) or {}
+        return self._request("GET", "/subscribers", params=params)
 
     # Fansly subscription `status` (observed live 2026-09-02 on the socket:
     # 2 while the order settled, then 3 once active) — 3 is the steady active
     # state; anything else is treated as not-active for the "active" filter.
     _SUB_STATUS_ACTIVE = 3
+    # GET /subscribers returns the complete roster in one response; callers
+    # crawling the roster must request limit=0 once rather than re-fetching
+    # per page and risking mid-crawl index drift.
+    ROSTER_SINGLE_PAGE = True
 
     def _of_subscriber(self, row: dict, users: dict) -> dict:
         """One `/subscribers` row -> OF's subscriber fan object.
@@ -2212,16 +2228,36 @@ class FanslyShimClient(VaultMixin, FanslyClient):
         # Money is Fansly's 1/1000-dollar unit (5000 == $5.00, verified against
         # the tier UI); times on THIS object are ms, unlike the seconds on
         # notification rows — same mixed-units trap as messages (RECIPES).
-        renew = row.get("renewPrice") if row.get("renewPrice") is not None else row.get("price")
-        ms = lambda v: _iso(float(v) / 1000.0) if v else None  # noqa: E731
+        raw_price = row.get("price")
+        raw_renew = row.get("renewPrice")
+        if isinstance(raw_price, bool) or isinstance(raw_renew, bool):
+            raise ValueError("boolean subscriber price")
+        renew = raw_renew if raw_renew is not None else raw_price
+
+        def _ms_iso(v: Any) -> str | None:
+            if v is None:
+                return None
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                raise ValueError(f"malformed subscriber ms timestamp: {v!r}")
+            if not math.isfinite(v) or v < 0:
+                raise ValueError(f"out-of-range subscriber ms timestamp: {v!r}")
+            if v == 0:
+                return None
+            try:
+                return datetime.fromtimestamp(float(v) / 1000.0, tz=timezone.utc).isoformat()
+            except (OverflowError, OSError, ValueError) as exc:
+                raise ValueError(f"unconvertible subscriber ms timestamp: {v!r}") from exc
+
+        created_iso = _ms_iso(row.get("createdAt"))
+        ends_iso = _ms_iso(row.get("endsAt"))
         fan.update({
             "subscribedBy": row.get("status") == self._SUB_STATUS_ACTIVE,
-            "subscribedByExpireDate": ms(row.get("endsAt")),
-            "subscribedOnData": {"subscribeAt": ms(row.get("createdAt")),
-                                 "expiredAt": ms(row.get("endsAt")),
+            "subscribedByExpireDate": ends_iso,
+            "subscribedOnData": {"subscribeAt": created_iso,
+                                 "expiredAt": ends_iso,
                                  "renew": bool(row.get("autoRenew"))},
             "subscribePrice": (renew or 0) / 1000.0,
-            "currentSubscribePrice": (row.get("price") or 0) / 1000.0,
+            "currentSubscribePrice": (raw_price or 0) / 1000.0,
             "fanslySubscription": {k: row.get(k) for k in (
                 "id", "subscriptionTierId", "subscriptionTierName", "planId",
                 "status", "giftCodeId", "autoRenew", "billingCycle", "duration")},
@@ -2233,32 +2269,65 @@ class FanslyShimClient(VaultMixin, FanslyClient):
                     **_ignored: Any) -> dict:
         """OF `/subscriptions/subscribers`. Fansly: GET /subscribers.
 
-        Rows are reshaped through `_of_subscriber` — the shape was UNVERIFIED
-        (this account had no subscribers) until a gift-code trial from a
-        second account produced the first real row on 2026-09-02. `type`
-        filters client-side on the subscription status ("active" == status 3,
-        "expired" == anything else); `online=True` keeps only fans whose
-        profile reports presence, which is what OF's `iter_online_subscribers`
-        pages on. Fansly returns the whole roster in one page here."""
+        Validates the raw envelope, every row, and `stats.totalActive` before
+        reshaping so malformed or truncated Fansly responses fail closed instead
+        of looking like an empty active roster."""
         payload = self._subscribers_payload()
-        rows = [r for r in (payload.get("subscriptions") or []) if isinstance(r, dict)]
+        if not isinstance(payload, dict) or not isinstance(payload.get("subscriptions"), list):
+            return {"error": "malformed_subscribers_payload"}
+        raw_rows = payload["subscriptions"]
+        for r in raw_rows:
+            if not isinstance(r, dict):
+                return {"error": "malformed_subscriber_row"}
+            st = r.get("status")
+            if isinstance(st, bool) or not isinstance(st, int):
+                return {"error": "malformed_subscriber_row"}
+            sid = r.get("subscriberId")
+            if isinstance(sid, bool):
+                return {"error": "malformed_subscriber_row"}
+            sid_s = str(sid).strip() if isinstance(sid, (int, str)) else ""
+            if not (sid_s.isascii() and sid_s.isdigit() and len(sid_s) <= 20 and 0 < int(sid_s) <= (1 << 63) - 1):
+                return {"error": "malformed_subscriber_row"}
+
         want = str(type or "active").lower()
         if want == "active":
-            rows = [r for r in rows if r.get("status") == self._SUB_STATUS_ACTIVE]
+            rows = [r for r in raw_rows if r["status"] == self._SUB_STATUS_ACTIVE]
         elif want == "expired":
-            rows = [r for r in rows if r.get("status") != self._SUB_STATUS_ACTIVE]
-        ids = sorted({str(r.get("subscriberId") or "") for r in rows} - {""})
+            rows = [r for r in raw_rows if r["status"] != self._SUB_STATUS_ACTIVE]
+        else:
+            rows = list(raw_rows)
+
+        confirmed_empty = False
+        if want == "active":
+            stats = payload.get("stats")
+            if not isinstance(stats, dict):
+                return {"error": "malformed_subscriber_stats"}
+            total_active = stats.get("totalActive")
+            if isinstance(total_active, bool) or not isinstance(total_active, int) or total_active < 0:
+                return {"error": "malformed_subscriber_stats"}
+            # A presence scan needs the online rows, not a complete roster.
+            if total_active != len(rows) and not online:
+                return {"error": "subscriber_count_mismatch"}
+            confirmed_empty = (total_active == 0 and len(rows) == 0)
+
+        ids = sorted({str(r["subscriberId"]).strip() for r in rows})
         users: dict = {}
         if ids:
             try:
                 users = self.list_users(ids) or {}
             except FanslyAPIError:
                 log.warning("subscribers: profile hydration failed", exc_info=True)
-        fans = [self._of_subscriber(r, users) for r in rows]
+        try:
+            fans = [self._of_subscriber(r, users) for r in rows]
+        except (TypeError, ValueError, OverflowError):
+            return {"error": "malformed_subscriber_row"}
         if online:
             fans = [f for f in fans if f.get("isOnline")]
         page = fans[offset:offset + limit] if limit else fans
-        return {"list": page, "hasMore": offset + len(page) < len(fans)}
+        out: dict[str, Any] = {"list": page, "hasMore": offset + len(page) < len(fans)}
+        if confirmed_empty and not online and offset == 0:
+            out["confirmedEmpty"] = True
+        return out
 
     def iter_online_subscribers(self, *, type: str = "active",
                                 page_size: int = 20, max_fans: int = 1000,
@@ -2267,11 +2336,15 @@ class FanslyShimClient(VaultMixin, FanslyClient):
         this is one `subscribers(online=True)` call capped at `max_fans`.
         Presence is `of_user.isOnline` (statusId == 1 on the profile — NOT the
         socket presence frame, see RECIPES)."""
-        return self.subscribers(type=type, limit=max_fans, online=True)["list"]
+        res = self.subscribers(type=type, limit=max_fans, online=True)
+        if "error" in res:
+            raise FanslyAPIError(f"subscribers unreadable: {res['error']}")
+        return res["list"]
 
     def subscription_counts(self, **_ignored: Any) -> dict:
         """OF `/subscriptions/count`. Fansly: the `stats` half of /subscribers."""
-        stats = (self._subscribers_payload().get("stats") or {})
+        raw = self._subscribers_payload()
+        stats = raw.get("stats") if isinstance(raw, dict) and isinstance(raw.get("stats"), dict) else {}
         return {
             "active": stats.get("totalActive") or 0,
             "expired": stats.get("totalExpired") or 0,

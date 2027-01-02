@@ -31,7 +31,7 @@ import { relay } from "@/lib/relay";
 
 const relayGet = relay.get as unknown as Mock;
 const relayPost = relay.post as unknown as Mock;
-const AID = "506355167";
+const AID = "100000001";
 
 /** What the fake relay currently reports. Mutate, then refetch. */
 let server: SweepStatus;

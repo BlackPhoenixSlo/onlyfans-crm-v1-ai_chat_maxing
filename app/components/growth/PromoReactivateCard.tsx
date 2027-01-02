@@ -13,6 +13,7 @@ import { useEffect, useState } from "react";
 
 import { Button, Card } from "@/components/ui/primitives";
 import { Field, NumInput, errMsg } from "@/components/growth/_bits";
+import { RulesGateNote } from "@/components/automations/RulesGateNote";
 import { RunStats, isDryRun } from "@/lib/runStats";
 import { usePromotions } from "@/hooks/useGrowth";
 import {
@@ -38,11 +39,16 @@ function ruleToForm(rule: AutomationRule | null): RForm {
 }
 
 export default function PromoReactivateCard({ accountId }: { accountId: string | null }) {
+  return <PromoReactivateBody key={accountId ?? "none"} accountId={accountId} />;
+}
+
+function PromoReactivateBody({ accountId }: { accountId: string | null }) {
   const promosQ = usePromotions(accountId);
   const armed = (promosQ.data?.campaigns ?? []).filter((c) => c.auto_reactivate).length;
 
   const rulesQ = useAutomationRules(accountId);
   const rule = (rulesQ.data ?? []).find((r) => r.kind === "promo_reactivate") ?? null;
+  const canSave = !!accountId && rulesQ.data !== undefined;
   const createM = useCreateRule(accountId);
   const updateM = useUpdateRule(accountId);
   const runM = useRunRuleNow(accountId);
@@ -52,12 +58,14 @@ export default function PromoReactivateCard({ accountId }: { accountId: string |
   const [err, setErr] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
 
-  useEffect(() => { setForm(ruleToForm(rule)); }, [rule?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    setForm(ruleToForm(rule));
+  }, [rule?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   const set = <K extends keyof RForm>(k: K, v: RForm[K]) => setForm((f) => ({ ...f, [k]: v }));
 
   async function save() {
     setErr(null); setMsg(null);
-    if (!accountId) return;
+    if (!accountId || !canSave) return;
     const every_seconds = Math.max(60, Math.round(form.everyMinutes) * 60);
     const payload = { max_reactivations: form.maxCycles, dry_run: form.dryRun };
     try {
@@ -130,9 +138,10 @@ export default function PromoReactivateCard({ accountId }: { accountId: string |
       </div>
 
       {err && <div className="text-sm text-err">{err}</div>}
+      <RulesGateNote rulesQ={rulesQ} />
 
       <div className="flex items-center gap-2">
-        <Button size="sm" onClick={save} disabled={busy || !accountId}>
+        <Button size="sm" onClick={save} disabled={busy || !canSave}>
           {rule ? "Save changes" : "Create automation"}
         </Button>
         {rule && (

@@ -58,6 +58,7 @@ import account_page  # free-vs-paid page: a paid page has no paid-post lane
 import automation_executor as ax  # shared _make_client seam + enqueue_job
 from automation_registry import register
 from automations._pools import has_media_source, pick_media, pick_text
+from automations._vault_pool import denied_ids
 from db.engine import get_session
 from db.models import Post
 
@@ -141,16 +142,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     # the restart fires from the terminal run (rest empty) below. Mirrors the
     # mass_premade resend pattern. resend_count is decremented per CYCLE (at
     # restart), not per post.
-    resend_after = _pos_float(payload.get("resend_after_hours"))
-    resend_count = int(payload.get("resend_count") or 0)
-    original_posts = payload.get("_original_posts")
-    if original_posts is None and resend_count > 0:
-        original_posts = posts  # the full list at the start of this cycle
-    cycle = {
-        "resend_after_hours": resend_after,
-        "resend_count": resend_count,
-        "_original_posts": original_posts,
-    }
+    cycle = _cycle_of(payload)
+    resend_count = cycle["resend_count"]
 
     # Randomiser: pick ONE text from the variant pool + sample media_count images
     # from the image pool (pre-picked ids and/or a vault folder). Resolved per
@@ -162,8 +155,9 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     if not text and not has_media_source(spec):
         log.warning("auto_posts: empty post (no text, no media) — skipping item")
         # Still drain the rest so one bad item doesn't strand the queue.
-        remaining = await _drip_rest(account_id, rest, None, cycle)
-        return {"status": "skipped", "reason": "empty_post", "remaining": remaining}
+        remaining, resend_job_id, resend_at_iso = await _drip_or_restart(account_id, rest, None, cycle)
+        return {"status": "skipped", "reason": "empty_post", "remaining": remaining,
+                "resend_job_id": resend_job_id, "resend_at": resend_at_iso}
 
     # ── A PAID post needs a FREE page ────────────────────────────────────
     # A subscription page has no paid-post lane on OF (see service/account_page.py),
@@ -173,9 +167,9 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     if price and price > 0 and await account_page.is_paid_page(account_id):
         log.info("auto_posts: account=%s is a paid-subscription page — dropping the "
                  "priced item (no paid-post lane on OF)", account_id)
-        remaining = await _drip_rest(account_id, rest, None, cycle)
+        remaining, resend_job_id, resend_at_iso = await _drip_or_restart(account_id, rest, None, cycle)
         return {"status": "skipped", "reason": account_page.PAID_PAGE_SKIP,
-                "remaining": remaining}
+                "remaining": remaining, "resend_job_id": resend_job_id, "resend_at": resend_at_iso}
 
     # Attribution: a post from the worker is the system Automation actor.
     employee_id: int | None = None
@@ -187,13 +181,15 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
 
     # ── Fire the OF post (off-thread so the loop never blocks) ───────────
     client = await asyncio.to_thread(ax._make_client, account_id)
+    denied = await denied_ids(account_id)
     # Sample the image(s) for this fire (folder pull, if any, hits OF → thread).
-    media_files = await asyncio.to_thread(pick_media, spec, client)
+    media_files = await asyncio.to_thread(pick_media, spec, client, denied=denied)
     if not text and not media_files:
         # Pool resolved to nothing (e.g. an empty folder) — skip but keep draining.
         log.warning("auto_posts: media pool resolved empty + no text — skipping item")
-        remaining = await _drip_rest(account_id, rest, employee_id, cycle)
-        return {"status": "skipped", "reason": "empty_after_resolve", "remaining": remaining}
+        remaining, resend_job_id, resend_at_iso = await _drip_or_restart(account_id, rest, employee_id, cycle)
+        return {"status": "skipped", "reason": "empty_after_resolve", "remaining": remaining,
+                "resend_job_id": resend_job_id, "resend_at": resend_at_iso}
 
     # ── Free-preview pool (PAID posts only) ──────────────────────────────
     # A paid post can show a FREE teaser: `preview` ⊆ mediaFiles is unlocked
@@ -208,7 +204,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             "media_count": spec.get("preview_media_count"),
         }
         if has_media_source(preview_spec):
-            preview_files = await asyncio.to_thread(pick_media, preview_spec, client)
+            preview_files = await asyncio.to_thread(pick_media, preview_spec, client, denied=denied)
             for pid in preview_files:
                 if pid not in media_files:
                     media_files.append(pid)
@@ -221,84 +217,95 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     if len(media_files) > 1:
         random.shuffle(media_files)
 
-    # A PAID post must carry media — OF rejects a priced text-only post. Server
-    # mirror of the PostComposer guard (block only when price>0 && no media).
-    if price and price > 0 and not media_files:
+    # A PAID post must carry PAID media — OF rejects a priced text-only post, and
+    # one holding only its free previews sells nothing.
+    if price and price > 0 and set(media_files) <= set(previews):
         log.warning("auto_posts: paid post resolved to no media — skipping item")
-        remaining = await _drip_rest(account_id, rest, employee_id, cycle)
-        return {"status": "skipped", "reason": "paid_no_media", "remaining": remaining}
+        remaining, resend_job_id, resend_at_iso = await _drip_or_restart(account_id, rest, employee_id, cycle)
+        return {"status": "skipped", "reason": "paid_no_media", "remaining": remaining,
+                "resend_job_id": resend_job_id, "resend_at": resend_at_iso}
 
     # Proactively SPACE this post ≥ the gap after the account's previous OF write
     # (so drips never crowd OF's 10s window), with async retry as a backstop. The
     # spacing wait is asyncio.sleep — the loop/threads stay free meanwhile.
-    result = await ax.of_write_paced(
-        account_id,
-        lambda: client.create_post(
-            text=text, media_files=media_files, price=price, previews=previews,
-        ),
-        send_purpose="not_fan_dm",   # profile post, not a fan DM
-    )
+    try:
+        result = await ax.of_write_paced(
+            account_id,
+            lambda: client.create_post(
+                text=text, media_files=media_files, price=price, previews=previews,
+            ),
+            send_purpose="not_fan_dm",   # profile post, not a fan DM
+        )
+    except Exception as e:
+        if not ax.is_uncertain_send(e):
+            raise
+        # The post may be live: never repost it, but keep the queue moving.
+        log.error("auto_posts: post outcome unknown account=%s media=%s error=%r — "
+                  "not reposted", account_id, media_files, e)
+        remaining, resend_job_id, resend_at_iso, drip_errs = await _post_wire_drip_or_restart(
+            account_id, rest, employee_id, cycle, of_post_id=None,
+        )
+        return {"status": "error", "reason": "send_uncertain", "error_detail": repr(e)[:500],
+                "remaining": remaining, "resend_job_id": resend_job_id,
+                "resend_at": resend_at_iso, **drip_errs}
     of_post_id = result.get("id") if isinstance(result, dict) else None
     if of_post_id is None:
         log.warning("auto_posts: create_post returned no id (result=%r)", result)
-        remaining = await _drip_rest(account_id, rest, employee_id, cycle)
-        return {"status": "error", "reason": "no_post_id", "remaining": remaining}
+        remaining, resend_job_id, resend_at_iso, no_id_errs = await _post_wire_drip_or_restart(
+            account_id, rest, employee_id, cycle, of_post_id=None,
+        )
+        return {"status": "error", "reason": "no_post_id", "remaining": remaining,
+                "resend_job_id": resend_job_id, "resend_at": resend_at_iso, **no_id_errs}
     of_post_id = int(of_post_id)
 
     now = datetime.utcnow()
 
     # ── Record our posts row ─────────────────────────────────────────────
-    async with get_session() as s:
-        row = Post(
-            account_id=str(account_id),
-            of_post_id=of_post_id,
-            status="posted",
-            text=text,
-            price_cents=_to_cents(price),
-            media_ids=json.dumps(media_files),
-            posted_at=now,
-            created_by_employee_id=employee_id,
-            raw_json=json.dumps(result, default=str)[:20000],
-        )
-        s.add(row)
-        await s.flush()
-        local_post_id = int(row.id)
+    async def _insert_post_row() -> int:
+        async with get_session() as s:
+            row = Post(
+                account_id=str(account_id), of_post_id=of_post_id, status="posted",
+                text=text, price_cents=_to_cents(price), media_ids=json.dumps(media_files),
+                posted_at=now, created_by_employee_id=employee_id,
+                raw_json=json.dumps(result, default=str)[:20000],
+            )
+            s.add(row)
+            await s.flush()
+            return int(row.id)
+
+    ok_post_row, val_post_row = await ax.retry_post_wire(
+        _insert_post_row,
+        label=f"auto_posts: post-wire Post insert account={account_id} of_post_id={of_post_id} media={media_files}",
+        logger=log,
+    )
+    local_post_id: int | None = int(val_post_row) if ok_post_row else None
 
     # ── Schedule the auto-delete (the cleanup leg) ───────────────────────
     delete_job_id: int | None = None
     delete_at_iso: str | None = None
+    delete_failed = False
     if hours_to_live:
         delete_at = now + timedelta(hours=hours_to_live)
-        delete_job_id = await ax.enqueue_job(
-            account_id, "unsend_messages",
-            payload={"targets": [{"post_id": of_post_id, "local_post_id": local_post_id}]},
-            run_at=delete_at,
-            created_by_employee_id=employee_id,
+        ok_del, val_del = await ax.retry_post_wire(
+            lambda: ax.enqueue_job(
+                account_id, "unsend_messages",
+                payload={"targets": [{"post_id": of_post_id, "local_post_id": local_post_id}]},
+                run_at=delete_at, created_by_employee_id=employee_id,
+            ),
+            label=f"auto_posts: post-wire auto-delete enqueue account={account_id} of_post_id={of_post_id} delete_at={delete_at.isoformat()}Z",
+            logger=log,
         )
-        delete_at_iso = delete_at.isoformat() + "Z"
+        if ok_del:
+            delete_job_id, delete_at_iso = val_del, delete_at.isoformat() + "Z"
+        else:
+            delete_failed = True
 
-    # ── Drip the rest of the queue ───────────────────────────────────────
-    remaining = await _drip_rest(account_id, rest, employee_id, cycle)
+    # ── Drip the rest of the queue (or restart repost cycle if list ended) ─
+    remaining, resend_job_id, resend_at_iso, queue_errs = await _post_wire_drip_or_restart(
+        account_id, rest, employee_id, cycle, of_post_id=of_post_id,
+    )
 
-    # ── Repost cycle: the WHOLE list just finished (no rest) → restart ────
-    resend_job_id: int | None = None
-    resend_at_iso: str | None = None
-    if remaining == 0 and resend_count > 0 and resend_after and original_posts:
-        resend_at = now + timedelta(hours=resend_after)
-        resend_job_id = await ax.enqueue_job(
-            account_id, "auto_posts",
-            payload={
-                "posts": original_posts,
-                "resend_after_hours": resend_after,
-                "resend_count": resend_count - 1,
-                "_original_posts": original_posts,
-            },
-            run_at=resend_at,
-            created_by_employee_id=employee_id,
-        )
-        resend_at_iso = resend_at.isoformat() + "Z"
-
-    return {
+    out: dict = {
         "status": "ok",
         "posted": 1,
         "of_post_id": of_post_id,
@@ -310,6 +317,55 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
         "resend_at": resend_at_iso,
         "resends_left": max(resend_count - 1, 0) if resend_count > 0 else 0,
     }
+    err_tags: list[str] = []
+    if delete_failed:
+        out["delete_failed"] = True
+        err_tags.append("delete_enqueue_failed")
+    for flag, tag in (("drip_failed", "drip_enqueue_failed"), ("repost_failed", "repost_enqueue_failed")):
+        if queue_errs.get(flag):
+            out[flag] = True
+            err_tags.append(tag)
+    if err_tags:
+        out["status"] = "partial"
+        out["error"] = ",".join(err_tags)
+    return out
+
+
+def _cycle_of(payload: dict) -> dict:
+    resend_count = int(payload.get("resend_count") or 0)
+    original_posts = payload.get("_original_posts")
+    if original_posts is None and resend_count > 0:
+        original_posts = payload.get("posts")  # the full list at the start of this cycle
+    return {
+        "resend_after_hours": _pos_float(payload.get("resend_after_hours")),
+        "resend_count": resend_count,
+        "_original_posts": original_posts,
+    }
+
+
+async def hand_rest_forward(account_id: str, payload: dict) -> None:
+    """The executor parked this job mid-post: only its head item is dropped."""
+    await _drip_or_restart(account_id, (payload.get("posts") or [])[1:], None,
+                           _cycle_of(payload))
+
+
+async def _post_wire_drip_or_restart(
+    account_id: str, rest: list, employee_id: int | None, cycle: dict,
+    *, of_post_id: int | None,
+) -> tuple[int, int | None, str | None, dict]:
+    """`_drip_or_restart` after the wire: retried, never raises. A final failure logs
+    the lost items and returns an error flag; a failed drip never restarts the cycle."""
+    what = "drip" if rest else "repost"
+    items = json.dumps(rest or cycle.get("_original_posts"), default=str)[:4000]
+    ok, val = await ax.retry_post_wire(
+        lambda: _drip_or_restart(account_id, rest, employee_id, cycle),
+        label=(f"auto_posts: post-wire {what} enqueue account={account_id} "
+               f"of_post_id={of_post_id} items={items}"),
+        logger=log,
+    )
+    if ok:
+        return (*val, {})
+    return 0, None, None, {f"{what}_failed": True, "error": f"{what}_enqueue_failed"}
 
 
 async def _drip_rest(
@@ -318,8 +374,8 @@ async def _drip_rest(
     """Re-enqueue `auto_posts` with the remaining queue at now+delay_minutes (the
     next item's own stagger). Returns the count handed forward (0 = queue done).
     The repost-cycle fields (if active) ride along so the pristine `_original_posts`
-    survives the list draining; the restart itself fires from run() at the terminal
-    (rest-empty) step."""
+    survives the list draining; the restart itself fires from `_drip_or_restart` at
+    the terminal (rest-empty) step."""
     if not rest:
         return 0
     head = rest[0] if isinstance(rest[0], dict) else {}
@@ -330,10 +386,36 @@ async def _drip_rest(
         drip_payload["resend_after_hours"] = cycle["resend_after_hours"]
         drip_payload["resend_count"] = cycle["resend_count"]
         drip_payload["_original_posts"] = cycle["_original_posts"]
-    await ax.enqueue_job(
+    await ax.enqueue_rest(
         account_id, "auto_posts",
         payload=drip_payload,
         run_at=run_at,
         created_by_employee_id=employee_id,
     )
     return len(rest)
+
+
+async def _drip_or_restart(
+    account_id: str, rest: list, employee_id: int | None, cycle: dict | None
+) -> tuple[int, int | None, str | None]:
+    remaining = await _drip_rest(account_id, rest, employee_id, cycle)
+    if remaining != 0 or not cycle:
+        return remaining, None, None
+    resend_count = int(cycle.get("resend_count") or 0)
+    resend_after = cycle.get("resend_after_hours")
+    original_posts = cycle.get("_original_posts")
+    if resend_count <= 0 or not resend_after or not original_posts:
+        return 0, None, None
+    resend_at = datetime.utcnow() + timedelta(hours=resend_after)
+    resend_job_id = await ax.enqueue_rest(
+        account_id, "auto_posts",
+        payload={
+            "posts": original_posts,
+            "resend_after_hours": resend_after,
+            "resend_count": resend_count - 1,
+            "_original_posts": original_posts,
+        },
+        run_at=resend_at,
+        created_by_employee_id=employee_id,
+    )
+    return 0, resend_job_id, resend_at.isoformat() + "Z"

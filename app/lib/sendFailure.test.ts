@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * lib/sendFailure — what a bounced send tells us, and what we can see coming.
  *

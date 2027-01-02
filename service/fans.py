@@ -25,26 +25,26 @@ from typing import Any
 
 from fastapi import APIRouter, Body, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import func, select
+from sqlalchemy import func, literal_column, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.engine import get_session
 from db.models import (
-    Account, Employee, Fan, FanProfile, GrokCall, Message, ScheduledJob, Transaction,
+    Account, Blacklist, ContentOffer, Employee, Fan, FanProfile, GrokCall,
+    LadderState, Message, RhythmState, ScheduledJob, SkipList, Transaction,
 )
 from auth import assert_account_owned
 import fan_status_copy as copy   # the badge sentences — see its module docstring
 
 # Statuses that mean "this money is gone / never landed" — chargebacks,
 # refunds, hard failures. Everything else (cleared AND still-pending payout
-# holds) counts as revenue the fan actually paid. Mirrors
-# transaction_ingest._NON_REVENUE_STATUSES, kept local so the router doesn't
-# import the ingest module. The drawer reads gross-paid, NOT settled-only:
+# holds) counts as revenue the fan actually paid. Unlike
+# transaction_ingest._NON_REVENUE_STATUSES it also drops `refund_pending`. The drawer reads gross-paid, NOT settled-only:
 # OF holds new PPV payments pending for ~7 days, so a settled-only filter
 # leaves a fresh purchase invisible in the chart for days (see
 # transaction_ingest._link_ppv_message / payoutPendingDays).
-_NON_REVENUE_STATUSES = ("chargedback", "refunded", "failed")
+_NON_REVENUE_STATUSES = ("chargedback", "refunded", "refund_pending", "failed")
 
 
 async def _ensure_account_row(s: AsyncSession, account_id: str) -> None:
@@ -341,6 +341,13 @@ async def fans_by_ids(
     return {"fans": out}
 
 
+def _iso_utc(dt: datetime | None) -> str | None:
+    """DB datetimes are naive UTC; without a zone the browser parses them as local time."""
+    if dt is None:
+        return None
+    return dt.isoformat() + ("Z" if dt.tzinfo is None else "")
+
+
 @router.get("/admin/fans/{account_id}/spend-batch")
 async def fans_spend_batch(
     account_id: str,
@@ -382,7 +389,7 @@ async def fans_spend_batch(
                 "spend_cents": int(cents or 0),
                 "last_purchase_at": None,
                 "subscription_status": sub_status,
-                "expired_at": sub_expires.isoformat() if sub_expires else None,
+                "expired_at": _iso_utc(sub_expires),
             }
 
         # Last purchase timestamp — single grouped MAX query.
@@ -404,7 +411,7 @@ async def fans_spend_batch(
                 "subscription_status": None,
                 "expired_at": None,
             })
-            entry["last_purchase_at"] = ts.isoformat() if ts else None
+            entry["last_purchase_at"] = _iso_utc(ts)
 
     return {"spend": out}
 
@@ -467,37 +474,145 @@ async def get_fan_ai_status(account_id: str, fan_id: int) -> dict[str, Any]:
     Read-only. No sends, no writes, no OF calls.
     """
     assert_account_owned(account_id)
+    from automations._common import account_ai_config_scope
+    with account_ai_config_scope():
+        return await _get_fan_ai_status(account_id, fan_id)
+
+
+async def _get_fan_ai_status(account_id: str, fan_id: int) -> dict[str, Any]:
     # Imported here, not at module import: fans.py is loaded by the relay on boot and
     # ai_chatter pulls in the LLM client + the whole offer engine behind it.
     from automations import ai_chatter as ac
+    from automations import _reply_owner
+    from automations import _script_catalog as _sc_cat
+    from automations import _script_fsm as _sc_fsm
     from automations import rhythm
     from automations import upsell
 
     now = datetime.utcnow()
+    aid = str(account_id)
+    fid = int(fan_id)
     cfg = await ac._load_config(account_id)
-    engine_on = bool(cfg.get("enabled"))
-    gate_on = bool(cfg.get("qualification_gate_enabled"))
+    # Not fresh: the scope above is new per request, so this shares `_load_config`'s
+    # one account_ai_config read instead of issuing a second.
+    owner_st = await _reply_owner.load_owner_state(account_id)
+    account_halted = owner_st.mode in ("draining", "off")
+    script_owns_fan = (
+        False if account_halted
+        else bool(await _reply_owner.filter_fans_for_kind(
+            account_id, "script_chatter", [fid], assign=False, state=owner_st
+        ))
+    )
+    sc_cfg = _sc_cat.merge_script_config(owner_st.config) if script_owns_fan else None
+    if account_halted:
+        engine_on = False
+    elif script_owns_fan:
+        engine_on = bool(sc_cfg and sc_cfg.get("enabled"))
+    else:
+        engine_on = bool(cfg.get("enabled"))
+    gate_on = False if (script_owns_fan or account_halted) else bool(cfg.get("qualification_gate_enabled"))
+
+    from automations import _language as _lang
+    from automations import teaser_select as _teaser
+
+    _FAN_KEYS = ("only_fan_ids", "force_ids", "refill_ids", "fan_ids", "nudge_fan_ids")
+    # Only jobs that CAN be fan-scoped — a bulk sweep (auto_stories, scrape_chats without
+    # ids, mass sends) is never "this fan's next action" even if his id appears somewhere
+    # in its payload. Combined with the JSON parse below, this is what stops another
+    # fan's job showing up on his strip. (tip_reward IS fan-scoped — on_inbound_tip.)
+    _FAN_KINDS = ("ai_chatter", "script_chatter", "welcome_chatter_for_info", "send_welcome",
+                  "send_followup", "autoreply", "gen_info", "tip_reward")
+
+    # The teaser, burst cap, ladder and rhythm belong to ai_chatter; none of them speak
+    # for a fan script_chatter owns.
+    tcfg = (None if (script_owns_fan or account_halted)
+            else await _teaser.convo_teaser_config(account_id))
+    cadence_on = False if script_owns_fan else bool(cfg.get("cadence_enabled"))
+    gap_min = int(cfg.get("session_gap_minutes") or 60)
+    quota_on = cadence_on and bool(cfg.get("daily_quota_enabled"))
+    tstate: dict[str, Any] = {}
+    teaser_msgs_since = 0
+    teaser_max_paid_cents = 0
+    cand = None
+    leash = None
 
     async with get_session() as s:
         fan = (await s.execute(select(Fan).where(
-            Fan.account_id == str(account_id), Fan.fan_id == int(fan_id)))).scalar_one_or_none()
+            Fan.account_id == aid, Fan.fan_id == fid))).scalar_one_or_none()
+        is_blacklisted = (await s.execute(
+            select(Blacklist.fan_id).where(Blacklist.fan_id == fid).limit(1)
+        )).scalar_one_or_none() is not None
+        reason = (await s.execute(
+            select(SkipList.reason).where(SkipList.account_id == aid, SkipList.fan_id == fid)
+        )).scalar_one_or_none()
+        lad = (await s.execute(
+            select(LadderState).where(LadderState.account_id == aid, LadderState.fan_id == fid)
+        )).scalar_one_or_none()
+        rst = (await s.execute(
+            select(RhythmState).where(RhythmState.account_id == aid, RhythmState.fan_id == fid)
+        )).scalar_one_or_none()
+        if script_owns_fan:
+            lad = rst = None
+        # `_NO_MONEY` rather than a hand-written tuple: `_Money` has been widened
+        # twice, and the literal that stood here was already the wrong arity.
+        human = (await ac._human_money_signals(aid, [fid], now, session=s)).get(
+            fid, ac._NO_MONEY)
+        offers_q = select(ContentOffer).where(
+            ContentOffer.account_id == aid,
+            ContentOffer.fan_id == fid,
+            ContentOffer.status == "open")
+        if script_owns_fan or account_halted:
+            offers_q = offers_q.order_by(ContentOffer.id.desc())
+        else:  # ai_chatter's own offers only, as `_open_offers` reads them
+            offers_q = offers_q.where(
+                ContentOffer.issuer_kind.is_(None)
+                | (ContentOffer.issuer_kind == "ai_chatter")).order_by(ContentOffer.id)
+        open_offers = list((await s.execute(offers_q)).scalars().all())
+        if cadence_on or gate_on:
+            cand = (await ac._gather(
+                account_id, {fid}, session_gap_min=gap_min,
+                day_window=ac.QUOTA_WINDOW if quota_on else None,
+                session=s)).get(fid)
+        if cadence_on and cand is not None:
+            leash = await ac.read_leash(
+                account_id, fid, cand, cfg=cfg, now=now,
+                pending=(open_offers[0] if open_offers else None),
+                session=s)
+        if tcfg and fan is not None:
+            tstate = _teaser.teaser_state(fan)
+            since_at: datetime | None = None
+            if tstate.get("at"):
+                try:
+                    since_at = datetime.fromisoformat(str(tstate["at"]))
+                except (TypeError, ValueError):
+                    since_at = None
+            teaser_msgs_since = await ac._fan_msgs_since(aid, fid, since_at, session=s)
+            if tcfg.get("adaptive"):
+                teaser_max_paid_cents = (await ac._paid_ppv_facts(aid, fid, session=s))[0]
+        caps_ok = await ac._offer_caps_ok(aid, fid, cfg, session=s) if gate_on else None
+        paid7 = await ac._paid_cents_7d(aid, fid, now, session=s) if gate_on else 0
+        job_rows = (await s.execute(
+            select(ScheduledJob.kind, ScheduledJob.run_at, ScheduledJob.payload_json)
+            .where(ScheduledJob.account_id == aid,
+                   ScheduledJob.status.in_(("pending", "running")),
+                   ScheduledJob.kind.in_(_FAN_KINDS),
+                   ScheduledJob.payload_json.like(f"%{fid}%"))
+            .order_by(ScheduledJob.run_at.asc()).limit(25))).all()
+        call = (await s.execute(
+            select(GrokCall.called_at, GrokCall.model, GrokCall.purpose,
+                   GrokCall.cost_cents)
+            .where(GrokCall.account_id == aid,
+                   GrokCall.fan_id == fid)
+            .order_by(GrokCall.called_at.desc()).limit(1))).first()
+        spend_today = (await s.execute(
+            select(func.count(), func.coalesce(func.sum(GrokCall.cost_cents), 0))
+            .where(GrokCall.account_id == aid,
+                   GrokCall.fan_id == fid,
+                   GrokCall.called_at >= now - timedelta(days=1)))).first()
 
-    from automations import _language as _lang
     _lang_resolved = _lang.resolve_language(
-        await _lang.load_account_language(account_id),
+        cfg.get("_account_lang") or "en",
         fan.language if fan is not None else None)
-
-    blacklist, skip_reasons = await ac._load_stop_lists(account_id)
-    reason = skip_reasons.get(int(fan_id))
-    ladders = await ac._load_ladders(account_id, [int(fan_id)])
-    rstates = await ac._load_rhythm(account_id, [int(fan_id)])
-    lad = ladders.get(int(fan_id))
-    rst = rstates.get(int(fan_id))
-    # `_NO_MONEY` rather than a hand-written tuple: `_Money` has been widened
-    # twice, and the literal that stood here was already the wrong arity.
-    human = (await ac._human_money_signals(account_id, [int(fan_id)], now)).get(
-        int(fan_id), ac._NO_MONEY)
-    open_offers = await ac._open_offers(account_id, int(fan_id))
 
     def _iso(dt: datetime | None) -> str | None:
         return dt.isoformat() + "Z" if dt is not None else None
@@ -537,66 +652,80 @@ async def get_fan_ai_status(account_id: str, fan_id: int) -> dict[str, Any]:
 
     # ── The gates, in run()'s order. First hit wins: a later gate may only speak if
     # nothing before it did. The SENTENCES live in fan_status_copy.
-    badge = copy.standing_badge(
-        engine_on=engine_on,
-        blacklisted=int(fan_id) in blacklist,
-        # ⚠️ ASK THE ENGINE, never re-list the exemptions here. This line used to spell
-        # out `reason not in _GRADUATION_SKIPS` and stopped there, missing the
-        # engage_old_fans lift — so 96 fans on one account showed "Skipped
-        # (old_fan_pre_ai)" while ai_chatter was engaging them, and because the badge
-        # returns on its first hit, their REAL state (a rhythm break) became
-        # unreachable. Exactly the drift this function's docstring forbids.
-        skip_reason=(reason if ac.skip_reason_blocks(
-            reason, engage_old_fans=bool(cfg.get("engage_old_fans"))) else None),
-        rhythm_wake_at=rhythm_wake,
-        paused_until=_future(fan.automation_paused_until if fan is not None else None),
-        companion_until=_future(lad.companion_until if lad is not None else None),
-        # ONE value, not two: both halves are derived together from `rhythm_wake`
-        # above, and passing the context while forgetting `asleep` would label a
-        # sleeping thread "On a break" with nothing to catch it. See `RhythmAway`.
-        rhythm_away=copy.RhythmAway(
-            context=(rst.context if rst is not None else None),
-            asleep=rhythm_asleep))
+    if account_halted:
+        badge = copy.Badge(
+            "off",
+            "Draining" if owner_st.mode == "draining" else "AI off",
+            (
+                "Account is draining open offers before switching engines."
+                if owner_st.mode == "draining"
+                else "Automated chat replies are turned off for this account."
+            ),
+        )
+    elif not script_owns_fan:
+        badge = copy.standing_badge(
+            engine_on=engine_on,
+            blacklisted=is_blacklisted,
+            # ⚠️ ASK THE ENGINE, never re-list the exemptions here. This line used to spell
+            # out `reason not in _GRADUATION_SKIPS` and stopped there, missing the
+            # engage_old_fans lift — so 96 fans on one account showed "Skipped
+            # (old_fan_pre_ai)" while ai_chatter was engaging them, and because the badge
+            # returns on its first hit, their REAL state (a rhythm break) became
+            # unreachable. Exactly the drift this function's docstring forbids.
+            skip_reason=(reason if ac.skip_reason_blocks(
+                reason, engage_old_fans=bool(cfg.get("engage_old_fans"))) else None),
+            rhythm_wake_at=rhythm_wake,
+            paused_until=_future(fan.automation_paused_until if fan is not None else None),
+            companion_until=_future(lad.companion_until if lad is not None else None),
+            # ONE value, not two: both halves are derived together from `rhythm_wake`
+            # above, and passing the context while forgetting `asleep` would label a
+            # sleeping thread "On a break" with nothing to catch it. See `RhythmAway`.
+            rhythm_away=copy.RhythmAway(
+                context=(rst.context if rst is not None else None),
+                asleep=rhythm_asleep))
+    else:
+        from automations._common import HARD_SKIP_REASONS
+        sc_skip_reasons = HARD_SKIP_REASONS | {"unreachable"}
+        sc_skip = reason if (reason and reason in sc_skip_reasons) else None
+        badge = copy.standing_badge(
+            engine_on=engine_on,
+            blacklisted=is_blacklisted,
+            skip_reason=sc_skip,
+            rhythm_wake_at=None,
+            paused_until=_future(fan.automation_paused_until if fan is not None else None),
+            companion_until=None,
+            rhythm_away=copy.RhythmAway(context=None, asleep=False),
+        )
 
     # The engine that owns this fan. A payer welcome_chatter_for_info graduated ('spent') belongs to
     # the upseller — that's precisely the fan it exists for.
-    engine = "ai_chatter"
-    if not engine_on:
+    if account_halted:
         engine = "none"
-    elif open_offers or human.ask is not None or (
-            lad is not None and lad.status in (upsell.STATUS_OPEN, upsell.STATUS_HOT)):
-        engine = "ai_upseller"
+    elif script_owns_fan:
+        engine = "script_chatter" if engine_on else "none"
+        if engine_on and badge.state == "active":
+            sc_snap = await _sc_cat.load_fan_snapshot(account_id, int(fan_id), now=now)
+            if sc_snap.phase == _sc_fsm.PHASE_HOLD_HUMAN:
+                badge = copy.Badge(
+                    "paused",
+                    "Waiting on human",
+                    "Script Chatter placed this thread on human hold until a chatter steps in or resumes it.",
+                )
+    else:
+        engine = "ai_chatter"
+        if not engine_on:
+            engine = "none"
+        elif open_offers or human.ask is not None or (
+                lad is not None and lad.status in (upsell.STATUS_OPEN, upsell.STATUS_HOT)):
+            engine = "ai_upseller"
 
     # ── The reply budget. NOT the same thing as a break, and conflating them would be
     # a lie: the CAP is deterministic (she goes quiet after N replies in a burst, until
     # a session-gap of silence resets it or a buying signal upgrades her tier), while a
     # BREAK is a random "she's a person" pause that only ever rolls on a COLD thread.
     # A live ask or a recent purchase makes the thread break-proof outright.
-    cadence_on = bool(cfg.get("cadence_enabled"))
-    gap_min = int(cfg.get("session_gap_minutes") or 60)
-    # ONE gather for the whole endpoint. It was called twice (cadence + gate), and
-    # _gather is a full-thread scan with no LIMIT — two of them per 15s poll, per open
-    # chat, on the same to_thread pool that serves live OF sends (see the relay
-    # threadpool-starvation note). `session_gap_min` only populates session_out_n; every
-    # field the gate reads is identical, so the cadence gather is a strict superset.
-    # Item 21c — the daily quota sits above the burst cap and needs its own (rolling
-    # 24h) reply count, so ask the same single gather for it rather than adding a pass.
-    quota_on = cadence_on and bool(cfg.get("daily_quota_enabled"))
-    cand = None
-    if cadence_on or gate_on:
-        cand = (await ac._gather(
-            account_id, {int(fan_id)}, session_gap_min=gap_min,
-            day_window=ac.QUOTA_WINDOW if quota_on else None)).get(int(fan_id))
     cadence: dict[str, Any] = {"enabled": cadence_on}
-    if cadence_on and cand is not None:
-        # ASK the leash; never re-run it here. This was eight calls inlined in a
-        # specific order — spend windows, both gates, the burst gate's `tier`
-        # threaded into the quota gate — and every time that pipeline was retyped
-        # the drawer drifted from the bot. `read_leash` is the one home for the
-        # ordering; this endpoint's job is to RENDER the verdict, nothing else.
-        leash = await ac.read_leash(
-            account_id, int(fan_id), cand, cfg=cfg, now=now,
-            pending=(open_offers[0] if open_offers else None))
+    if cadence_on and cand is not None and leash is not None:
         cadence = copy.burst_payload(
             tier=leash.tier, used=leash.used, cap=leash.cap, stopped=leash.stopped,
             gap_min=gap_min, last_message_at=leash.last_message_at)
@@ -626,16 +755,7 @@ async def get_fan_ai_status(account_id: str, fan_id: int) -> dict[str, Any]:
     # choosing PHOTOS, which costs OF folder resolution and a dedup read. This
     # endpoint promises no OF calls.
     teaser: dict[str, Any] | None = None
-    from automations import teaser_select as _teaser
-    tcfg = await _teaser.convo_teaser_config(account_id)
     if tcfg and fan is not None:
-        tstate = _teaser.teaser_state(fan)
-        since_at: datetime | None = None
-        if tstate.get("at"):
-            try:
-                since_at = datetime.fromisoformat(str(tstate["at"]))
-            except (TypeError, ValueError):
-                since_at = None
         # The sender HALVES the gap to 10 when she has no offer working (ai_chatter
         # ~L5425), which is the difference between "in 3" and "in 13" on the strip.
         # Mirrored on `pending` only: the other half of its condition is whether she
@@ -648,13 +768,9 @@ async def get_fan_ai_status(account_id: str, fan_id: int) -> dict[str, Any]:
             sold = await ac._teaser_sold(account_id, int(fan_id), int(tstate["last_msg"]))
         teaser = _teaser.convo_teaser_forecast(
             tcfg=tcfg, state=tstate,
-            msgs_since=await ac._fan_msgs_since(account_id, int(fan_id), since_at),
+            msgs_since=teaser_msgs_since,
             last_sold=sold,
-            max_paid_cents=((await ac._paid_ppv_facts(account_id, int(fan_id)))[0]
-                            if tcfg.get("adaptive") else 0))
-
-    # Why she can't put a price in front of him even when she's talking.
-    caps_ok = await ac._offer_caps_ok(account_id, int(fan_id), cfg) if gate_on else None
+            max_paid_cents=teaser_max_paid_cents)
 
     # (1) The next thing already SCHEDULED for this fan — a deferred reply is pending
     # work, not silence, and it looked exactly like silence until now.
@@ -665,13 +781,6 @@ async def get_fan_ai_status(account_id: str, fan_id: int) -> dict[str, Any]:
     # his id happens to appear inside one of them. Prefilter in SQL, then PARSE the JSON
     # and confirm the id sits in a fan-scoped field. A status badge that confidently
     # reports another fan's job is worse than one that reports nothing.
-    _FAN_KEYS = ("only_fan_ids", "force_ids", "refill_ids", "fan_ids", "nudge_fan_ids")
-    # Only jobs that CAN be fan-scoped — a bulk sweep (auto_stories, scrape_chats without
-    # ids, mass sends) is never "this fan's next action" even if his id appears somewhere
-    # in its payload. Combined with the JSON parse below, this is what stops another
-    # fan's job showing up on his strip. (tip_reward IS fan-scoped — on_inbound_tip.)
-    _FAN_KINDS = ("ai_chatter", "welcome_chatter_for_info", "send_welcome", "send_followup",
-                  "autoreply", "gen_info", "tip_reward")
 
     def _has_fan(p: dict, fid: int) -> bool:
         # EVERY coercion is guarded — a hand-inserted / legacy payload with a string id
@@ -693,16 +802,8 @@ async def get_fan_ai_status(account_id: str, fan_id: int) -> dict[str, Any]:
                     continue
         return False
 
-    async with get_session() as s:
-        rows = (await s.execute(
-            select(ScheduledJob.kind, ScheduledJob.run_at, ScheduledJob.payload_json)
-            .where(ScheduledJob.account_id == str(account_id),
-                   ScheduledJob.status.in_(("pending", "running")),
-                   ScheduledJob.kind.in_(_FAN_KINDS),
-                   ScheduledJob.payload_json.like(f"%{int(fan_id)}%"))
-            .order_by(ScheduledJob.run_at.asc()).limit(25))).all()
     next_action = None
-    for kind, run_at, payload in rows:
+    for kind, run_at, payload in job_rows:
         try:
             p = json.loads(payload or "{}")
         except Exception:
@@ -730,25 +831,12 @@ async def get_fan_ai_status(account_id: str, fan_id: int) -> dict[str, Any]:
     # (3) The 7-day spend brake — past the cap he is not silenced, he stops being
     # CHARGED (COMPANION for the window). Silent until you know to look for it.
     cap7 = int(cfg.get("spend_velocity_cap_7d_cents") or upsell.SPEND_VELOCITY_CAP_7D)
-    paid7 = await ac._paid_cents_7d(account_id, int(fan_id), now) if gate_on else 0
     spend_7d = {"paid_cents": int(paid7), "cap_cents": cap7 or None,
                 "capped": bool(cap7 and paid7 >= cap7)}
 
     # (4) Is she even THINKING about him — the last LLM call on this fan.
     # NB: grok_calls.cost_cents actually holds MILLICENTS (cents x100); stats.py
     # relabels it. Divide, or every cost on this strip is 100x too big.
-    async with get_session() as s:
-        call = (await s.execute(
-            select(GrokCall.called_at, GrokCall.model, GrokCall.purpose,
-                   GrokCall.cost_cents)
-            .where(GrokCall.account_id == str(account_id),
-                   GrokCall.fan_id == int(fan_id))
-            .order_by(GrokCall.called_at.desc()).limit(1))).first()
-        spend_today = (await s.execute(
-            select(func.count(), func.coalesce(func.sum(GrokCall.cost_cents), 0))
-            .where(GrokCall.account_id == str(account_id),
-                   GrokCall.fan_id == int(fan_id),
-                   GrokCall.called_at >= now - timedelta(days=1)))).first()
     llm = {
         "last_at": _iso(call[0]) if call else None,
         "model": call[1] if call else None,
@@ -939,13 +1027,43 @@ async def fan_ppv_history(
             .outerjoin(Employee, Employee.id == Message.sent_by_employee_id)
             .where(
                 Transaction.account_id == account_id,
+                Transaction.fan_id.is_not(None),
                 Transaction.fan_id == fan_id,
-                Transaction.kind == "ppv_message",
+                # Unary `+` keeps SQLite on partial `ix_tx_fan_time`
+                # (account_id, fan_id, occurred_at) instead of scanning all
+                # account PPVs via `ix_tx_kind`.
+                literal_column("+transactions.kind") == "ppv_message",
                 Transaction.amount_cents > 0,
                 Transaction.status.notin_(_NON_REVENUE_STATUSES),
             )
             .order_by(Transaction.occurred_at.desc())
             .limit(limit)
+        )).all()
+
+        # Per-kind lifetime totals for the drawer's stats grid. OF's
+        # subscribedOnData.{tips,messages,posts}Summ is the primary source,
+        # but it's frequently missing on long-tenure / banned / hidden
+        # accounts — fall back to our ledger so the grid never shows "—" for
+        # a fan who clearly has activity. Sum over ALL transactions (not just
+        # the limited PPV list above); counts gross-paid (`amount > 0`,
+        # status NOT chargeback/refund/failed) so pending payouts are included
+        # — consistent with the chart above.
+        breakdown_rows = (await s.execute(
+            select(
+                Transaction.kind,
+                func.sum(Transaction.amount_cents),
+                func.max(Transaction.occurred_at),
+            )
+            .where(
+                Transaction.account_id == account_id,
+                Transaction.fan_id.is_not(None),
+                Transaction.fan_id == fan_id,
+                Transaction.amount_cents > 0,
+                Transaction.status.notin_(_NON_REVENUE_STATUSES),
+            )
+            # Unary `+` prevents SQLite from scanning all account rows on
+            # `ix_tx_kind` just to avoid sorting one fan's handful of kinds.
+            .group_by(literal_column("+transactions.kind"))
         )).all()
 
     items = [
@@ -956,10 +1074,8 @@ async def fan_ppv_history(
             "net_cents": int(r.net_cents) if r.net_cents is not None else None,
             "fee_cents": int(r.fee_cents) if r.fee_cents is not None else None,
             "vat_cents": int(r.vat_cents) if r.vat_cents is not None else None,
-            "purchased_at": r.occurred_at.isoformat() if r.occurred_at else None,
-            "sent_at": r.sent_at.isoformat() if r.sent_at else (
-                r.occurred_at.isoformat() if r.occurred_at else None
-            ),
+            "purchased_at": _iso_utc(r.occurred_at),
+            "sent_at": _iso_utc(r.sent_at or r.occurred_at),
             "sent_by_employee_id": (
                 int(r.sent_by_employee_id) if r.sent_by_employee_id is not None else None
             ),
@@ -968,29 +1084,6 @@ async def fan_ppv_history(
         }
         for r in reversed(rows)
     ]
-    # Per-kind lifetime totals for the drawer's stats grid. OF's
-    # subscribedOnData.{tips,messages,posts}Summ is the primary source,
-    # but it's frequently missing on long-tenure / banned / hidden
-    # accounts — fall back to our ledger so the grid never shows "—" for
-    # a fan who clearly has activity. Sum over ALL transactions (not just
-    # the limited PPV list above); counts gross-paid (`amount > 0`,
-    # status NOT chargeback/refund/failed) so pending payouts are included
-    # — consistent with the chart above.
-    async with get_session() as s2:
-        breakdown_rows = (await s2.execute(
-            select(
-                Transaction.kind,
-                func.sum(Transaction.amount_cents),
-                func.max(Transaction.occurred_at),
-            )
-            .where(
-                Transaction.account_id == account_id,
-                Transaction.fan_id == fan_id,
-                Transaction.amount_cents > 0,
-                Transaction.status.notin_(_NON_REVENUE_STATUSES),
-            )
-            .group_by(Transaction.kind)
-        )).all()
     tips_cents = 0
     messages_cents = 0
     posts_cents = 0
@@ -1011,10 +1104,7 @@ async def fan_ppv_history(
         # surfaced in the drawer's grid right now — they're aggregated in
         # the `Lifetime spend` figure via subscribedOnData.totalSumm.
 
-    last_purchase_iso = (
-        (last_purchase_dt.isoformat() + ("Z" if last_purchase_dt.tzinfo is None else ""))
-        if last_purchase_dt else None
-    )
+    last_purchase_iso = _iso_utc(last_purchase_dt)
     if items:
         prices = [it["price_cents"] for it in items]
         summary = {

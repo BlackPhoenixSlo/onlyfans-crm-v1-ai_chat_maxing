@@ -50,6 +50,8 @@ import asyncio
 import logging
 from datetime import datetime, timedelta
 
+from curl_cffi import requests as curl_requests
+
 import automation_executor as ax        # _make_client / _parse_iso seams
 from attribution import write_outbound_attribution
 from automation_registry import register
@@ -397,6 +399,8 @@ async def _run_image_reply(account_id: str, payload: dict, cfg: dict, *,
             payload={**payload, "lease_retry": 1},
             run_at=datetime.utcnow() + timedelta(seconds=_LEASE_RETRY_S),
         )
+        import webhook_dispatch as _wd
+        _wd._schedule_wake(_LEASE_RETRY_S)
         log.info("image_reply lease busy, one retry queued account=%s fan=%s in %ds",
                  account_id, fan_id, _LEASE_RETRY_S)
         return {**base, "status": "skipped", "reason": "lease_busy_retry",
@@ -472,14 +476,21 @@ async def _finish_image_reply(account_id: str, fan_id: int, base: dict, result,
     # (and ai_chatter + typos) are on — two un-leased jobs of different kinds. The
     # loser drops one key: bounded to one extra freebie OR one typo-throttle reset,
     # both self-healing on the next message. Accepted as a low-severity exposure.
-    async with get_session() as s:
-        for mid in media_ids:
-            s.add(VaultSend(account_id=str(account_id), fan_id=fan_id, media_id=int(mid),
-                            message_id=int(reward_message_id) if reward_message_id else None,
-                            price_cents=0, sent_at=now))
-        fan = await s.get(Fan, (str(account_id), fan_id))
-        if fan is not None:
-            put_fan_state(fan, _IMAGE_REPLY_STATE_KEY, {"at": now.isoformat()})
+    async def _record() -> None:
+        async with get_session() as s:
+            for mid in media_ids:
+                s.add(VaultSend(account_id=str(account_id), fan_id=fan_id, media_id=int(mid),
+                                message_id=int(reward_message_id) if reward_message_id else None,
+                                price_cents=0, sent_at=now))
+            fan = await s.get(Fan, (str(account_id), fan_id))
+            if fan is not None:
+                put_fan_state(fan, _IMAGE_REPLY_STATE_KEY, {"at": now.isoformat()})
+
+    recorded, _ = await ax.retry_post_wire(
+        _record,
+        label=(f"image_reply: post-wire record account={account_id} fan={fan_id} "
+               f"msg={reward_message_id} media={media_ids}"),
+        logger=log)
 
     # `landed_after_s` is the number the whole pause exists to shape: HIS photo to
     # HER picture, as the fan experienced it — describe, queue, lease wait and write
@@ -501,6 +512,7 @@ async def _finish_image_reply(account_id: str, fan_id: int, base: dict, result,
              payload.get("pace_target_s"), landed_after_s)
     return {**base, "status": "ok", "images_sent": len(media_ids),
             "media_ids": media_ids, "reward_message_id": reward_message_id,
+            **({} if recorded else {"record_failed": True}),
             "held_s": round(held_s, 2),
             "pace_target_s": payload.get("pace_target_s"),
             "landed_after_s": landed_after_s}
@@ -552,6 +564,21 @@ async def _compose_reward_bundle(client, account_id: str, fan_id: int, cfg: dict
                        "matched": list(matched)}
 
 
+def _is_retryable_undelivered_error(exc: BaseException) -> bool:
+    if ax.is_pre_dispatch_abort(exc):
+        return True
+    if isinstance(exc, curl_requests.exceptions.ProxyError) and "CONNECT tunnel failed" in str(exc):
+        return True
+    resp = getattr(exc, "response", None)
+    status = getattr(resp, "status_code", None)
+    if status in (401, 429):
+        return True
+    if status == 400:
+        body = f"{exc}\n{getattr(resp, 'text', '') or ''}".lower()
+        return ax._RATE_LIMIT_MARK in body
+    return False
+
+
 @register("tip_reward")
 async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     payload = payload or {}
@@ -579,11 +606,12 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             res = await _run_image_reply(account_id, payload, cfg, dry_run=dry_run)
             return res
         except BaseException as exc:
-            # A TEARDOWN — a cancel, a SIGINT, a SystemExit — is not an exit the
-            # picture took: the executor parks the job and re-runs it, and THAT
-            # run's own exit hands the words off after the picture. An ordinary
+            # A TEARDOWN — a cancel, a SIGINT, a SystemExit — before the picture
+            # left is not an exit it took: the executor re-runs the job, and THAT
+            # run's own exit hands the words off after the picture. After the wire
+            # the job is parked for good, so this is its last exit. An ordinary
             # Exception is an exit (the picture failed) and still hands off.
-            teardown = not isinstance(exc, Exception)
+            teardown = not isinstance(exc, Exception) and not ax.is_uncertain_send(exc)
             raise
         finally:
             # TWO exceptions to "every exit hands off", for the same reason: the
@@ -592,7 +620,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             # we queued ourselves a retry; (2) a teardown, which the executor
             # re-runs. In both, the later run's own exit hands off.
             if not teardown and (res or {}).get("reason") != "lease_busy_retry":
-                await _hand_off_words(account_id, payload)
+                await asyncio.shield(_hand_off_words(account_id, payload))
 
     force = bool(payload.get("force"))               # bypass idempotency (manual re-reward)
 
@@ -604,85 +632,229 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     fan_id = int(fan_id)
     tip_message_id = int(tip_message_id) if tip_message_id is not None else None
 
-    cfg = await _load_config(account_id)
-    if not cfg.get("enabled"):
-        return {"status": "skipped", "reason": "disabled"}
+    _TIP_LEASE_RETRY_S = 15
+    # Must outlast an orphaned FanLease (_LEASE_TTL_S = 900s) so a crashed holder
+    # never causes a paid tip reward to exhaust retries and drop permanently.
+    _TIP_MAX_LEASE_RETRIES = 40
+    _TIP_LEASE_RETRY_HORIZON_S = ax._LEASE_TTL_S + 180
 
-    # ONLY an operator stop blocks a reward (hand-restrict / OF-restrict / muted
-    # peer-creator) — a man who just PAID gets his reward regardless of what the
-    # ladder classifier concluded about him. `force` (manual re-reward) bypasses.
-    if not force:
-        async with get_session() as s:
-            fan = await s.get(Fan, (str(account_id), fan_id))
-        if fan_id in await load_operator_stop_ids(account_id) or should_skip_muted_creator(fan):
-            return {"status": "skipped", "reason": "restricted", "fan_id": fan_id}
-
-    # Idempotency: one reward per tip (webhooks replay). `force` re-rewards.
-    if tip_message_id is not None and not force and await _already_rewarded(account_id, tip_message_id):
-        return {"status": "skipped", "reason": "already_rewarded", "tip_message_id": tip_message_id}
-
-    count = _media_count(tip_cents, cfg)
-    window_sum = await _window_tip_sum(account_id, fan_id, cfg.get("window_hours") or 72)
-    basis_cents = max(tip_cents, window_sum)
-    tier = _pick_tier(basis_cents, cfg)
-    tier_name = tier.get("name") if tier else None
-    folders = [f for f in (tier.get("folders") if tier else []) if str(f).strip()]
-
-    base = {
-        "fan_id": fan_id, "tip_cents": tip_cents, "window_sum_cents": window_sum,
-        "basis_cents": basis_cents, "tier": tier_name, "image_count": count,
-        "dry_run": dry_run,
-    }
-    if not folders:
-        # No tier folders configured for this basis → nothing to send. Still log the
-        # tip so a misconfig doesn't make us re-scan it every webhook replay.
-        if not dry_run and tip_message_id is not None:
-            await _record_reward(account_id, fan_id, tip_message_id=tip_message_id,
-                                 tip_cents=tip_cents, basis_cents=basis_cents,
-                                 tier_name=tier_name, media_ids=[],
-                                 reward_message_id=None, body="")
-        return {**base, "status": "skipped", "reason": "no_folders", "images_sent": 0}
-
-    client = await asyncio.to_thread(ax._make_client, account_id)
-    seen = await seen_media(account_id, fan_id)
-    media_ids, base["bundle"] = await _compose_reward_bundle(
-        client, account_id, fan_id, cfg, folders, count, seen)
-
-    if not media_ids:
-        # Fan has already received every item in the tier's folders. Record a
-        # zero-media reward so we stop re-scanning this tip.
-        if not dry_run and tip_message_id is not None:
-            await _record_reward(account_id, fan_id, tip_message_id=tip_message_id,
-                                 tip_cents=tip_cents, basis_cents=basis_cents,
-                                 tier_name=tier_name, media_ids=[],
-                                 reward_message_id=None, body="")
-        return {**base, "status": "ok", "reason": "no_unseen_media", "images_sent": 0}
-
-    caption = apply_word_restriction(str(cfg.get("caption") or ""))
-
-    if dry_run:
-        return {**base, "status": "ok", "images_sent": len(media_ids),
-                "media_ids": media_ids, "would_send": True}
-
-    try:
-        result = await asyncio.to_thread(
-            lambda: client.send_message(fan_id, caption, media_files=media_ids, price=0)
+    async def _finish_tip_res(status: str, *, msg_id: int | None = None) -> None:
+        if dry_run or force or tip_message_id is None:
+            return
+        from . import _effect_reservations as _er
+        await _er.complete_effect_by_key(
+            account_id, fan_id, f"tip:{tip_message_id}", "tip_reward",
+            status=status, provider_message_id=msg_id,
         )
-    except Exception as e:
-        log.warning("tip_reward send failed account=%s fan=%s", account_id, fan_id, exc_info=True)
-        return {**base, "status": "error", "images_sent": 0, "error": repr(e)[:300]}
 
-    reward_message_id = result.get("id") if isinstance(result, dict) else None
-    await _record_reward(account_id, fan_id, tip_message_id=tip_message_id,
-                         tip_cents=tip_cents, basis_cents=basis_cents,
-                         tier_name=tier_name, media_ids=media_ids,
-                         reward_message_id=reward_message_id, body=caption)
+    res_status: str | None = None
+    res_msg_id: int | None = None
+    lease_tok: str | None = None
+    marking_sent = False
+    wire_attempted = False
+    try:
+        cfg = await _load_config(account_id)
+        if not cfg.get("enabled"):
+            res_status = "cancelled"
+            return {"status": "skipped", "reason": "disabled"}
 
-    log.info("tip_reward sent account=%s fan=%s tip=%s basis=%s tier=%s images=%d msg=%s",
-             account_id, fan_id, tip_cents, basis_cents, tier_name, len(media_ids),
-             reward_message_id)
-    return {**base, "status": "ok", "images_sent": len(media_ids),
-            "media_ids": media_ids, "reward_message_id": reward_message_id}
+        # ONLY an operator stop blocks a reward (hand-restrict / OF-restrict / muted
+        # peer-creator) — a man who just PAID gets his reward regardless of what the
+        # ladder classifier concluded about him. `force` (manual re-reward) bypasses.
+        if not force:
+            async with get_session() as s:
+                fan = await s.get(Fan, (str(account_id), fan_id))
+            if fan_id in await load_operator_stop_ids(account_id) or should_skip_muted_creator(fan):
+                res_status = "cancelled"
+                return {"status": "skipped", "reason": "restricted", "fan_id": fan_id}
+
+        # Idempotency: one reward per tip (webhooks replay). `force` re-rewards.
+        if tip_message_id is not None and not force and await _already_rewarded(account_id, tip_message_id):
+            res_status = "confirmed"
+            return {"status": "skipped", "reason": "already_rewarded", "tip_message_id": tip_message_id}
+
+        # `reply_owner=NULL` accounts have no script bot to serialize with, and a
+        # paid reward there must not wait behind an ordinary chat turn's lease.
+        from . import _reply_owner
+        if not dry_run and (
+            await _reply_owner.load_owner_state(account_id, fresh=True)
+        ).mode is not None:
+            lease_tok = await ax.acquire_fan_lease_token(account_id, fan_id, "tip_reward")
+            if lease_tok is None:
+                from db.models import FanLease
+                retries = int(payload.get("lease_retry") or 0)
+                now = datetime.utcnow()
+                first_wait_raw = payload.get("lease_retry_started_at")
+                try:
+                    started_at = (
+                        datetime.fromisoformat(str(first_wait_raw))
+                        if first_wait_raw else now
+                    )
+                except ValueError:
+                    started_at = now
+                elapsed_s = max(0.0, (now - started_at).total_seconds())
+                async with get_session() as s:
+                    lease_row = await s.get(FanLease, (str(account_id), fan_id))
+                    leased_until = lease_row.leased_until if lease_row is not None else None
+                if retries < _TIP_MAX_LEASE_RETRIES or elapsed_s < _TIP_LEASE_RETRY_HORIZON_S:
+                    if tip_message_id is not None and not force:
+                        from . import _effect_reservations as _er
+                        await _er.touch_effect_by_key(
+                            account_id, fan_id, f"tip:{tip_message_id}", "tip_reward"
+                        )
+                    # Schedule past the current lease expiry when known (capped to
+                    # 120s so an early lease release is picked up promptly too).
+                    base_wait = min(60.0, _TIP_LEASE_RETRY_S * (1.0 if retries < 6 else 2.0))
+                    next_at = now + timedelta(seconds=base_wait)
+                    if leased_until is not None and leased_until > now:
+                        lease_clear_at = leased_until + timedelta(seconds=2)
+                        next_at = min(lease_clear_at, now + timedelta(seconds=120))
+                        if next_at < now + timedelta(seconds=_TIP_LEASE_RETRY_S):
+                            next_at = now + timedelta(seconds=_TIP_LEASE_RETRY_S)
+                    await ax.enqueue_job(
+                        account_id, "tip_reward",
+                        payload={
+                            **payload,
+                            "lease_retry": retries + 1,
+                            "lease_retry_started_at": started_at.isoformat(),
+                        },
+                        run_at=next_at,
+                    )
+                    log.info("tip_reward lease busy, retry %d queued for %s account=%s fan=%s",
+                             retries + 1, next_at.isoformat(), account_id, fan_id)
+                    return {"status": "skipped", "reason": "lease_busy_retry",
+                            "fan_id": fan_id, "retry": retries + 1}
+                res_status = "failed"
+                return {"status": "skipped", "reason": "lease_busy", "fan_id": fan_id}
+
+        if tip_message_id is not None and not force:
+            if await _already_rewarded(account_id, tip_message_id):
+                res_status = "confirmed"
+                return {"status": "skipped", "reason": "already_rewarded", "tip_message_id": tip_message_id}
+            # Guard against executor retry after a successful wire send whose
+            # TipRewardLog write failed: reservation is already `sent`/`confirmed`.
+            from . import _effect_reservations as _er
+            existing_status = await _er.get_effect_status(
+                account_id, fan_id, f"tip:{tip_message_id}", "tip_reward"
+            )
+            if existing_status in ("sent", "confirmed"):
+                log.warning(
+                    "tip_reward_uncertain_or_sent_skip account=%s fan=%s tip=%s status=%s",
+                    account_id, fan_id, tip_message_id, existing_status,
+                )
+                return {"status": "skipped", "reason": "already_sent_unreconciled",
+                        "tip_message_id": tip_message_id}
+
+        count = _media_count(tip_cents, cfg)
+        window_sum = await _window_tip_sum(account_id, fan_id, cfg.get("window_hours") or 72)
+        basis_cents = max(tip_cents, window_sum)
+        tier = _pick_tier(basis_cents, cfg)
+        tier_name = tier.get("name") if tier else None
+        folders = [f for f in (tier.get("folders") if tier else []) if str(f).strip()]
+
+        base = {
+            "fan_id": fan_id, "tip_cents": tip_cents, "window_sum_cents": window_sum,
+            "basis_cents": basis_cents, "tier": tier_name, "image_count": count,
+            "dry_run": dry_run,
+        }
+        if not folders:
+            # No tier folders configured for this basis → nothing to send. Still log the
+            # tip so a misconfig doesn't make us re-scan it every webhook replay.
+            if not dry_run and tip_message_id is not None:
+                await _record_reward(account_id, fan_id, tip_message_id=tip_message_id,
+                                     tip_cents=tip_cents, basis_cents=basis_cents,
+                                     tier_name=tier_name, media_ids=[],
+                                     reward_message_id=None, body="")
+            res_status = "cancelled"
+            return {**base, "status": "skipped", "reason": "no_folders", "images_sent": 0}
+
+        client = await asyncio.to_thread(ax._make_client, account_id)
+        seen = await seen_media(account_id, fan_id)
+        media_ids, base["bundle"] = await _compose_reward_bundle(
+            client, account_id, fan_id, cfg, folders, count, seen)
+
+        if not media_ids:
+            # Fan has already received every item in the tier's folders. Record a
+            # zero-media reward so we stop re-scanning this tip.
+            if not dry_run and tip_message_id is not None:
+                await _record_reward(account_id, fan_id, tip_message_id=tip_message_id,
+                                     tip_cents=tip_cents, basis_cents=basis_cents,
+                                     tier_name=tier_name, media_ids=[],
+                                     reward_message_id=None, body="")
+            res_status = "confirmed"
+            return {**base, "status": "ok", "reason": "no_unseen_media", "images_sent": 0}
+
+        caption = apply_word_restriction(str(cfg.get("caption") or ""))
+
+        if dry_run:
+            return {**base, "status": "ok", "images_sent": len(media_ids),
+                    "media_ids": media_ids, "would_send": True}
+
+        # Persist `sent` BEFORE entering the wire thread, but flip `wire_attempted`
+        # ONLY after that DB write commits: a cancel/error during THIS run's own
+        # pre-wire DB write (`marking_sent and not wire_attempted`) downgrades
+        # `sent` -> `failed`, while an earlier error on a retry NEVER downgrades
+        # a previous run's `sent` reservation.
+        marking_sent = True
+        await _finish_tip_res("sent")
+        wire_attempted = True
+        res_status = "sent"
+        try:
+            result = await asyncio.to_thread(
+                lambda: client.send_message(fan_id, caption, media_files=media_ids, price=0)
+            )
+        except (Exception, ax._PreDispatchAbort) as e:
+            log.warning("tip_reward send failed account=%s fan=%s", account_id, fan_id, exc_info=True)
+            from . import _effect_reservations as _er
+            if not _er.is_uncertain_send_error(e):
+                res_status = "failed"
+                if not dry_run and not force and tip_message_id is not None:
+                    await _er.downgrade_sent_effect(
+                        account_id, fan_id, f"tip:{tip_message_id}", "tip_reward",
+                        status="failed",
+                    )
+            if _is_retryable_undelivered_error(e):
+                raise
+            return {**base, "status": "error", "images_sent": 0, "error": repr(e)[:300]}
+
+        reward_message_id = result.get("id") if isinstance(result, dict) else None
+        res_msg_id = int(reward_message_id) if reward_message_id is not None else None
+        recorded, _ = await ax.retry_post_wire(
+            lambda: _record_reward(account_id, fan_id, tip_message_id=tip_message_id,
+                                   tip_cents=tip_cents, basis_cents=basis_cents,
+                                   tier_name=tier_name, media_ids=media_ids,
+                                   reward_message_id=reward_message_id, body=caption),
+            label=(f"tip_reward: post-wire _record_reward account={account_id} fan={fan_id} "
+                   f"tip_msg={tip_message_id} reward_msg={reward_message_id} media={media_ids}"),
+            logger=log)
+        if recorded:
+            res_status = "confirmed"
+
+        log.info("tip_reward sent account=%s fan=%s tip=%s basis=%s tier=%s images=%d msg=%s",
+                 account_id, fan_id, tip_cents, basis_cents, tier_name, len(media_ids),
+                 reward_message_id)
+        return {**base, "status": "ok" if recorded else "partial",
+                "images_sent": len(media_ids),
+                "media_ids": media_ids, "reward_message_id": reward_message_id}
+    except BaseException:
+        if not wire_attempted:
+            res_status = "failed"
+            if marking_sent and not dry_run and not force and tip_message_id is not None:
+                from . import _effect_reservations as _er
+                await asyncio.shield(_er.downgrade_sent_effect(
+                    account_id, fan_id, f"tip:{tip_message_id}", "tip_reward",
+                    status="failed",
+                ))
+        raise
+    finally:
+        try:
+            if res_status is not None:
+                await asyncio.shield(_finish_tip_res(res_status, msg_id=res_msg_id))
+        finally:
+            if lease_tok is not None:
+                await asyncio.shield(
+                    ax.release_fan_lease(account_id, fan_id, holder="tip_reward", token=lease_tok)
+                )
 
 
 @register("image_reply")

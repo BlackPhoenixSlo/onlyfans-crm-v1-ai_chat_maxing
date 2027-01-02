@@ -10,7 +10,9 @@ const {
   useChatAttributionMock,
   useChatPinnedMock,
   chatMessagesState,
+  drawerPref,
 } = vi.hoisted(() => ({
+  drawerPref: { keepOpen: true },
   relayGet: vi.fn(),
   relayPost: vi.fn(),
   updateMutate: vi.fn(),
@@ -37,6 +39,7 @@ vi.mock("@/lib/relay", () => ({
 }));
 vi.mock("@/lib/mediaUrl", () => ({
   proxyImage: () => null,
+  proxyImageThumb: () => null,
   proxyScrubFrame: () => null,
 }));
 vi.mock("@/lib/perfLog", () => ({
@@ -50,8 +53,8 @@ vi.mock("@/hooks/useRosterCounts", () => ({
   useRosterCountActions: () => ({ refreshOne: vi.fn(), patchLocal: vi.fn() }),
 }));
 vi.mock("@/hooks/useFanDrawerDefault", () => ({
-  readFanDrawerDefault: () => true,
-  useFanDrawerDefault: () => [true, vi.fn()],
+  readFanDrawerDefault: () => drawerPref.keepOpen,
+  useFanDrawerDefault: () => [drawerPref.keepOpen, vi.fn()],
 }));
 vi.mock("@/hooks/useTranslateMode", () => ({ useTranslateMode: () => [false, vi.fn()] }));
 vi.mock("@/hooks/useTranslations", () => ({ useTranslateStatus: () => ({ busy: false, failed: false }) }));
@@ -185,6 +188,7 @@ describe("ChatSurface single FanDrawer across 768px breakpoint", () => {
     useChatAttributionMock.mockClear();
     useChatPinnedMock.mockClear();
     chatMessagesState.data = [{ id: 101, text: "hi", fromUser: { id: 7 } }];
+    drawerPref.keepOpen = true;
   });
   afterEach(() => {
     cleanup();
@@ -293,6 +297,73 @@ describe("ChatSurface single FanDrawer across 768px breakpoint", () => {
         </QueryClientProvider>,
       );
       expect(useChatPinnedMock).toHaveBeenLastCalledWith("acct_1", 7, true);
+    } finally {
+      vp.restore();
+    }
+  });
+
+  it("a manually opened drawer (Keep Open off) survives widening past 768px", async () => {
+    drawerPref.keepOpen = false;
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    qc.setQueryData(["of-user", "acct_1", 7], { id: 7, displayName: "Fan Seven", notice: "initial" });
+    const vp = installViewport(700);
+    try {
+      render(
+        <QueryClientProvider client={qc}>
+          <ChatSurface
+            accountId="acct_1"
+            fanId={7}
+            chat={{ withUser: { id: 7, name: "Fan Seven", username: "fan7" } } as never}
+          />
+        </QueryClientProvider>,
+      );
+      expect(screen.queryByPlaceholderText(/loves bondage/)).toBeNull();
+      fireEvent.click(screen.getByTitle("Open fan profile"));
+      await waitFor(() => expect(screen.getAllByPlaceholderText(/loves bondage/)).toHaveLength(1));
+      const node = screen.getByPlaceholderText(/loves bondage/);
+
+      vp.setWidth(1024);
+      expect(screen.getByPlaceholderText(/loves bondage/)).toBe(node);
+    } finally {
+      vp.restore();
+    }
+  });
+
+  it("an of-user catch-up invalidate refetches the open drawer's profile through useOFUser, not the header's observe-only observer", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    qc.setQueryData(["of-user", "acct_1", 7], { id: 7, displayName: "Fan Seven", notice: "initial" });
+    const vp = installViewport(1024);
+    const ui = () => (
+      <QueryClientProvider client={qc}>
+        <ChatSurface
+          accountId="acct_1"
+          fanId={7}
+          chat={{ withUser: { id: 7, name: "Fan Seven", username: "fan7" } } as never}
+          forceDrawerOpen
+        />
+      </QueryClientProvider>
+    );
+    try {
+      const { rerender } = render(ui());
+      await waitFor(() => expect(screen.getAllByPlaceholderText(/loves bondage/)).toHaveLength(1));
+      // Any ChatSurface update (new message, typing) re-commits the header's
+      // observer AFTER the drawer's useOFUser (parent effects run last).
+      rerender(ui());
+      const profileGets = () =>
+        relayGet.mock.calls.filter(([p]) => String(p) === "/api/of/v2/users/7").length;
+      const before = profileGets();
+      relayGet.mockResolvedValue({ id: 7, displayName: "Fan Seven", notice: "updated" });
+
+      // Same call useInboxRealtime's resume catch-up makes.
+      await act(async () => {
+        await qc.invalidateQueries({ queryKey: ["of-user"], refetchType: "active" });
+      });
+
+      expect(profileGets()).toBe(before + 1);
+      const st = qc.getQueryState(["of-user", "acct_1", 7]);
+      expect(st?.status).toBe("success");
+      expect(st?.error).toBeNull();
+      expect((qc.getQueryData(["of-user", "acct_1", 7]) as { notice?: string }).notice).toBe("updated");
     } finally {
       vp.restore();
     }

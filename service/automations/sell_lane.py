@@ -587,7 +587,7 @@ class SellLane:
         snapshot passes it to `qualify` instead — see `AskCounters`."""
         if self._counters is None:
             from .ai_chatter import _ask_counters
-            by_fan, hour, day = await _ask_counters(self.account_id,
+            by_fan, hour, day, _hooks = await _ask_counters(self.account_id,
                                                     datetime.utcnow())
             self._by_fan = {int(k): int(v) for k, v in (by_fan or {}).items()}
             self._counters = AskCounters(account_hour=int(hour),
@@ -634,23 +634,15 @@ class SellLane:
         if _customs.is_owed(fan):
             return SellVerdict(False, R_CUSTOM_OWED)
 
-        # Signals off his latest message. All three refuse, so the ORDER only picks
-        # which reason gets logged — and the most specific one is the most useful
-        # to whoever reads it. That is why this is not ai_chatter's order: there,
-        # HARD must win because the two carry different CONSEQUENCES (a 12h pause
-        # and a make-right apology vs a kind line), and this module writes none.
-        #
-        # ⚠️ `is_hard_decline` is misnamed for `en`: it returns true for ANY decline
-        # (`classify_decline(...) is not None`), hard, soft or bare-no. That is
-        # exactly what a SELL gate wants — ai_chatter stops selling on all three —
-        # so it is used deliberately, not by mistake.
+        # Signals off his latest message. All refuse, so the ORDER only picks which
+        # reason gets logged. `refuses_a_price` is the brake ai_chatter's discount
+        # reads too: any decline, hard, soft or bare-no, or spend regret.
         text, lang = turn.text or "", turn.lang
-        if _language.detect_spend_regret(text, lang):
-            return SellVerdict(False, R_SPEND_REGRET)
+        if _language.refuses_a_price(text, lang):
+            return SellVerdict(False, R_SPEND_REGRET if _language.detect_spend_regret(text, lang)
+                               else R_DECLINED)
         if upsell.detect_companion_intent(text):   # no es form anywhere yet
             return SellVerdict(False, R_COMPANION)
-        if _language.is_hard_decline(text, lang):
-            return SellVerdict(False, R_DECLINED)
 
         lad = await _load_ladder(self.account_id, fan_id)
         if lad is not None:
@@ -725,7 +717,7 @@ class SellLane:
         last_ask = max((t for t in ((lad.last_ask_at if lad is not None else None),
                                     human_ask_at) if t is not None), default=None)
 
-        ok, why = upsell.qualify(upsell.GateCtx(
+        ctx = upsell.GateCtx(
             fan_id=int(fan_id),
             last_inbound_text=turn.text,
             last_inbound_at=turn.at,
@@ -758,8 +750,12 @@ class SellLane:
             # gate still runs — which the "provenance never lifts a brake" case
             # pins, because the first draft of this DID skip the burst cap.
             inbound_qualifies=bool(turn.wide_ask),
-        ), now)
+        )
+        ok, why = upsell.qualify(ctx, now)
         if not ok and pull and why in _PULL_LIFTS:
+            ceiling = upsell.ceiling_hit(ctx)
+            if ceiling:
+                return False, ceiling
             log.info("sell_lane explicit-ask lifts %s engine=%s account=%s fan=%s",
                      why, self.engine, self.account_id, fan_id)
             return True, f"pull_lifted:{why}"
@@ -902,6 +898,11 @@ class SellLane:
     def _sold(self, fan_id: int, turn: Turn, res: SellResult) -> None:
         self.sold += 1
         self.budget.charge()
+        if self._counters is not None:   # the next fan is gated on this sale too
+            self._by_fan[int(fan_id)] = self._by_fan.get(int(fan_id), 0) + 1
+            self._counters = dataclasses.replace(
+                self._counters, account_hour=self._counters.account_hour + 1,
+                account_day=self._counters.account_day + 1)
         log.info("sell_lane SOLD engine=%s account=%s fan=%s %s n=%s px=%s%s",
                  self.engine, self.account_id, fan_id, res.category, res.n,
                  res.price_cents, _via(turn))
@@ -982,8 +983,10 @@ async def for_run(account_id: str, *, engine: str,
                   permission_key: str | None = None,
                   cfg: dict | None = None,
                   budget: TickBudget | None = None,
-                  instant: bool = False) -> SellLane:
-    """Build the lane for one engine's run. One config read.
+                  instant: bool = False,
+                  fresh: bool = False) -> SellLane:
+    """Build the lane for one engine's run. One config read; `fresh=True`
+    bypasses the run's config memo (lane built after an await mid-run).
 
     The config is the CLOSER's (`ai_chatter_config_json`) and so is the permission
     key, because everything they depend on lives there: the shelf switches, the
@@ -998,6 +1001,6 @@ async def for_run(account_id: str, *, engine: str,
     """
     if cfg is None:
         from .ai_chatter import _load_config
-        cfg = await _load_config(account_id)
+        cfg = await _load_config(account_id, fresh=fresh)
     return SellLane(account_id, engine, cfg, permission_key=permission_key,
                     budget=budget, instant=instant)

@@ -23,11 +23,12 @@ from typing import Iterable, NamedTuple
 
 from sqlalchemy import func, select
 
-from audiences import _LIST_PAGE, _page_all, _page_all_checked, resolve_window_hours
+from audiences import _page_all, list_member_ids_blocking, read_all_of_lists, resolve_window_hours
 from db.engine import get_session
 from db.models import (
     AccountAiConfig, Fan, List as ListModel, ListMember, Message,
 )
+import of_list_ownership as _ownership
 
 log = logging.getLogger("of-relay.audience_include")
 
@@ -293,10 +294,8 @@ async def _audience_universe_ids(account_id: str) -> set[int]:
 
 
 def _crawl_list_ids_blocking(client, of_list_id) -> tuple[set[int], bool]:
-    """(member ids, hit_backstop) for an OF custom list. Blocking."""
-    rows, truncated = _page_all_checked(
-        lambda off: client.list_users_in(of_list_id, limit=_LIST_PAGE, offset=off))
-    return {int(u["id"]) for u in rows if u.get("id") is not None}, truncated
+    """(member ids, incomplete) for an OF custom list. Blocking."""
+    return list_member_ids_blocking(client, int(of_list_id))
 
 
 def _build_autofence_blocking(client, of_list_id, target: set[int]) -> dict:
@@ -304,12 +303,15 @@ def _build_autofence_blocking(client, of_list_id, target: set[int]) -> dict:
     Blocking (sync OF client) — call via asyncio.to_thread. Raises AudienceHalt
     on any state that cannot be verified complete.
 
-    Per-user add failures (OF 403s the odd deleted/blocked/self id — the same
+    Per-user refusals (OF 403s the odd deleted/blocked/self id — the same
     permanent stragglers that fail-closed 47/116 Auto_Exclude broadcasts) are
-    tolerated: an un-addable id is almost always also undeliverable. They are
+    tolerated: an un-addable id is almost always also undeliverable. Any other
+    failure (timeout, 5xx, 429, dead session) says nothing about the fan and
+    halts: unfenced, he would get the blast. The refused are
     REMOVED from the verification target and counted loudly, so the zero-diff
     invariant stays exact against the achievable fence instead of wedging
     forever on one deleted account."""
+    import automation_executor as ax
     current, truncated = _crawl_list_ids_blocking(client, of_list_id)
     if truncated:
         raise AudienceHalt("fence_crawl_truncated",
@@ -320,6 +322,10 @@ def _build_autofence_blocking(client, of_list_id, target: set[int]) -> dict:
         try:
             client.add_user_to_list(of_list_id, uid)
         except Exception as e:  # noqa: BLE001 — per-user tolerance, see docstring
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            if status not in (400, 403, 404) or not ax.is_refused_send(e):
+                raise AudienceHalt("fence_add_failed",
+                                   f"list {of_list_id} add of {uid} failed: {str(e)[:80]}") from e
             unaddable.add(uid)
             log.warning("autofence add failed list=%s uid=%s (%s)",
                         of_list_id, uid, str(e).splitlines()[0][:80])
@@ -345,16 +351,39 @@ def _build_autofence_blocking(client, of_list_id, target: set[int]) -> dict:
     return {"size": len(effective), "unaddable": len(unaddable)}
 
 
-def _find_or_create_fence_blocking(client) -> int:
+def _find_or_create_fence_blocking(
+    client,
+    *,
+    forbidden_ids: set[int] | None = None,
+) -> int:
     """The OF-side AUTOFENCE list id — find by name, create if absent. Only ever
     called when no local autofence row pins an id yet; after that the STORED id
     is authoritative for the account's lifetime (already-scheduled OF sends keep
     a valid excludedLists reference across rebuilds)."""
-    lists = _page_all(lambda off: client.get_lists(limit=_LIST_PAGE, offset=off))
-    lid = next((it.get("id") for it in lists
-                if (it.get("name") or "") == AUTOFENCE_LIST_NAME), None)
+    lists, incomplete = read_all_of_lists(client)
+    if incomplete:
+        raise AudienceHalt("fence_lists_incomplete", "OF /lists read was incomplete — refusing to create duplicate AUTOFENCE")
+    from audiences import _valid_pos_int
+    forbidden = {int(x) for x in (forbidden_ids or ())}
+    want = AUTOFENCE_LIST_NAME.lower()
+    matched = [it for it in lists if str(it.get("name") or "").strip().lower() == want]
+    lid = None
+    if matched:
+        lid = _valid_pos_int(matched[0].get("id"))
+        if lid is None:
+            raise AudienceHalt("fence_lists_incomplete", "Existing AUTOFENCE row lacks valid id — refusing to create duplicate")
+        if lid in forbidden:
+            raise AudienceHalt(
+                "fence_ownership_conflict",
+                f"Existing OF list {lid} ({AUTOFENCE_LIST_NAME}) is owned by another managed/smart list",
+            )
     if lid is None:
-        lid = client.create_list(AUTOFENCE_LIST_NAME).get("id")
+        lid = _valid_pos_int((client.create_list(AUTOFENCE_LIST_NAME) or {}).get("id"))
+        if lid is not None and lid in forbidden:
+            raise AudienceHalt(
+                "fence_ownership_conflict",
+                f"Created OF list {lid} ({AUTOFENCE_LIST_NAME}) conflicts with another managed/smart list",
+            )
     if lid is None:
         raise AudienceHalt("fence_create_failed", "OF returned no list id")
     return int(lid)
@@ -364,27 +393,64 @@ async def _persist_fence_state(
     account_id: str, *, of_list_id: int | None, healthy: bool,
     reason: str | None = None, size: int | None = None,
     unaddable: int | None = None,
+    raise_on_conflict: bool = False,
 ) -> None:
     now = datetime.utcnow()
     meta = {"healthy": healthy, "reason": reason, "size": size,
             "unaddable": unaddable, "built_at": now.isoformat()}
+    conflict_msg: str | None = None
     async with get_session() as s:
+        await _ownership.lock_account_of_lists(s, str(account_id))
         row = (await s.execute(
             select(ListModel).where(
                 ListModel.account_id == str(account_id),
                 ListModel.kind == AUTOFENCE_KIND,
             )
         )).scalars().first()
+        valid_lid = _ownership._valid_pos_list_id(of_list_id) if of_list_id is not None else None
+        if of_list_id is not None and valid_lid is None:
+            conflict_msg = f"OF list id {of_list_id!r} is invalid"
+        elif valid_lid is not None:
+            conflict_msg = await _ownership.of_list_ownership_conflict(
+                s,
+                str(account_id),
+                valid_lid,
+                caller_kind=AUTOFENCE_KIND,
+                exclude_list_row_id=(int(row.id) if row is not None else None),
+            )
+        if conflict_msg is not None:
+            valid_lid = None
+            healthy = False
+            meta["healthy"] = False
+            meta["reason"] = "fence_ownership_conflict"
         if row is None:
-            row = ListModel(account_id=str(account_id), of_list_id=of_list_id,
+            row = ListModel(account_id=str(account_id), of_list_id=valid_lid,
                             name=AUTOFENCE_LIST_NAME, kind=AUTOFENCE_KIND,
                             is_system=True)
             s.add(row)
-        if of_list_id is not None and not row.of_list_id:
-            row.of_list_id = int(of_list_id)
+        if valid_lid is not None and not row.of_list_id:
+            row.of_list_id = int(valid_lid)
         if healthy:
             row.synced_at = now
         row.sync_meta_json = json.dumps(meta)
+        await s.flush()
+        if valid_lid is not None:
+            post_conflict = await _ownership.of_list_ownership_conflict(
+                s,
+                str(account_id),
+                valid_lid,
+                caller_kind=AUTOFENCE_KIND,
+                exclude_list_row_id=int(row.id),
+            )
+            if post_conflict is not None:
+                # Roll back this row's of_list_id claim and halt.
+                row.of_list_id = None
+                meta["healthy"] = False
+                meta["reason"] = "fence_ownership_conflict"
+                row.sync_meta_json = json.dumps(meta)
+                conflict_msg = post_conflict
+    if conflict_msg is not None and raise_on_conflict:
+        raise AudienceHalt("fence_ownership_conflict", conflict_msg)
 
 
 async def ensure_autofence(
@@ -425,21 +491,66 @@ async def ensure_autofence(
                 ListModel.kind == AUTOFENCE_KIND,
             )
         )).scalars().first()
-        of_lid = int(row.of_list_id) if (row is not None and row.of_list_id) else None
+        row_id = int(row.id) if row is not None else None
+        raw_stored = row.of_list_id if row is not None else None
+        of_lid = _ownership._valid_pos_list_id(raw_stored) if raw_stored is not None else None
+        stored_invalid = raw_stored is not None and of_lid is None
+        stored_conflict = (
+            await _ownership.of_list_ownership_conflict(
+                s,
+                str(account_id),
+                of_lid,
+                caller_kind=AUTOFENCE_KIND,
+                exclude_list_row_id=row_id,
+            )
+            if of_lid is not None
+            else None
+        )
+        forbidden = await _ownership.forbidden_of_list_ids(
+            s,
+            str(account_id),
+            caller_kind=AUTOFENCE_KIND,
+            exclude_list_row_ids=({row_id} if row_id is not None else set()),
+        )
+    if stored_invalid or stored_conflict is not None or (of_lid is not None and of_lid in forbidden):
+        why = (
+            f"stored AUTOFENCE id {raw_stored!r} is invalid"
+            if stored_invalid
+            else (stored_conflict or f"stored AUTOFENCE id {of_lid} conflicts with another managed/smart list")
+        )
+        await _persist_fence_state(account_id, of_list_id=None, healthy=False,
+                                   reason="fence_ownership_conflict")
+        raise AudienceHalt("fence_ownership_conflict", why)
     try:
         if of_lid is None:
-            of_lid = await asyncio.to_thread(_find_or_create_fence_blocking, c)
+            of_lid = await asyncio.to_thread(
+                _find_or_create_fence_blocking, c, forbidden_ids=forbidden,
+            )
+            # Claim and commit ownership in DB BEFORE mutating the OF list so no
+            # concurrent feature can adopt the same list mid-build.
+            await _persist_fence_state(
+                account_id,
+                of_list_id=of_lid,
+                healthy=False,
+                reason="building",
+                raise_on_conflict=True,
+            )
         built = await asyncio.to_thread(_build_autofence_blocking, c, of_lid, target)
     except AudienceHalt as e:
-        await _persist_fence_state(account_id, of_list_id=of_lid, healthy=False,
-                                   reason=e.reason)
+        await _persist_fence_state(
+            account_id,
+            of_list_id=(None if e.reason == "fence_ownership_conflict" else of_lid),
+            healthy=False,
+            reason=e.reason,
+        )
         raise
     except Exception as e:
         await _persist_fence_state(account_id, of_list_id=of_lid, healthy=False,
                                    reason="fence_build_error")
         raise AudienceHalt("fence_build_error", str(e).splitlines()[0][:120]) from e
     await _persist_fence_state(account_id, of_list_id=of_lid, healthy=True,
-                               size=built["size"], unaddable=built["unaddable"])
+                               size=built["size"], unaddable=built["unaddable"],
+                               raise_on_conflict=True)
     log.info("autofence ok account=%s list=%s size=%d unaddable=%d",
              account_id, of_lid, built["size"], built["unaddable"])
     return of_lid
@@ -509,6 +620,8 @@ def audit_send_purpose(purpose, *, where: str = "send") -> None:
 AUDIENCE_SENDER_CLASSIFICATION: dict[str, str] = {
     # gated at the candidate seam (per-fan automations, before LLM spend)
     "ai_chatter": "gated",          # pre-seller_owned_fans; `always` can't resurrect
+    "script_chatter": "gated",
+    "_script_reconcile": "gated",   # library; only enqueues script_chatter / unsend jobs
     "welcome_chatter_for_info": "gated",          # same snapshot as ai_chatter
     "autoreply": "gated",           # operator decision O1: gate (3/3)
     "send_followup": "gated",
@@ -544,6 +657,7 @@ AUDIENCE_SENDER_CLASSIFICATION: dict[str, str] = {
     # not a fan DM
     "auto_posts": "not_fan_dm",
     "auto_stories": "not_fan_dm",
+    "smart_list_sync": "not_fan_dm",
 }
 
 

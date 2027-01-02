@@ -11,11 +11,12 @@
  * Preview → POST /admin/reengage-preview (sync). Send → /admin/automation/enqueue.
  */
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Button, Card, Input } from "@/components/ui/primitives";
 import { relay } from "@/lib/relay";
 import { useEmployee } from "@/contexts/EmployeeContext";
+import { useActiveAccounts } from "@/hooks/useAccounts";
 
 interface PreviewRow { fan_id: number; name: string; opener: string }
 interface PreviewResp {
@@ -38,7 +39,20 @@ function NumField({ label, hint, value, onChange }: {
 }
 
 export default function ReengageBuyersTab({ accountId }: { accountId: string | null }) {
+  if (!accountId) return <div className="text-sm text-fg-dim">Pick an account above.</div>;
+  return <ReengageBuyersForm key={accountId} accountId={accountId} />;
+}
+
+function ReengageBuyersForm({ accountId }: { accountId: string }) {
   const { current: employee } = useEmployee();
+  const accountName = useActiveAccounts().find((a) => a.id === accountId)?.nickname || accountId;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const [lookbackDays, setLookbackDays] = useState(3);
   const [coldHours, setColdHours] = useState(24);
   const [maxPerRun, setMaxPerRun] = useState(25);
@@ -54,20 +68,22 @@ export default function ReengageBuyersTab({ accountId }: { accountId: string | n
     max_per_run: maxPerRun, guard_hours: guardHours, tone };
 
   async function runPreview() {
-    if (!accountId) { setError("Pick an account first."); return; }
     setError(null); setOkMsg(null); setBusy("preview");
     try {
       const resp = await relay.post<PreviewResp>(
         "/admin/reengage-preview", { account_id: accountId, ...settings },
         { accountId, employeeId: employee?.id });
+      if (!mountedRef.current) return;
       setPreview(resp);
     } catch (e) {
+      if (!mountedRef.current) return;
       setError((e as Error)?.message || "Preview failed");
-    } finally { setBusy(""); }
+    } finally {
+      if (mountedRef.current) setBusy("");
+    }
   }
 
   async function sendNow() {
-    if (!accountId) { setError("Pick an account first."); return; }
     setError(null); setOkMsg(null);
     // Always know the REAL count before confirming — run a fresh dry-run if the
     // operator didn't Preview first, so the confirm never shows a misleading cap.
@@ -77,9 +93,11 @@ export default function ReengageBuyersTab({ accountId }: { accountId: string | n
       const pv = await relay.post<PreviewResp>(
         "/admin/reengage-preview", { account_id: accountId, ...settings },
         { accountId, employeeId: employee?.id });
+      if (!mountedRef.current) return;
       setPreview(pv);
       n = pv.would_send ?? 0;
     } catch (e) {
+      if (!mountedRef.current) return;
       setBusy(""); setError((e as Error)?.message || "Couldn't check who's cold"); return;
     }
     if (n === 0) {
@@ -87,7 +105,7 @@ export default function ReengageBuyersTab({ accountId }: { accountId: string | n
       return;
     }
     if (!window.confirm(
-      `Send a personal re-engage message to ${n} cold buyer(s) on this account now?` +
+      `Send a personal re-engage message to ${n} cold buyer(s) on ${accountName} now?` +
       `\n\nThis sends real DMs (${tone} tone). Cancel to review the preview first.`)) {
       setBusy(""); return;
     }
@@ -96,13 +114,15 @@ export default function ReengageBuyersTab({ accountId }: { accountId: string | n
         "/admin/automation/enqueue",
         { account_id: accountId, kind: "reengage_buyers", payload: { ...settings } },
         { accountId, employeeId: employee?.id });
+      if (!mountedRef.current) return;
       setOkMsg(`Queued (job #${resp.enqueued_job_id}) for ${n} fan(s) — sends within ~30s. Refresh the inbox to watch.`);
     } catch (e) {
+      if (!mountedRef.current) return;
       setError((e as Error)?.message || "Send failed");
-    } finally { setBusy(""); }
+    } finally {
+      if (mountedRef.current) setBusy("");
+    }
   }
-
-  if (!accountId) return <div className="text-sm text-fg-dim">Pick an account above.</div>;
 
   return (
     <div className="space-y-4">

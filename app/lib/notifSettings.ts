@@ -14,6 +14,7 @@
  */
 
 import { persistJSON, readJSON } from "./persist";
+import { storedLoginIsOurs } from "./rqPersistSync";
 import type { FanId } from "@/lib/fanId";
 
 export type NotifTypeKey =
@@ -165,6 +166,17 @@ const HISTORY_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 type HistoryMap = Record<string, CachedNotification[]>;
 
+let historyCache: HistoryMap | null = null;
+let historyCacheRaw: string | null = null;
+let historyEarliestExpiryMs = Infinity;
+let historyDirty = false;
+let historyCoalesceDepth = 0;
+
+type PendingHistoryOp =
+  | { kind: "append"; entry: CachedNotification }
+  | { kind: "patch"; accountId: string; notifId: string; patch: Partial<CachedNotification["user"]> };
+let historyPendingOps: PendingHistoryOp[] = [];
+
 function prune(items: CachedNotification[]): CachedNotification[] {
   const cutoff = Date.now() - HISTORY_TTL_MS;
   return items
@@ -176,23 +188,117 @@ function prune(items: CachedNotification[]): CachedNotification[] {
     .slice(0, HISTORY_MAX_PER_ACCOUNT);
 }
 
-export function readNotifHistory(): HistoryMap {
-  const parsed = readJSON<HistoryMap>(HISTORY_KEY);
-  if (!parsed || typeof parsed !== "object") return {};
-  const out: HistoryMap = {};
-  for (const [aid, list] of Object.entries(parsed)) {
-    if (Array.isArray(list)) out[aid] = prune(list);
+function computeEarliestExpiry(h: HistoryMap): number {
+  let minCreated = Infinity;
+  for (const list of Object.values(h)) {
+    for (const n of list) {
+      const t = Date.parse(n.createdAt);
+      if (Number.isFinite(t) && t < minCreated) minCreated = t;
+    }
   }
-  return out;
+  return Number.isFinite(minCreated) ? minCreated + HISTORY_TTL_MS : Infinity;
 }
 
-function writeNotifHistory(h: HistoryMap): void {
-  persistJSON(HISTORY_KEY, h);
+/** Flush any coalesced notification-history writes to localStorage immediately. */
+export function flushNotifHistory(): void {
+  if (!historyDirty || !historyCache || typeof window === "undefined") {
+    if (historyCoalesceDepth === 0) historyPendingOps = [];
+    return;
+  }
+  historyDirty = false;
+  if (!storedLoginIsOurs()) {
+    historyPendingOps = [];
+    historyCache = null;
+    return;
+  }
+  const ops = historyCoalesceDepth === 0 ? historyPendingOps : [];
+  if (historyCoalesceDepth === 0) historyPendingOps = [];
+  const serialized = JSON.stringify(historyCache);
+  try {
+    window.localStorage.setItem(HISTORY_KEY, serialized);
+    historyCacheRaw = serialized;
+  } catch {
+    historyCache = null;
+    historyCacheRaw = null;
+    historyEarliestExpiryMs = Infinity;
+    for (const op of ops) {
+      if (op.kind === "append") appendNotifHistory(op.entry);
+      else patchNotifHistoryUser(op.accountId, op.notifId, op.patch);
+    }
+    return;
+  }
   try {
     queueMicrotask(() => {
       try { window.dispatchEvent(new CustomEvent("chatterly:notif-history")); } catch { /* ignore */ }
     });
   } catch { /* ignore */ }
+}
+
+/** Run `fn` synchronously while coalescing all notification-history localStorage
+ *  writes into a single flush when the outermost batch exits (nothing pending
+ *  between tasks). */
+export function runWithCoalescedNotifHistory<T>(fn: () => T): T {
+  historyCoalesceDepth++;
+  try {
+    return fn();
+  } finally {
+    historyCoalesceDepth--;
+    if (historyCoalesceDepth === 0) flushNotifHistory();
+  }
+}
+
+export function readNotifHistory(): HistoryMap {
+  if (typeof window === "undefined") return {};
+  if (historyCache && historyDirty) {
+    if (Date.now() >= historyEarliestExpiryMs) {
+      for (const [aid, list] of Object.entries(historyCache)) {
+        historyCache[aid] = prune(list);
+      }
+      historyEarliestExpiryMs = computeEarliestExpiry(historyCache);
+    }
+    return historyCache;
+  }
+  let raw: string | null = null;
+  try { raw = window.localStorage.getItem(HISTORY_KEY); } catch { raw = null; }
+  if (historyCache && raw === historyCacheRaw) {
+    if (Date.now() >= historyEarliestExpiryMs) {
+      for (const [aid, list] of Object.entries(historyCache)) {
+        historyCache[aid] = prune(list);
+      }
+      historyEarliestExpiryMs = computeEarliestExpiry(historyCache);
+    }
+    return historyCache;
+  }
+  if (!raw) {
+    historyCache = {};
+    historyCacheRaw = raw;
+    historyEarliestExpiryMs = Infinity;
+    return historyCache;
+  }
+  let parsed: unknown = null;
+  try { parsed = JSON.parse(raw); } catch { parsed = null; }
+  if (!parsed || typeof parsed !== "object") {
+    historyCache = {};
+    historyCacheRaw = raw;
+    historyEarliestExpiryMs = Infinity;
+    return historyCache;
+  }
+  const out: HistoryMap = {};
+  for (const [aid, list] of Object.entries(parsed as HistoryMap)) {
+    if (Array.isArray(list)) out[aid] = prune(list);
+  }
+  historyCache = out;
+  historyCacheRaw = raw;
+  historyEarliestExpiryMs = computeEarliestExpiry(out);
+  return out;
+}
+
+function writeNotifHistory(h: HistoryMap): void {
+  historyCache = h;
+  historyEarliestExpiryMs = computeEarliestExpiry(h);
+  historyDirty = true;
+  if (historyCoalesceDepth > 0) return;
+  flushNotifHistory();
 }
 
 export function appendNotifHistory(n: CachedNotification): void {
@@ -202,6 +308,9 @@ export function appendNotifHistory(n: CachedNotification): void {
   // Dedup on id — re-pushing the same notif (locale variant, double SSE)
   // shouldn't double-list.
   if (list.some((x) => x.id === n.id)) return;
+  if (historyCoalesceDepth > 0) {
+    historyPendingOps.push({ kind: "append", entry: n });
+  }
   h[n.accountId] = prune([n, ...list]);
   writeNotifHistory(h);
 }
@@ -228,6 +337,9 @@ export function patchNotifHistoryUser(
     break;
   }
   if (dirty) {
+    if (historyCoalesceDepth > 0) {
+      historyPendingOps.push({ kind: "patch", accountId, notifId, patch });
+    }
     h[accountId] = list;
     writeNotifHistory(h);
   }

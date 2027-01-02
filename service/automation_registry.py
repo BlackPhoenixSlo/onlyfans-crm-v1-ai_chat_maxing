@@ -22,6 +22,7 @@ pattern without needing a plugin file.
 """
 from __future__ import annotations
 
+import functools
 import importlib
 import logging
 import pkgutil
@@ -29,6 +30,11 @@ import threading
 from typing import Awaitable, Callable
 
 log = logging.getLogger("of-relay.automation.registry")
+
+# Single canonical definition of chat kinds governed by AccountAiConfig.reply_owner.
+COMPETING_CHAT_KINDS = frozenset({"ai_chatter", "welcome_chatter_for_info", "autoreply"})
+SCRIPT_CHAT_KIND = "script_chatter"
+OWNED_CHAT_KINDS = COMPETING_CHAT_KINDS | frozenset({SCRIPT_CHAT_KIND})
 
 # kind -> automation coroutine: async def (account_id, payload, *, run_id) -> dict
 Automation = Callable[..., Awaitable[dict]]
@@ -69,16 +75,54 @@ def register(kind: str) -> Callable[[Automation], Automation]:
 
     Re-registering the same kind with a DIFFERENT function is logged (last
     writer wins) so a duplicate kind is visible, never silent.
+    Owned chat kinds are wrapped once so BOTH registry dispatch AND direct
+    calls enforce reply_owner/epoch admission and track in-flight runs.
     """
+    canon = canonical_kind(kind)
+
     def deco(fn: Automation) -> Automation:
+        target: Automation = fn
+        if canon in OWNED_CHAT_KINDS and not getattr(fn, "_reply_owner_guarded", False):
+            @functools.wraps(fn)
+            async def _guarded(account_id: str, payload: dict, *, run_id: int) -> dict:
+                from automations import _reply_owner
+
+                # Never trust a caller-supplied `_admitted_epoch` key in raw payload;
+                # only `automation_executor.run_once`'s ContextVar proves prior admission.
+                p = dict(payload or {})
+                p.pop("_admitted_epoch", None)
+                trusted_ep = _reply_owner.current_trusted_admission(account_id, canon)
+                if trusted_ep is not None:
+                    # Re-check freshness under the already-entered track_admitted_run
+                    # context so a switch that raced before entry cannot slip through.
+                    st = await _reply_owner.load_known_owner_state(account_id)
+                    if st.epoch != trusted_ep:
+                        return {"status": "skipped", "reason": "stale_reply_epoch"}
+                    clean_payload = {**p, "_admitted_epoch": trusted_ep}
+                    return await fn(account_id, clean_payload, run_id=run_id)
+
+                # Direct call bypassing executor: register in-flight BEFORE checking
+                # admission so `switch_reply_owner` never reports `inflight_drained=True`
+                # while this call is transitioning from validation into execution.
+                async with _reply_owner.track_admitted_run(account_id, canon):
+                    ok, reason, clean_payload = await _reply_owner.validate_job_admission(
+                        account_id, canon, p
+                    )
+                    if not ok:
+                        return {"status": "skipped", "reason": reason or "reply_owner_blocked"}
+                    return await fn(account_id, clean_payload, run_id=run_id)
+
+            _guarded._reply_owner_guarded = True  # type: ignore[attr-defined]
+            target = _guarded
+
         prev = _REGISTRY.get(kind)
-        if prev is not None and prev is not fn:
+        if prev is not None and prev is not target:
             log.warning(
                 "automation_kind_reregistered kind=%s old=%s new=%s",
-                kind, getattr(prev, "__name__", prev), getattr(fn, "__name__", fn),
+                kind, getattr(prev, "__name__", prev), getattr(target, "__name__", target),
             )
-        _REGISTRY[kind] = fn
-        return fn
+        _REGISTRY[kind] = target
+        return target
     return deco
 
 

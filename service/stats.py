@@ -26,7 +26,8 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query, Request
 from sqlalchemy import and_, case, exists, func, literal, literal_column, select, union_all
 
-from auth import clamp_account_filter
+from auth import assert_principal, clamp_account_filter
+import smart_list_service as _sls
 from db.engine import get_session
 from db.models import (
     Account,
@@ -428,6 +429,7 @@ async def grok_cost(
         q = select(
             GrokDailyCost.day,
             GrokDailyCost.account_id,
+            GrokDailyCost.provider,
             GrokDailyCost.cost_cents,
             GrokDailyCost.call_count,
             GrokDailyCost.is_capped,
@@ -448,6 +450,7 @@ async def grok_cost(
             {
                 "day": r.day,
                 "account_id": r.account_id,
+                "provider": r.provider,
                 "cost_cents": int(r.cost_cents or 0),
                 "call_count": int(r.call_count or 0),
                 "is_capped": bool(r.is_capped),
@@ -570,7 +573,7 @@ async def per_automation(
       • messages_sent  — outbound rows stamped with this automation (per-chat
                          AND mass), from `messages.automation_kind`
       • revenue_cents  — earnings attributed to this automation's messages,
-                         from `per_employee_revenue_with_attribution`
+                         from the parameterized attribution CTE
       • llm_calls / tokens_in / tokens_out / cost — LLM spend, from
                          `grok_calls.purpose`
 
@@ -711,6 +714,7 @@ async def automation_runs(
 ) -> dict[str, Any]:
     """Most-recent automation runs first. `stats_json` is returned verbatim
     (TEXT, already JSON-serialized by the runner)."""
+    allowed_ids = assert_principal()
     account_ids = clamp_account_filter(account_id)
     async with get_session() as s:
         q = select(AutomationRun)
@@ -720,9 +724,24 @@ async def automation_runs(
             q = q.where(AutomationRun.kind == kind)
         if account_ids is not None:
             q = q.where(AutomationRun.account_id.in_(account_ids))
+        denied_accts: set[str] = set()
+        if allowed_ids is not None and account_ids is not None:
+            for aid in account_ids:
+                if not await _sls.can_access_org_scope(
+                    aid, allowed_account_ids=allowed_ids, session=s,
+                ):
+                    denied_accts.add(str(aid))
+            if denied_accts:
+                q = q.where(
+                    ~and_(
+                        AutomationRun.account_id.in_(sorted(denied_accts)),
+                        _sls.org_scoped_run_cond(),
+                    )
+                )
         q = q.order_by(AutomationRun.started_at.desc()).limit(limit)
         rows = (await s.execute(q)).scalars().all()
 
+    import subscriber_roster as _sr
     return {
         "runs": [
             {
@@ -732,7 +751,9 @@ async def automation_runs(
                 "started_at": r.started_at.isoformat() if r.started_at else None,
                 "completed_at": r.completed_at.isoformat() if r.completed_at else None,
                 "status": r.status,
-                "stats_json": r.stats_json,
+                "stats_json": _sls.wire_safe_json_text(
+                    r.stats_json, platform=_sr.account_platform(r.account_id),
+                ),
                 "error_text": r.error_text,
             }
             for r in rows
@@ -1157,9 +1178,8 @@ async def per_model(
       • ltv_cents         — total / new_subs OR null
       • arpu_cents        — total / active OR null
 
-    The four heavy sub-queries (revenue, new-subs, active-subs, messages) run
-    concurrently via asyncio.gather to keep p95 latency under 500ms with 30+
-    accounts.
+    The sub-queries run one after another on a single read session (cheaper
+    than opening a SQLite connection for each).
 
     Caveat: `fans.subscription_status` is currently never populated, so we
     fall back to `subscription_expires_at > CURRENT_TIMESTAMP`. If THAT
@@ -1213,11 +1233,10 @@ async def per_model(
         revenue_q = revenue_q.where(Transaction.account_id.in_(account_ids))
     revenue_q = revenue_q.group_by(Transaction.account_id, Transaction.kind)
 
-    # Q6: pending revenue — sum of rows whose status hasn't cleared yet.
-    # The synthesis §7 hint "max(occurred_at + payout_pending_days)" wants
-    # the latest projected clearance date. SQLite's datetime() modifier
-    # needs a literal like '+5 days', so we pull occurred_at + days down
-    # and compute the max in Python during the pivot.
+    # Q6: pending revenue — subset of tracked revenue still awaiting payout
+    # clearance (status='pending' only; chargebacks/refunds/failed are money
+    # leaving, never pending earnings). Also enables equality seek on
+    # ix_tx_status_occurred.
     pending_q = select(
         Transaction.account_id.label("account_id"),
         Transaction.kind.label("kind"),
@@ -1227,7 +1246,7 @@ async def per_model(
     ).where(
         Transaction.occurred_at >= start,
         Transaction.occurred_at <= end,
-        Transaction.status != "cleared",
+        Transaction.status == "pending",
     )
     if account_ids is not None:
         pending_q = pending_q.where(Transaction.account_id.in_(account_ids))
@@ -1290,42 +1309,25 @@ async def per_model(
         messages_q = messages_q.where(Message.account_id.in_(account_ids))
     messages_q = messages_q.group_by(Message.account_id)
 
-    # Run the heavy queries concurrently. AsyncSession is NOT safe to
-    # share across `await` points (sa.exc.IllegalStateChangeError), so
-    # each task opens its OWN session — the engine's connection pool
-    # hands out one connection per task. SQLite WAL handles the parallel
-    # readers fine and we keep the latency win.
-    async def _run(stmt: Any) -> list[Any]:
-        async with get_session() as ss:
-            return (await ss.execute(stmt)).all()
+    # Reuse one read session across the indexed sub-queries: opening 6
+    # NullPool SQLite connections via asyncio.gather costs more in thread
+    # spawn + PRAGMA handshakes than executing these sub-millisecond reads
+    # sequentially on a single connection.
+    acct_q = select(Account.id, Account.nickname)
+    if account_ids is not None:
+        acct_q = acct_q.where(Account.id.in_(account_ids))
 
-    # pending_q failing must NOT 500 the dashboard — fall back to empty.
-    async def _run_pending(stmt: Any) -> list[Any]:
+    async with get_session() as s:
+        r_rev = (await s.execute(revenue_q)).all()
+        r_act = (await s.execute(active_subs_q)).all()
+        r_msg = (await s.execute(messages_q)).all()
         try:
-            return await _run(stmt)
+            r_pending = (await s.execute(pending_q)).all()
         except Exception:
             log.warning("per-model pending_q failed; reporting 0 pending", exc_info=True)
-            return []
-
-    r_rev, r_act, r_msg, r_pending = await asyncio.gather(
-        _run(revenue_q),
-        _run(active_subs_q),
-        _run(messages_q),
-        _run_pending(pending_q),
-    )
-
-    expires_at_signal = any(int(r.active_subs or 0) > 0 for r in r_act)
-    r_act_tx = [] if expires_at_signal else await _run(tx_active_subs_q)
-
-    # Account labels — single query, separate from the heavy aggregates.
-    # Clamp by `account_ids` (not the bare query-param `account_id`) so the
-    # seed loop below only materializes cards the principal is allowed to
-    # see. Without this, a chatter/owner with 15 accounts would still get
-    # a card for every account in the DB (most all-zeros).
-    async with get_session() as s:
-        acct_q = select(Account.id, Account.nickname)
-        if account_ids is not None:
-            acct_q = acct_q.where(Account.id.in_(account_ids))
+            r_pending = []
+        expires_at_signal = any(int(r.active_subs or 0) > 0 for r in r_act)
+        r_act_tx = [] if expires_at_signal else (await s.execute(tx_active_subs_q)).all()
         acct_rows = (await s.execute(acct_q)).all()
 
     # Pick the best active-subs source. Preferred path is

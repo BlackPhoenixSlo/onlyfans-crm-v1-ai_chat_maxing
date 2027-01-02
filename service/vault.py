@@ -22,6 +22,8 @@ from sqlalchemy import select
 from db.engine import get_session
 from db.models import SavedReply, VaultItem, VaultPreset
 from auth import assert_account_owned
+from chatters import allowed_folder_ids_for_chatter
+from vault_ai_api import _item_folder_ids
 
 log = logging.getLogger("of-relay.vault")
 router = APIRouter()
@@ -106,16 +108,25 @@ async def list_vault_items(
         except ValueError:
             return {"items": []}
 
+    allowed_folders = await allowed_folder_ids_for_chatter(account_id)
+    if allowed_folders is not None:
+        if not allowed_folders:
+            return {"items": []}
+        if folder_id is not None and folder_id not in allowed_folders:
+            return {"items": []}
+
     async with get_session() as s:
         q = (
             select(VaultItem)
-            .where(VaultItem.account_id == account_id)
+            .where(VaultItem.account_id == account_id, VaultItem.removed_at.is_(None))
             .order_by(VaultItem.created_at.desc())
-            .limit(limit)
         )
-        if folder_id is not None:
-            q = q.where(VaultItem.folder_id == folder_id)
-        rows = (await s.execute(q)).scalars().all()
+        wanted = allowed_folders if folder_id is None else {folder_id}
+        if wanted is None:
+            rows = (await s.execute(q.limit(limit))).scalars().all()
+        else:
+            rows = [r for r in (await s.execute(q)).scalars().all()
+                    if _item_folder_ids(r) & wanted][:limit]
         return {"items": [_vault_item_to_dict(r) for r in rows]}
 
 

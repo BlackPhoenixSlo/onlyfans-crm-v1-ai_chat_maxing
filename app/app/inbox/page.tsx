@@ -12,7 +12,7 @@
  * key pattern from §12.
  */
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
 import { ChatList, type ChatListSelection } from "@/components/chat/ChatList";
@@ -173,12 +173,14 @@ export default function InboxPage() {
     };
   }, [accounts, qc, scope]);
 
+  const handleBack = useCallback(() => setSelected(null), []);
+
   // Below lg the list is hidden while a chat is selected, so Back must stay
   // reachable in both the loading and the chunk-error states.
   const backButton = (
     <button
       type="button"
-      onClick={() => setSelected(null)}
+      onClick={handleBack}
       className="lg:hidden px-2.5 py-1 rounded border border-border text-xs text-fg hover:bg-bg-soft"
     >
       Back
@@ -223,7 +225,7 @@ export default function InboxPage() {
           accountId={selected.accountId}
           fanId={selected.fanId}
           chat={selected.chat}
-          onBack={() => setSelected(null)}
+          onBack={handleBack}
           fallback={
             <div className="flex flex-col items-center justify-center gap-2 h-full text-sm text-fg-dim">
               <span>Opening conversation…</span>

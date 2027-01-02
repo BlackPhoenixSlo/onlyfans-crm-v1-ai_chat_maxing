@@ -97,7 +97,7 @@ _MASS_KINDS = frozenset({
 _FAN_FACING_KINDS: tuple[str, ...] = (
     "ai_chatter", "autoreply", "customs_watch", "make_right",
     "mass_nudge", "mass_premade", "nudge_online", "online_blast", "ppv_send",
-    "reengage_buyers", "reply_mass_funnel", "send_followup",
+    "reengage_buyers", "reply_mass_funnel", "script_chatter", "send_followup",
     "send_mass_message", "send_welcome", "tip_request",
     "welcome_chatter_for_info",
 )
@@ -152,7 +152,7 @@ def _handles(question: str) -> list[int]:
 def _fan_id_candidates(question: str) -> list[int]:
     """Every long integer in the paste, HANDLES FIRST.
 
-    `@u534895567` is the chat header's own way of writing a fan id, so it
+    `@u100000001` is the chat header's own way of writing a fan id, so it
     outranks a bare number in the same paste — which is just as likely to be
     the model's account id, a price or a year.
 
@@ -209,7 +209,7 @@ async def _resolve_account(s, question: str, scoped: str) -> tuple[str, str]:
     for aid, nick in rows:                     # an account id, spelled out
         if aid != scoped and aid in written:
             return aid, (nick or aid)
-    for aid, nick in rows:                     # "blake · id 534895567"
+    for aid, nick in rows:                     # "blake · id 100000001"
         if aid != scoped and nick and _names_it(question, nick):
             return aid, nick
     return scoped, label

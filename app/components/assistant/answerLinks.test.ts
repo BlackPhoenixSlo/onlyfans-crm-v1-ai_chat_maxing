@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * answerLinks — click paths resolve, and prose does not.
  *

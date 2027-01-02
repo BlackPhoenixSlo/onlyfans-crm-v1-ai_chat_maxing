@@ -33,7 +33,7 @@ from automation_registry import LEGACY_KINDS
 from tip_ledger import TIP_LEDGER_PREFIX
 from db.engine import get_session
 from db.models import AccountAiConfig, Fan, Message, SkipList, Transaction
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 
@@ -307,6 +307,15 @@ async def quarantine_if_undeliverable(client, account_id, fan_id, *, log=log) ->
     return None  # subscribedOn truthy → genuinely transient; caller keeps short pause
 
 
+def max_pause_expr(until: datetime):
+    return case(
+        (and_(Fan.automation_paused_until.is_not(None),
+              Fan.automation_paused_until > until),
+         Fan.automation_paused_until),
+        else_=until,
+    )
+
+
 async def _skip_and_rest(account_id, fan_id, now) -> None:
     """Skip-list AND pause-a-week a fan that's gone for good. Both gates so every
     sender (skip_list-aware OR pause-only) leaves the fan alone. An existing row
@@ -314,6 +323,7 @@ async def _skip_and_rest(account_id, fan_id, now) -> None:
     (graduation reasons, which ai_chatter deliberately lets through); keeping
     that reason would mask the terminal one and ai_chatter would keep selecting
     the fan."""
+    until = now + _UNDELIVERABLE_RETRY
     async with get_session() as s:
         await s.execute(
             sqlite_insert(SkipList)
@@ -327,13 +337,47 @@ async def _skip_and_rest(account_id, fan_id, now) -> None:
         await s.execute(
             sqlite_insert(Fan)
             .values(account_id=str(account_id), fan_id=int(fan_id),
-                    automation_paused_until=now + _UNDELIVERABLE_RETRY)
+                    automation_paused_until=until)
             .on_conflict_do_update(
                 index_elements=["account_id", "fan_id"],
-                set_={"automation_paused_until": now + _UNDELIVERABLE_RETRY,
+                set_={"automation_paused_until": max_pause_expr(until),
                       "updated_at": now},
             )
         )
+
+
+async def load_in_resolution_fan_ids(account_id: str) -> set[int]:
+    """Fan ids currently owned by an active, advanceable make_right resolution
+    on this account — other chat/proactive senders stand down until it closes."""
+    from db.models import ResolutionLog
+    from . import make_right
+    async with get_session() as s:
+        rows = (await s.execute(
+            select(ResolutionLog.fan_id, ResolutionLog.remediation_json,
+                   ResolutionLog.detected_at).where(
+                ResolutionLog.account_id == str(account_id),
+                ResolutionLog.status == "in_progress",
+            )
+        )).all()
+    if not rows:
+        return set()
+    cfg = await make_right._load_config(account_id)
+    scanner = bool(cfg.get("enabled") and cfg.get("auto_send"))
+    apology = bool(cfg.get("on_hard_decline", True))
+    driven = await make_right.has_driver(account_id)
+    now = datetime.utcnow()
+    owned: set[int] = set()
+    for fan_id, raw, detected_at in rows:
+        try:
+            rem = json.loads(raw or "{}") or {}
+            last = (datetime.fromisoformat(rem["last_step_at"])
+                    if rem.get("last_step_at") else detected_at)
+        except Exception:
+            continue
+        if make_right.still_owned(last, cfg, now, driven=driven) and (scanner or (
+                apology and rem.get("trigger_message_id") is not None)):
+            owned.add(int(fan_id))
+    return owned
 
 
 # ── Muted-creator + manual "restrict from automations" skip-listing ─────────
@@ -419,6 +463,7 @@ OPERATOR_STOP_REASONS = frozenset(
 _REACTION_TAG = {
     "image_reply": "[you sent him a pic back]",
     "tip_reward": "[you sent him his tip reward]",
+    "script_chatter_bonus": "[you sent him his mystery box bonus video]",
 }
 # DERIVED, not restated. Both engines do `if automation_kind in
 # TURN_NEUTRAL_KINDS: tag = _REACTION_TAG[automation_kind]` — a subscript, not a
@@ -843,7 +888,8 @@ async def _set_status_and_pause(account_id, fan_id, status, until) -> None:
                     subscription_status=status, automation_paused_until=until)
             .on_conflict_do_update(
                 index_elements=["account_id", "fan_id"],
-                set_={"subscription_status": status, "automation_paused_until": until,
+                set_={"subscription_status": status,
+                      "automation_paused_until": max_pause_expr(until),
                       "updated_at": datetime.utcnow()},
             )
         )
@@ -873,7 +919,7 @@ DEFAULT_MODEL = "deepseek-v4-flash"
 # question through the same call.)
 MODEL_PURPOSES: tuple[str, ...] = (
     "gen_info", "welcome_chatter_for_info", "welcome", "followup",
-    "help_assistant",
+    "help_assistant", "script_writer",
 )
 
 # Purposes whose model must NOT follow the account brain, and what they run
@@ -1410,6 +1456,11 @@ def account_ai_config_scope():
 async def get_account_ai_config(
     account_id: str, *, fresh: bool = False
 ) -> AccountAiConfig | None:
+    """The account's AccountAiConfig row (detached; never mutate and write it
+    back). Inside `account_ai_config_scope()` the first read per account is
+    memoized for the rest of the run, so any re-check after a wait or a send
+    (kill switch, permission, "switched off while she types") MUST pass
+    fresh=True or it sees the run-start snapshot."""
     key = str(account_id)
     cache = _RUN_AI_CONFIG_CACHE.get()
     if not fresh and cache is not None and key in cache:

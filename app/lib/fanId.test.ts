@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * Identity compares across the two platforms.
  *
@@ -7,16 +8,16 @@
  * cross-type `!==` on Fansly and therefore ALWAYS true: the yellow
  * "read · awaiting your reply" dot and the "Owe reply" chip fired on every
  * Fansly thread we had already answered. These cases pin the fix with the real
- * ids from the live account (700937824869654528 / its fan 500465665494917120).
+ * ids from the live account.
  */
 import { describe, expect, it } from "vitest";
 
 import { compareFanIds, fanIdFromParam, isValidFanId, lastMessageFromFan, sameUserId, type FanId } from "@/lib/fanId";
 
-const FANSLY_ME = "700937824869654528";
-const FANSLY_FAN = "500465665494917120";
-const OF_ME = 1234567;
-const OF_FAN = 582113372;
+const FANSLY_ME = "789937824869654528";
+const FANSLY_FAN = "555465665494917120";
+const OF_ME = 200000002;
+const OF_FAN = 100000001;
 
 const chat = (fromId: number | string | null) => ({
   lastMessage: fromId == null ? null : { fromUser: { id: fromId } },
@@ -65,27 +66,27 @@ describe("lastMessageFromFan", () => {
  * Snowflake precision — the popout's "wrong fan" bug.
  *
  * A Fansly id is bigger than Number.MAX_SAFE_INTEGER, so the old
- * `Number(param)` in /chat/[accountId]/[fanId] rounded 900404711209099264 to
- * 900404711209099300 and the page requested a fan that does not exist ("↗ pop
+ * `Number(param)` in /chat/[accountId]/[fanId] rounded 951404711209099264 to
+ * 951404711209099300 and the page requested a fan that does not exist ("↗ pop
  * out" → an empty thread + "Couldn't refresh: observe-only"). These pin the
  * identity-preserving parse with the real id from the screenshot.
  */
 describe("fanIdFromParam", () => {
   it("keeps a Fansly snowflake EXACT, as a string", () => {
-    const raw = "900404711209099264";
+    const raw = "951404711209099264";
     expect(fanIdFromParam(raw)).toBe(raw);
     // The bug, for the record: float64 cannot hold this id.
-    expect(Number(raw)).toBe(900404711209099300);
+    expect(Number(raw)).toBe(951404711209099300);
     expect(String(Number(raw))).not.toBe(raw);
   });
 
   it("keeps an OnlyFans-sized id a NUMBER so its query keys match the inbox's", () => {
-    expect(fanIdFromParam("582113372")).toBe(582113372);
-    expect(fanIdFromParam("1234567")).toBe(1234567);
+    expect(fanIdFromParam("100000001")).toBe(100000001);
+    expect(fanIdFromParam("200000002")).toBe(200000002);
   });
 
   it("round-trips every id the popout is handed", () => {
-    for (const raw of ["900404711209099264", "700937824869654528", "500465665494917120", "582113372", "1"]) {
+    for (const raw of ["951404711209099264", "789937824869654528", "555465665494917120", "100000001", "1"]) {
       expect(String(fanIdFromParam(raw))).toBe(raw);
     }
   });
@@ -116,8 +117,8 @@ describe("compareFanIds", () => {
 
   it("distinguishes snowflakes that float64 would collapse together", () => {
     // These two differ only past the 2^53 boundary: as numbers they are EQUAL.
-    const a = "900404711209099264";
-    const b = "900404711209099265";
+    const a = "951404711209099264";
+    const b = "951404711209099265";
     expect(Number(a)).toBe(Number(b));
     expect(compareFanIds(a, b)).toBeLessThan(0);
   });
@@ -160,7 +161,7 @@ describe("isValidFanId", () => {
   it("accepts the shapes both platforms actually send", () => {
     expect(isValidFanId(FANSLY_FAN)).toBe(true);
     expect(isValidFanId(OF_FAN)).toBe(true);
-    expect(isValidFanId("900404711209099264")).toBe(true);
+    expect(isValidFanId("951404711209099264")).toBe(true);
   });
 
   it("rejects zero — an integer, but never a fan", () => {

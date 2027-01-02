@@ -4,8 +4,8 @@
  * MessageList — the message-history pane.
  *
  * Renders the OFMessage[] for one chat. Owns:
- *   • Scroll-only-if-at-bottom (snapshot scroll position before merge,
- *     restore if user was at the bottom OR initial load).
+ *   • Scroll-only-if-at-bottom; while scrolled up, the first visible message
+ *     keeps its place on screen when the list changes.
  *   • Load-older button at the top.
  *   • Per-message visual states: pending (faded), failed (red border +
  *     Retry button).
@@ -17,14 +17,15 @@
  * doesn't have to switch.
  */
 
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { describeLoadError, type OFMedia, type OFMessage } from "@/lib/relay";
-import { proxyImage } from "@/lib/mediaUrl";
-import { type FanId } from "@/lib/fanId";
+import { proxyImage, proxyImageThumb } from "@/lib/mediaUrl";
+import { sameUserId, type FanId } from "@/lib/fanId";
 import { cn } from "@/lib/utils";
-import { giphyUrl } from "@/lib/ofMedia";
+import { giphyThumbUrl, giphyUrl } from "@/lib/ofMedia";
+import { observeNear } from "@/lib/observeNear";
 import { blurImageClass, useBlurMode } from "@/hooks/useBlurMode";
 import { useCompactMedia } from "@/hooks/useCompactMedia";
 import { useTranslateMode } from "@/hooks/useTranslateMode";
@@ -38,7 +39,7 @@ import { ImageDescCaption } from "@/components/chat/ImageDescCaption";
 
 export interface MessageListProps {
   messages: OFMessage[];
-  ownerUserId: number | null;  // the model account's OF user id
+  ownerUserId: FanId | null;  // the model account's OF/Fansly user id
   accountId: string | null;    // for routing CDN urls through /img proxy
   /** Fan whose chat this is. Drives the per-tile BOUGHT/FREE/PAID badge
    *  overlay on sent message media (FanVaultHistory lookup is per-fan). */
@@ -95,23 +96,87 @@ export interface MessageListProps {
    *  message_id yet (tempId < 0) — the chatter sees their own name
    *  instantly without waiting for the attribution refetch. */
   currentEmployeeName?: string | null;
+  /** false = never translate here, whatever the chat's translate switch says. */
+  translate?: boolean;
 }
 
 const AT_BOTTOM_PX = 80;
+const WINDOW_THRESHOLD = 120;
+const WINDOW_SIZE = 80;
+const WINDOW_OVERSCAN = 20;
+const WINDOW_HYSTERESIS = 15;
+const ESTIMATED_ROW_PX = 76;
+const EMPTY_EAGER_MEDIA_IDS: Set<string> = new Set();
+const REPLY_SNAPSHOT_CACHE = new WeakMap<OFMessage, NonNullable<OFMessage["replyToMessage"]>>();
 
-export function MessageList(props: MessageListProps) {
+function replySnapshotFor(found: OFMessage): NonNullable<OFMessage["replyToMessage"]> {
+  let snap = REPLY_SNAPSHOT_CACHE.get(found);
+  if (!snap) {
+    snap = {
+      id: Number(found.id),
+      text: found.text,
+      fromUser: found.fromUser,
+      createdAt: found.createdAt,
+      mediaCount: found.mediaCount,
+    };
+    REPLY_SNAPSHOT_CACHE.set(found, snap);
+  }
+  return snap;
+}
+
+export const MessageList = memo(function MessageList(props: MessageListProps) {
   const {
     messages, ownerUserId, accountId, fanId, isLoading, isError, error,
     hasOlder, loadingOlder, onLoadOlder, onRetry, onCancelScheduled,
     onToggleLike, onQuoteReply, onTogglePin, onUnsend, onSendReward,
     highlightId, lastReadByPeerId,
-    attribution, currentEmployeeName, imageDesc,
+    attribution, currentEmployeeName, imageDesc, translate = true,
   } = props;
+
+  // Read once for the whole list instead of per-Bubble (avoids 2*N window listeners).
+  const [compactMedia] = useCompactMedia();
+
+  // Sliding DOM window for large threads (>120 msgs). Keeps at most ~80 bubbles
+  // mounted instead of 300-5,000, while small threads render unwindowed.
+  const [winRange, setWinRange] = useState<[number, number]>(() =>
+    messages.length > WINDOW_THRESHOLD
+      ? [Math.max(0, messages.length - WINDOW_SIZE), messages.length]
+      : [0, messages.length],
+  );
+  // Stay windowed until winRange[0] resets to 0 so 121->120 captures the scroll
+  // anchor before the top spacer is replaced by unmounted older bubbles.
+  const isWindowed = messages.length > WINDOW_THRESHOLD || winRange[0] > 0;
+  const winRangeRef = useRef(winRange);
+  winRangeRef.current = winRange;
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
+  // Measured row heights (keyed by msg id) + anchor-row scrollTop correction
+  // keep variable-height scrolling exact without skipping messages.
+  const rowHeightsRef = useRef<Map<string, number>>(new Map());
+  const scrollAnchorRef = useRef<{ id: string; offsetTop: number; forStart?: number } | null>(null);
+  const pendingPinBottomRef = useRef(false);
+  // Active jump target (quote click, pinned panel, ?msg=, search). While held,
+  // neither onScroll nor bottom-pin may override winRange until centered.
+  const jumpTargetRef = useRef<string | null>(null);
+  const jumpLockUntilRef = useRef(0);
+  const handledHighlightRef = useRef<string | null>(null);
+  const [jumpSeq, setJumpSeq] = useState(0);
+  // Persists MediaStrip expanded state across window unmount/remount.
+  const [expandedMediaIds, setExpandedMediaIds] = useState<ReadonlySet<string>>(() => new Set());
+  const onToggleMediaExpand = useCallback((msgId: string) => {
+    setExpandedMediaIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(msgId)) next.delete(msgId);
+      else next.add(msgId);
+      return next;
+    });
+  }, []);
 
   // 🌐 translate-to-English mode: batch-fetch translations for every loaded
   // text (keyed by stripped text, so optimistic-id churn is free) and hand
   // each Bubble its entry. Off (default) costs nothing — empty deps, no fetch.
-  const [translateOn] = useTranslateMode();
+  const [translateSwitch] = useTranslateMode();
+  const translateOn = translate && translateSwitch;
   const translatableTexts = useMemo(
     () => (translateOn ? messages.filter((m) => m.text).map((m) => stripHtml(m.text)) : []),
     [messages, translateOn],
@@ -134,46 +199,185 @@ export function MessageList(props: MessageListProps) {
   // initial auto-pin window is active (small label flips while pending).
   const [showJumpLatest, setShowJumpLatest] = useState(false);
   const [autoPinActive, setAutoPinActive] = useState(true);
-  // Snapshot pre-render scrollHeight + scrollTop so a load-older insert
-  // (which pushes content down) can keep the user's eye anchored on the
-  // same message instead of jumping back to the bottom.
-  const preMergeScrollRef = useRef<{ height: number; top: number } | null>(null);
   // Set true immediately before every programmatic `scrollTop = scrollHeight`
-  // write (the 60Hz pin poll + the media-load RAF repin). The `scroll` event
+  // write (the resize/media-load RAF repin). The `scroll` event
   // those writes emit is indistinguishable from a user scroll, so the scroll
   // release handler consumes this flag to ignore our own writes — letting
   // genuine user scrolls (scrollbar-thumb drag, gutter click, momentum fling)
   // release the auto-pin even though they emit no wheel/touchmove/keydown.
   const programmaticScrollRef = useRef(false);
 
-  // Capture scroll position BEFORE the next render commit.
+  const captureScrollAnchor = useCallback((c: HTMLElement | null, forStart?: number, keep?: (id: string) => boolean): string | null => {
+    scrollAnchorRef.current = null;
+    if (!c) return null;
+    const cTop = c.getBoundingClientRect().top;
+    const nodes = c.querySelectorAll<HTMLElement>("[data-msg-id]");
+    for (let i = 0; i < nodes.length; i++) {
+      const rect = nodes[i].getBoundingClientRect();
+      const id = nodes[i].dataset.msgId;
+      if (id && rect.bottom >= cTop && (!keep || keep(id))) {
+        scrollAnchorRef.current = { id, offsetTop: rect.top - cTop, forStart };
+        return id;
+      }
+    }
+    return null;
+  }, []);
+
+  // Runs during render because the DOM still shows the previous list here: after
+  // the commit, rows added above have already pushed the reader's row away.
+  const [prevMessages, setPrevMessages] = useState(messages);
+  if (prevMessages !== messages) {
+    setPrevMessages(messages);
+    if (!wasAtBottomRef.current && !jumpTargetRef.current) {
+      const indexIn = (list: OFMessage[], id: string) => list.findIndex((m) => String(m.id) === id);
+      const id = captureScrollAnchor(containerRef.current, undefined, (x) => indexIn(messages, x) >= 0);
+      const shift = id == null ? 0 : indexIn(messages, id) - indexIn(prevMessages, id);
+      if (shift !== 0 && messages.length > WINDOW_THRESHOLD) {
+        setWinRange(([s, e]) => [Math.max(0, s + shift), Math.max(0, e + shift)]);
+      }
+    }
+  }
+
+  const [winStart, winEnd] = isWindowed
+    ? [Math.max(0, Math.min(winRange[0], messages.length)), Math.max(0, Math.min(winRange[1], messages.length))]
+    : [0, messages.length];
+
+  // Keep the sliding window synchronized with new messages in the layout pass
+  // so bottom-anchored threads extend and pin before paint (including 120->121).
+  useLayoutEffect(() => {
+    const len = messages.length;
+    if (len <= WINDOW_THRESHOLD) {
+      if (scrollAnchorRef.current && winRangeRef.current[0] > 0) scrollAnchorRef.current.forStart = 0;
+      setWinRange((prev) => (prev[0] === 0 && prev[1] === len ? prev : [0, len]));
+      if (wasAtBottomRef.current && !jumpTargetRef.current) {
+        pendingPinBottomRef.current = true;
+      }
+      return;
+    }
+    if (jumpTargetRef.current && Date.now() < jumpLockUntilRef.current) return;
+    const [curStart, curEnd] = winRangeRef.current;
+    if (wasAtBottomRef.current || curEnd === 0) {
+      pendingPinBottomRef.current = true;
+      const nextStart = Math.max(0, len - WINDOW_SIZE);
+      if (curStart !== nextStart || curEnd !== len) {
+        setWinRange([nextStart, len]);
+      }
+      return;
+    }
+    const clampedStart = Math.min(curStart, Math.max(0, len - WINDOW_SIZE));
+    const clampedEnd = Math.min(len, Math.max(clampedStart + WINDOW_SIZE, curEnd));
+    if (curStart !== clampedStart || curEnd !== clampedEnd) {
+      if (scrollAnchorRef.current) scrollAnchorRef.current.forStart = clampedStart;
+      setWinRange([clampedStart, clampedEnd]);
+    }
+  }, [messages]);
+
+  const beginJump = useCallback((targetIdRaw: number | string): boolean => {
+    const targetId = String(targetIdRaw);
+    const list = messagesRef.current;
+    const idx = list.findIndex((m) => String(m.id) === targetId);
+    if (idx < 0) return false;
+    firstLoadPendingRef.current = false;
+    setAutoPinActive(false);
+    wasAtBottomRef.current = false;
+    pendingPinBottomRef.current = false;
+    jumpTargetRef.current = targetId;
+    jumpLockUntilRef.current = Date.now() + 800;
+    if (list.length > WINDOW_THRESHOLD) {
+      const start = Math.max(0, Math.min(idx - Math.floor(WINDOW_SIZE / 2), list.length - WINDOW_SIZE));
+      const end = Math.min(list.length, start + WINDOW_SIZE);
+      setWinRange([start, end]);
+    }
+    setJumpSeq((s) => s + 1);
+    return true;
+  }, []);
+
+  // Drive highlightId jumps (pinned panel, ?msg=, search) through the same locked controller.
+  // Handle each highlightId once once loaded; retry only while the target is not yet loaded.
+  useLayoutEffect(() => {
+    if (highlightId == null) {
+      handledHighlightRef.current = null;
+      return;
+    }
+    const key = String(highlightId);
+    if (handledHighlightRef.current === key) return;
+    if (beginJump(highlightId)) {
+      handledHighlightRef.current = key;
+    }
+  }, [highlightId, messages.length, beginJump]);
+
+  // Measure mounted rows, apply anchor-row scrollTop correction on window shift,
+  // center any active jump target, or pin to bottom after window extends.
   useLayoutEffect(() => {
     const c = containerRef.current;
     if (!c) return;
-    wasAtBottomRef.current =
-      c.scrollHeight - c.scrollTop - c.clientHeight < AT_BOTTOM_PX;
-    preMergeScrollRef.current = { height: c.scrollHeight, top: c.scrollTop };
-  });
+    const nodes = c.querySelectorAll<HTMLElement>("[data-msg-id]");
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i];
+      const id = node.dataset.msgId;
+      const row = node.parentElement?.parentElement;
+      if (id && row && row.offsetHeight > 0) {
+        rowHeightsRef.current.set(id, row.offsetHeight + 8);
+      }
+    }
+    const targetId = jumpTargetRef.current;
+    if (targetId) {
+      const el = c.querySelector<HTMLElement>(`[data-msg-id="${CSS.escape(targetId)}"]`);
+      if (el) {
+        scrollAnchorRef.current = null;
+        const topBefore = c.scrollTop;
+        const cRect = c.getBoundingClientRect();
+        const eRect = el.getBoundingClientRect();
+        if (cRect.height > 0 && eRect.height > 0) {
+          c.scrollTop += (eRect.top - cRect.top) - (cRect.height - eRect.height) / 2;
+          // A clamped jump fires no scroll event, so onScroll cannot do this.
+          wasAtBottomRef.current = c.scrollHeight - c.scrollTop - c.clientHeight < AT_BOTTOM_PX;
+        } else if (typeof el.scrollIntoView === "function") {
+          el.scrollIntoView({ block: "center" });
+        }
+        if (c.scrollTop !== topBefore) programmaticScrollRef.current = true;
+        jumpTargetRef.current = null;
+        jumpLockUntilRef.current = Date.now() + 120;
+        return;
+      }
+    }
+    const anchor = scrollAnchorRef.current;
+    if (anchor && (anchor.forStart == null || anchor.forStart === winStart)) {
+      scrollAnchorRef.current = null;
+      const el = c.querySelector<HTMLElement>(`[data-msg-id="${CSS.escape(anchor.id)}"]`);
+      if (el) {
+        const delta = (el.getBoundingClientRect().top - c.getBoundingClientRect().top) - anchor.offsetTop;
+        if (Math.abs(delta) > 0.5) {
+          const topBefore = c.scrollTop;
+          c.scrollTop += delta;
+          if (c.scrollTop !== topBefore) programmaticScrollRef.current = true;
+        }
+      }
+    }
+    if (pendingPinBottomRef.current && Date.now() >= jumpLockUntilRef.current) {
+      pendingPinBottomRef.current = false;
+      programmaticScrollRef.current = true;
+      c.scrollTop = c.scrollHeight;
+    }
+  }, [winStart, winEnd, messages, jumpSeq]);
 
-  // After render: decide between "stick to bottom" (initial / new message)
-  // and "preserve anchor" (older page loaded at top).
+  // After render: stick to the bottom on the initial load and on new messages.
   useEffect(() => {
     const c = containerRef.current;
     if (!c) return;
     const initial = lastLenRef.current === 0 && messages.length > 0;
-    const grew = messages.length > lastLenRef.current && !initial;
     if (initial) {
-      // Initial paint: hard-pin to the bottom now + next frame. A separate
-      // ResizeObserver effect (below) keeps re-pinning while
-      // firstLoadPendingRef stays true, so late-loading media that grow
-      // the container after this point still land us at the bottom.
-      const pinBottom = () => { c.scrollTop = c.scrollHeight; };
+      if (jumpTargetRef.current || Date.now() < jumpLockUntilRef.current) {
+        lastLenRef.current = messages.length;
+        return;
+      }
+      const pinBottom = () => {
+        if (jumpTargetRef.current || Date.now() < jumpLockUntilRef.current) return;
+        programmaticScrollRef.current = true;
+        c.scrollTop = c.scrollHeight;
+      };
       pinBottom();
       requestAnimationFrame(pinBottom);
-      // Hard backstop: release the auto-pin after 5s regardless of user
-      // interaction, so a chat with media that never settles can't keep
-      // yanking the view forever. 5s (was 2s) covers the common case of
-      // 4-5 image thumbs loading sequentially on a cold tab — fix #11.
       const t = setTimeout(() => {
         firstLoadPendingRef.current = false;
         setAutoPinActive(false);
@@ -181,13 +385,9 @@ export function MessageList(props: MessageListProps) {
       lastLenRef.current = messages.length;
       return () => clearTimeout(t);
     }
-    if (wasAtBottomRef.current) {
+    if (wasAtBottomRef.current && !jumpTargetRef.current && Date.now() >= jumpLockUntilRef.current) {
+      programmaticScrollRef.current = true;
       c.scrollTop = c.scrollHeight;
-    } else if (grew && preMergeScrollRef.current) {
-      // Older page came in at the top — adjust scrollTop by the height
-      // delta so the previously-visible message stays in view.
-      const delta = c.scrollHeight - preMergeScrollRef.current.height;
-      if (delta > 0) c.scrollTop = preMergeScrollRef.current.top + delta;
     }
     lastLenRef.current = messages.length;
   }, [messages]);
@@ -197,16 +397,12 @@ export function MessageList(props: MessageListProps) {
   // doesn't fire (the container's borderBox stays constant — flex-1
   // inside a fixed-height column; only `scrollHeight` grows).
   //
-  // Two-track re-pin for the first 5s of pendingRef:
-  //   1. Per-frame poll (60Hz). Cheap, idempotent (scrollTop = scrollHeight
-  //      is a no-op when already at bottom). Catches every layout shift
-  //      including ones the load listener might race past — browser
-  //      scroll anchoring, font swap, late-arriving DOM, mediastrip
-  //      relayout. This was the bug behind fix #11's "bounce to middle".
+  // Two-track re-pin while firstLoadPendingRef holds, both coalesced into one RAF:
+  //   1. ResizeObserver on the content wrapper and the container — catches
+  //      layout shifts the load listener can race past (scroll anchoring,
+  //      font swap, late DOM, mediastrip relayout; fix #11's "bounce to middle").
   //   2. Capture-phase `load` listener on the container. <img>/<video>
   //      `load` doesn't bubble; capture phase lets us catch them all.
-  //      Triggers an extra RAF pin so the visual snap happens the same
-  //      frame the image paints, not at the next 16ms tick.
   const hasMessages = messages.length > 0;
   useEffect(() => {
     if (!hasMessages) return;
@@ -252,9 +448,39 @@ export function MessageList(props: MessageListProps) {
       firstLoadPendingRef.current = false;
       setAutoPinActive(false);
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      release(e);
+      if (
+        e.key === "End" &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !e.shiftKey
+      ) {
+        const t = e.target as HTMLElement | null;
+        if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) {
+          return;
+        }
+        const len = messagesRef.current.length;
+        if (len > WINDOW_THRESHOLD) {
+          e.preventDefault();
+          jumpTargetRef.current = null;
+          jumpLockUntilRef.current = 0;
+          wasAtBottomRef.current = true;
+          const nextStart = Math.max(0, len - WINDOW_SIZE);
+          const [curStart, curEnd] = winRangeRef.current;
+          if (curStart !== nextStart || curEnd !== len) {
+            pendingPinBottomRef.current = true;
+            setWinRange([nextStart, len]);
+          }
+          programmaticScrollRef.current = true;
+          c.scrollTop = c.scrollHeight;
+        }
+      }
+    };
     c.addEventListener("wheel", release, { passive: true });
     c.addEventListener("touchmove", release, { passive: true });
-    c.addEventListener("keydown", release);
+    c.addEventListener("keydown", onKeyDown);
     // "↓ Latest" affordance: passive scroll listener tracks distance from
     // bottom so we can surface the jump button when the user scrolls up.
     // Toggling via state is fine — the button only re-renders, not the
@@ -265,29 +491,95 @@ export function MessageList(props: MessageListProps) {
     // set programmaticScrollRef just before the write — so we consume that
     // flag and ignore them. A scroll that wasn't ours AND lands the user more
     // than AT_BOTTOM_PX from the bottom is genuine intent → release the pin.
+    let windowRafId: number | null = null;
+    let windowScheduled = false;
+    let lockRecheckTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleWindowRecalc = () => {
+      if (windowScheduled) return;
+      windowScheduled = true;
+      windowRafId = requestAnimationFrame(() => {
+        windowScheduled = false;
+        windowRafId = null;
+        if (jumpTargetRef.current || Date.now() < jumpLockUntilRef.current) return;
+        const list = messagesRef.current;
+        const len = list.length;
+        if (len <= WINDOW_THRESHOLD) return;
+        const [curStart, curEnd] = winRangeRef.current;
+        if (wasAtBottomRef.current) {
+          const nextStart = Math.max(0, len - WINDOW_SIZE);
+          if (curStart !== nextStart || curEnd !== len) {
+            pendingPinBottomRef.current = true;
+            setWinRange([nextStart, len]);
+          }
+          return;
+        }
+        // Walk cached measured row heights to find the exact index at scrollTop.
+        const heights = rowHeightsRef.current;
+        let acc = 0;
+        let approxIdx = len - 1;
+        for (let i = 0; i < len; i++) {
+          acc += heights.get(String(list[i].id)) ?? ESTIMATED_ROW_PX;
+          if (acc >= c.scrollTop) {
+            approxIdx = i;
+            break;
+          }
+        }
+        const nextStart = Math.max(0, Math.min(approxIdx - WINDOW_OVERSCAN, len - WINDOW_SIZE));
+        const nextEnd = Math.min(len, nextStart + WINDOW_SIZE + WINDOW_OVERSCAN);
+        if (
+          Math.abs(nextStart - curStart) >= WINDOW_HYSTERESIS ||
+          Math.abs(nextEnd - curEnd) >= WINDOW_HYSTERESIS ||
+          (nextStart === 0 && curStart !== 0) ||
+          (nextEnd === len && curEnd !== len)
+        ) {
+          captureScrollAnchor(c, nextStart);
+          setWinRange([nextStart, nextEnd]);
+        }
+      });
+    };
     const onScroll = () => {
       const distance = c.scrollHeight - c.scrollTop - c.clientHeight;
+      wasAtBottomRef.current = distance < AT_BOTTOM_PX;
       setShowJumpLatest(distance > AT_BOTTOM_PX * 4);
-      if (programmaticScrollRef.current) {
+      const isProgrammatic = programmaticScrollRef.current;
+      if (isProgrammatic) {
         programmaticScrollRef.current = false;
-        return;
+      } else if (distance >= AT_BOTTOM_PX) {
+        pendingPinBottomRef.current = false;
+        if (firstLoadPendingRef.current) {
+          firstLoadPendingRef.current = false;
+          setAutoPinActive(false);
+        }
       }
-      if (firstLoadPendingRef.current && distance > AT_BOTTOM_PX) {
-        firstLoadPendingRef.current = false;
-        setAutoPinActive(false);
+      if (messagesRef.current.length > WINDOW_THRESHOLD) {
+        if (jumpTargetRef.current || Date.now() < jumpLockUntilRef.current) {
+          if (!isProgrammatic) {
+            if (lockRecheckTimer != null) clearTimeout(lockRecheckTimer);
+            const waitMs = Math.max(16, jumpLockUntilRef.current - Date.now() + 16);
+            lockRecheckTimer = setTimeout(() => {
+              lockRecheckTimer = null;
+              scheduleWindowRecalc();
+            }, waitMs);
+          }
+        } else {
+          scheduleWindowRecalc();
+        }
       }
     };
     c.addEventListener("scroll", onScroll, { passive: true });
     return () => {
       ro?.disconnect();
+      windowScheduled = false;
       if (rafId != null) cancelAnimationFrame(rafId);
+      if (windowRafId != null) cancelAnimationFrame(windowRafId);
+      if (lockRecheckTimer != null) clearTimeout(lockRecheckTimer);
       c.removeEventListener("load", onMediaLoad, true);
       c.removeEventListener("wheel", release);
       c.removeEventListener("touchmove", release);
-      c.removeEventListener("keydown", release);
+      c.removeEventListener("keydown", onKeyDown);
       c.removeEventListener("scroll", onScroll);
     };
-  }, [hasMessages]);
+  }, [hasMessages, captureScrollAnchor]);
 
   // Auto-load older when the top sentinel scrolls into view. Same pattern
   // as ChatList's infinite scroll, just inverted (top instead of bottom).
@@ -338,6 +630,24 @@ export function MessageList(props: MessageListProps) {
     }
     return m;
   }, [messages]);
+
+  const onJumpTo = useCallback((id: number | string) => {
+    containerRef.current?.focus({ preventScroll: true });
+    beginJump(id);
+  }, [beginJump]);
+
+  const visibleMessages = isWindowed ? messages.slice(winStart, winEnd) : messages;
+  let topSpacerPx = 0;
+  let bottomSpacerPx = 0;
+  if (isWindowed) {
+    const heights = rowHeightsRef.current;
+    for (let i = 0; i < winStart; i++) {
+      topSpacerPx += heights.get(String(messages[i].id)) ?? ESTIMATED_ROW_PX;
+    }
+    for (let i = winEnd; i < messages.length; i++) {
+      bottomSpacerPx += heights.get(String(messages[i].id)) ?? ESTIMATED_ROW_PX;
+    }
+  }
 
   // Empty / loading / error placeholders share the SAME flex sizing as
   // the populated branch below — without `flex-1 min-h-0` the column
@@ -390,7 +700,23 @@ export function MessageList(props: MessageListProps) {
           onClick={() => {
             const c = containerRef.current;
             if (!c) return;
-            c.scrollTo({ top: c.scrollHeight, behavior: "smooth" });
+            wasAtBottomRef.current = true;
+            if (isWindowed) {
+              const nextStart = Math.max(0, messages.length - WINDOW_SIZE);
+              const nextEnd = messages.length;
+              const [curStart, curEnd] = winRangeRef.current;
+              if (curStart === nextStart && curEnd === nextEnd) {
+                pendingPinBottomRef.current = false;
+                programmaticScrollRef.current = true;
+                c.scrollTop = c.scrollHeight;
+              } else {
+                pendingPinBottomRef.current = true;
+                setWinRange([nextStart, nextEnd]);
+                setJumpSeq((s) => s + 1);
+              }
+            } else {
+              c.scrollTo({ top: c.scrollHeight, behavior: "smooth" });
+            }
           }}
           className="absolute bottom-3 right-4 z-10 text-[11px] px-2.5 py-1 rounded-full bg-accent text-bg shadow-md hover:opacity-90"
           title="Scroll to the latest message"
@@ -400,11 +726,13 @@ export function MessageList(props: MessageListProps) {
       )}
     <div
       ref={containerRef}
+      tabIndex={-1}
       // overflow-anchor: none — Chrome's scroll-anchoring will fight our
       // manual pin when media loads above the fold ("bounce to middle"
       // bug, fix #11). We own scroll position via the effects above.
-      style={{ overflowAnchor: "none" }}
-      className="h-full overflow-y-auto overflow-x-hidden px-2 md:px-4 py-3"
+      // contain: strict isolates message-list layout/paint from the composer.
+      style={{ overflowAnchor: "none", contain: "strict" }}
+      className="h-full overflow-y-auto overflow-x-hidden px-2 md:px-4 py-3 outline-none"
     >
       <div ref={contentRef} className="space-y-2">
       {/* The refresh failed but we still have history — say so WITHOUT taking
@@ -448,7 +776,9 @@ export function MessageList(props: MessageListProps) {
           Start of conversation.
         </div>
       ) : null}
-      {messages.flatMap((m, i, all) => {
+      {topSpacerPx > 0 && <div style={{ height: topSpacerPx }} aria-hidden />}
+      {visibleMessages.flatMap((m, sliceIdx) => {
+        const i = winStart + sliceIdx;
         // Resolve the bubble side WITHOUT waiting on the async owner-id
         // fetch (the old `fromUser.id === ownerUserId` was null on first
         // paint → every bubble started left then jumped right). See
@@ -459,7 +789,7 @@ export function MessageList(props: MessageListProps) {
         const isOptimisticOutgoing = (m._tempId ?? 0) < 0;
         // Day-boundary separator: show "today" / "yesterday" / "23rd May 2026"
         // above the first message of each new local day, walking top-down.
-        const prevCreatedAt = i > 0 ? all[i - 1].createdAt : null;
+        const prevCreatedAt = i > 0 ? messages[i - 1].createdAt : null;
         const showDateSep =
           !!m.createdAt && (
             !prevCreatedAt ||
@@ -471,15 +801,7 @@ export function MessageList(props: MessageListProps) {
         let replyTo = m.replyToMessage ?? null;
         if (!replyTo && m.replyToMessageId) {
           const found = byId.get(String(m.replyToMessageId));
-          if (found) {
-            replyTo = {
-              id: Number(found.id),
-              text: found.text,
-              fromUser: found.fromUser,
-              createdAt: found.createdAt,
-              mediaCount: found.mediaCount,
-            };
-          }
+          if (found) replyTo = replySnapshotFor(found);
         }
         // ✓✓ seen logic: only outgoing real-server messages with an id ≤ the
         // peer's lastRead pointer count as read. Optimistic ids (≤0) and
@@ -513,6 +835,11 @@ export function MessageList(props: MessageListProps) {
             employeeLabel = currentEmployeeName;
           }
         }
+        const bubbleEagerMediaIds =
+          eagerMediaIds.size > 0 &&
+          m.media?.some((media) => media.id != null && eagerMediaIds.has(String(media.id)))
+            ? eagerMediaIds
+            : EMPTY_EAGER_MEDIA_IDS;
         const bubble = (
           <Bubble
             key={String(m.id)}
@@ -530,20 +857,14 @@ export function MessageList(props: MessageListProps) {
             onTogglePin={onTogglePin}
             onUnsend={onUnsend}
             onSendReward={onSendReward}
-            onJumpTo={(id) => {
-              // Tapping the quote card scrolls to the original. Same logic
-              // as search-result click: set highlightId via the existing
-              // jump path — but since Bubble lives inside MessageList, we
-              // simulate it by dispatching a click via DOM scrollIntoView.
-              const el = containerRef.current?.querySelector(
-                `[data-msg-id="${CSS.escape(String(id))}"]`,
-              ) as HTMLElement | null;
-              el?.scrollIntoView({ behavior: "smooth", block: "center" });
-            }}
+            onJumpTo={onJumpTo}
+            compactMedia={compactMedia}
+            mediaExpanded={expandedMediaIds.has(String(m.id))}
+            onToggleMediaExpand={onToggleMediaExpand}
             highlighted={highlightId != null && String(highlightId) === String(m.id)}
             isRealOutgoing={isRealOutgoing}
             seenByPeer={seenByPeer}
-            eagerMediaIds={eagerMediaIds}
+            eagerMediaIds={bubbleEagerMediaIds}
             employeeLabel={employeeLabel}
             translation={translateOn && m.text ? translations.get(stripHtml(m.text)) ?? null : null}
             imageDesc={imageDesc?.[String(m.id)] ?? null}
@@ -558,16 +879,18 @@ export function MessageList(props: MessageListProps) {
           bubble,
         ];
       })}
+      {bottomSpacerPx > 0 && <div style={{ height: bottomSpacerPx }} aria-hidden />}
       </div>
     </div>
     </div>
   );
-}
+});
 
-function Bubble({
+const Bubble = memo(function Bubble({
   msg, replyTo, isOutgoing, isOptimisticOutgoing, accountId, fanId, ownerUserId,
   onRetry, onCancelScheduled,
   onToggleLike, onQuoteReply, onTogglePin, onUnsend, onSendReward, onJumpTo,
+  compactMedia, mediaExpanded, onToggleMediaExpand,
   highlighted, isRealOutgoing, seenByPeer,
   eagerMediaIds, employeeLabel, translation, imageDesc,
 }: {
@@ -577,7 +900,7 @@ function Bubble({
   isOptimisticOutgoing: boolean;
   accountId: string | null;
   fanId: FanId | null;
-  ownerUserId: number | null;
+  ownerUserId: FanId | null;
   onRetry: (tempId: number) => void;
   onCancelScheduled?: (tempId: number) => void;
   onToggleLike?: (msg: OFMessage) => void;
@@ -586,6 +909,9 @@ function Bubble({
   onUnsend?: (msg: OFMessage) => void;
   onSendReward?: (msg: OFMessage) => void;
   onJumpTo?: (messageId: number | string) => void;
+  compactMedia: boolean;
+  mediaExpanded: boolean;
+  onToggleMediaExpand: (msgId: string) => void;
   highlighted?: boolean;
   isRealOutgoing?: boolean;
   seenByPeer?: boolean;
@@ -603,18 +929,7 @@ function Bubble({
   // tapped. At md this state is ignored entirely — the md: classes restore the
   // original hover-only behaviour.
   const [touchOpen, setTouchOpen] = useState(false);
-  // Scroll into view when search picks this bubble. Defer to next tick so
-  // the container's own scroll-restore effect doesn't fight us for the
-  // scrollTop slot.
-  useEffect(() => {
-    if (!highlighted) return;
-    const id = setTimeout(() => {
-      bubbleRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
-    }, 50);
-    return () => clearTimeout(id);
-  }, [highlighted]);
 
-  const [compactMedia] = useCompactMedia();
   // Optimistic messages can't yet have a real fromUser.id matching
   // ownerUserId — treat tempId<0 as "I sent this".
   const side = isOutgoing || isOptimisticOutgoing ? "right" : "left";
@@ -817,7 +1132,7 @@ function Bubble({
               <TranslatableText raw={msg.text} translation={translation} />
             </span>
           )}
-          {msg.media?.length ? <MediaStrip msg={msg} locked={locked} accountId={accountId} fanId={fanId} isOutgoing={isOutgoing || isOptimisticOutgoing} eagerMediaIds={eagerMediaIds} /> : null}
+          {msg.media?.length ? <MediaStrip msg={msg} locked={locked} accountId={accountId} fanId={fanId} isOutgoing={isOutgoing || isOptimisticOutgoing} eagerMediaIds={eagerMediaIds} expanded={mediaExpanded} onToggleExpand={onToggleMediaExpand} /> : null}
           {/* Who OF has on record as tagged in this send. Rendered from
            *  `releaseForms` — what OF STORED — and never from what we asked
            *  for, because those two disagreed silently for as long as the chat
@@ -853,23 +1168,7 @@ function Bubble({
             />
           ) : null}
           {msg.giphyId ? (
-            <a
-              href={giphyUrl(msg.giphyId)}
-              target="_blank"
-              rel="noreferrer"
-              className={cn(
-                "block mt-1.5 rounded-md overflow-hidden",
-                compactMedia ? "max-w-[100px]" : "max-w-[155px]",
-              )}
-            >
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img
-                src={giphyUrl(msg.giphyId)}
-                alt="GIF"
-                loading="lazy"
-                className="w-full h-auto object-cover"
-              />
-            </a>
+            <ChatGif giphyId={msg.giphyId} compact={compactMedia} />
           ) : null}
           {/* Heart sticker — anchored to the bubble's bottom-corner so the
            *  read state stays attached to the message it belongs to. */}
@@ -985,15 +1284,57 @@ function Bubble({
       </div>
     </div>
   );
+});
+
+function ChatGif({ giphyId, compact }: { giphyId: string; compact: boolean }) {
+  const ref = useRef<HTMLAnchorElement | null>(null);
+  const [ratio, setRatio] = useState<number | null>(null);
+  const [inView, setInView] = useState(false);
+
+  useEffect(() => {
+    if (ref.current) return observeNear(ref.current, 800, setInView);
+  }, []);
+
+  return (
+    <a
+      ref={ref}
+      href={giphyUrl(giphyId)}
+      target="_blank"
+      rel="noreferrer"
+      style={ratio ? { aspectRatio: ratio } : undefined}
+      className={cn(
+        "block mt-1.5 rounded-md overflow-hidden bg-bg/30",
+        compact ? "w-[100px]" : "w-[155px]",
+        !ratio && (compact ? "min-h-[75px]" : "min-h-[115px]"),
+      )}
+    >
+      {inView ? (
+        // eslint-disable-next-line @next/next/no-img-element
+        <img
+          src={giphyThumbUrl(giphyId, compact ? 100 : 155)}
+          alt="GIF"
+          loading="lazy"
+          decoding="async"
+          onLoad={(e) => {
+            const { naturalWidth: w, naturalHeight: h } = e.currentTarget;
+            if (w && h) setRatio(w / h);
+          }}
+          className="w-full h-auto object-cover"
+        />
+      ) : null}
+    </a>
+  );
 }
 
-function MediaStrip({ msg, locked, accountId, fanId, isOutgoing, eagerMediaIds }: {
+function MediaStrip({ msg, locked, accountId, fanId, isOutgoing, eagerMediaIds, expanded, onToggleExpand }: {
   msg: OFMessage;
   locked: boolean;
   accountId: string | null;
   fanId: FanId | null;
   isOutgoing: boolean;
   eagerMediaIds: Set<string>;
+  expanded: boolean;
+  onToggleExpand: (msgId: string) => void;
 }) {
   const items = msg.media ?? [];
   const [blurMode] = useBlurMode();
@@ -1049,7 +1390,11 @@ function MediaStrip({ msg, locked, accountId, fanId, isOutgoing, eagerMediaIds }
   // Slicing by MEMBERSHIP instead of by length dissolves the whole question: the
   // row collapses normally, "+N" and "show less" behave as they always did, and
   // the marked tile is simply always in view.
-  const [expanded, setExpanded] = useState(false);
+  // Expanded state is owned by MessageList keyed by message id so scrolling
+  // away and back in windowed threads preserves the user's expansion choice.
+  const setExpanded = (next: boolean) => {
+    if (next !== expanded) onToggleExpand(String(msg.id));
+  };
   // Pairs, not bare media: the collapsed set is no longer a prefix, so the
   // `visible[i] === items[i]` identity the lightbox relies on is gone. Each
   // entry carries its ORIGINAL index, which is what setLightboxIdx must store.
@@ -1079,14 +1424,14 @@ function MediaStrip({ msg, locked, accountId, fanId, isOutgoing, eagerMediaIds }
       <div className="flex flex-wrap gap-1.5">
         {visible.map(([m, i]) => {
           const rawThumb = m.files?.thumb?.url || m.files?.source?.url || m.url || null;
-          const thumb = proxyImage(rawThumb, accountId);
-          const fullRaw = m.files?.source?.url || rawThumb;
-          const full = proxyImage(fullRaw, accountId);
           // One source of truth for the tile footprint. Aspect-fit inside the
           // max box when OF gave us dims (box matches the true ratio, so
           // object-contain shows the whole image with no bars); a neutral
           // fallback box (letterboxed) when dims are null.
           const box = mediaTileBox(compactMedia, m.width, m.height);
+          const thumb = proxyImageThumb(rawThumb, accountId, box.w);
+          const fullRaw = m.files?.source?.url || rawThumb;
+          const full = proxyImage(fullRaw, accountId);
           // Three-state badge mirrors the composer: green BOUGHT > gray FREE
           // (preview teaser) > red $X (PPV locked). Free-message outbound
           // (price=0) gets a badge only if the fan has bought it from us
@@ -1096,7 +1441,10 @@ function MediaStrip({ msg, locked, accountId, fanId, isOutgoing, eagerMediaIds }
           // resolved — otherwise a free (price=0) tile paints with no badge
           // and then flashes one in when the async lookup lands. `isSuccess`
           // distinguishes "not loaded" from "confirmed not bought".
-          const wasBought = fanVaultQ.isSuccess && fanEntry?.was_purchased === true;
+          // Without a fan there is no vault to ask, so the message itself decides.
+          const wasBought = fanId == null
+            ? isPPV && !!msg.isPaid
+            : fanVaultQ.isSuccess && fanEntry?.was_purchased === true;
           const inPreviews = m.id != null && previewIds.some((pv) => sameId(pv, m.id));
           const showBadge = isOutgoing && (wasBought || isPPV);
           const badge = (
@@ -1211,7 +1559,6 @@ function MediaStrip({ msg, locked, accountId, fanId, isOutgoing, eagerMediaIds }
               <MediaTile
                 mediaId={m.id ?? null}
                 proxiedUrl={thumb}
-                fallbackUrl={rawThumb ?? ""}
                 eager={isEager}
                 alt=""
                 className={cn("rounded-md border border-black/10 object-contain", blurCls)}
@@ -1433,14 +1780,13 @@ function QuoteCard({
 }: {
   replyTo: NonNullable<OFMessage["replyToMessage"]>;
   side: "left" | "right";
-  ownerUserId: number | null;
+  ownerUserId: FanId | null;
   onClick: () => void;
 }) {
   // Decide who originated the quoted message — same direction test the
   // host bubble uses. Label "You" vs the author name so the chatter can
   // tell at a glance whether they're replying to their own send or the fan.
-  const fromOwner =
-    ownerUserId != null && replyTo.fromUser?.id === ownerUserId;
+  const fromOwner = sameUserId(replyTo.fromUser?.id, ownerUserId);
   const author =
     fromOwner
       ? "You"
@@ -1487,12 +1833,12 @@ function QuoteCard({
  *  field rather than widening that shared type. */
 function resolveSide(
   m: OFMessage,
-  ownerUserId: number | null,
+  ownerUserId: FanId | null,
 ): "left" | "right" {
   const explicit = (m as { _side?: "left" | "right" })._side;
   if (explicit === "left" || explicit === "right") return explicit;
   if ((m._tempId ?? 0) < 0) return "right";
-  return ownerUserId != null && m.fromUser?.id === ownerUserId ? "right" : "left";
+  return sameUserId(m.fromUser?.id, ownerUserId) ? "right" : "left";
 }
 
 function truncate(s: string, max: number): string {

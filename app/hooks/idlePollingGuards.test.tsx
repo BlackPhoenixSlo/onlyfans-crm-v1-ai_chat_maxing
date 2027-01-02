@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, renderHook } from "@testing-library/react";
 import type { ReactNode } from "react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 
 let sseConnected = true;
 const stateListeners = new Set<(c: boolean) => void>();
+const resumeListeners = new Set<() => void>();
 const eventHandlers = new Map<string, Set<(env: Record<string, unknown>, raw: string) => void>>();
 
 vi.mock("@/lib/events", () => ({
@@ -15,6 +16,12 @@ vi.mock("@/lib/events", () => ({
       fn(sseConnected);
       return () => {
         stateListeners.delete(fn);
+      };
+    },
+    onResumeAfterDrop: (fn: () => void) => {
+      resumeListeners.add(fn);
+      return () => {
+        resumeListeners.delete(fn);
       };
     },
     on: (type: string, fn: (env: Record<string, unknown>, raw: string) => void) => {
@@ -41,6 +48,7 @@ const relayGet = vi.fn(async (url: string) => {
   if (url.includes("/ai-status")) return mockAiStatus;
   if (url.includes("/ai-chatter/sessions")) return { offers: mockOffers };
   if (url.includes("/roster-counts")) return { counts: {} };
+  if (url === "/ppv-history" || url === "/fan") return {};
   if (url.includes("/chats/20001/messages")) return { list: [], hasMore: false };
   if (url.includes("/api/of/v2/chats")) {
     const qs = new URLSearchParams(url.split("?")[1] ?? "");
@@ -114,6 +122,33 @@ function urlsCalled(): string[] {
   return relayGet.mock.calls.map((c) => String(c[0]));
 }
 
+function drop() {
+  sseConnected = false;
+  for (const fn of stateListeners) fn(false);
+}
+
+function resume() {
+  sseConnected = true;
+  for (const fn of stateListeners) fn(true);
+  for (const fn of resumeListeners) fn();
+}
+
+function useRevenueQueries() {
+  useQuery({ queryKey: ["fan-ppv-history", "10001", 20001], queryFn: () => relayGet("/ppv-history"), staleTime: Infinity });
+  useQuery({ queryKey: ["fan", "10001", 20001], queryFn: () => relayGet("/fan"), staleTime: Infinity });
+}
+
+// Consumers whose data a missed transaction / notification also changes.
+function useResumeOnlyQueries() {
+  useQuery({ queryKey: ["fan-chat-media", "10001", 20001, false, 24], queryFn: () => relayGet("/chat-media"), staleTime: Infinity });
+  useQuery({ queryKey: ["last-purchases", "10001"], queryFn: () => relayGet("/last-purchases"), staleTime: Infinity });
+  useQuery({ queryKey: ["fan-spend", "10001", "20001"], queryFn: () => relayGet("/fan-spend"), staleTime: Infinity });
+  useQuery({ queryKey: ["notif-list", "10001", "all"], queryFn: () => relayGet("/notif-list"), staleTime: Infinity });
+  useQuery({ queryKey: ["of-user", "10001", 20001], queryFn: () => relayGet("/of-user"), staleTime: Infinity });
+  // A chat row's observe-only profile entry: must not cost an OF call on resume.
+  useQuery({ queryKey: ["of-user", "10001", 20002], queryFn: () => relayGet("/of-user-row"), enabled: false });
+}
+
 describe("idle safety polling and SSE reconnect catch-up", () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -123,6 +158,7 @@ describe("idle safety polling and SSE reconnect catch-up", () => {
     mockOffers = [];
     mockScope = { kind: "model", accountId: "10001" };
     stateListeners.clear();
+    resumeListeners.clear();
     eventHandlers.clear();
     relayGet.mockClear();
   });
@@ -232,14 +268,14 @@ describe("idle safety polling and SSE reconnect catch-up", () => {
     expect(urlsCalled().filter((u) => u.includes("/ai-status")).length).toBe(1);
   });
 
-  it("catches up exact active URLs and page-0-only chat list on SSE reconnect with jitter, cooldown, and scope-switch skip", async () => {
+  it("catches up exact active URLs (incl. fan revenue) and page-0-only chat list on SSE resume with jitter and cooldown", async () => {
     vi.spyOn(Math, "random").mockReturnValue(0.4); // 2000ms jitter
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const wrapper = ({ children }: { children: ReactNode }) => (
       <QueryClientProvider client={qc}>{children}</QueryClientProvider>
     );
 
-    const { result, rerender } = renderHook(
+    const { result } = renderHook(
       () => {
         useInboxRealtime();
         const list = useChatList();
@@ -248,6 +284,8 @@ describe("idle safety polling and SSE reconnect catch-up", () => {
         useAiStatus("10001", 20001);
         useAiChatterSessions("10001");
         useRosterCounts();
+        useRevenueQueries();
+        useResumeOnlyQueries();
         return list;
       },
       { wrapper },
@@ -263,13 +301,10 @@ describe("idle safety polling and SSE reconnect catch-up", () => {
     });
     relayGet.mockClear();
 
-    // Real transport drop -> reconnect.
     await act(async () => {
-      sseConnected = false;
-      for (const fn of stateListeners) fn(false);
+      drop();
       await vi.advanceTimersByTimeAsync(100);
-      sseConnected = true;
-      for (const fn of stateListeners) fn(true);
+      resume();
     });
 
     // Before jitter elapses (1s < 2s) -> nothing yet.
@@ -288,6 +323,12 @@ describe("idle safety polling and SSE reconnect catch-up", () => {
     expect(urls.some((u) => u === "/api/of/v2/scheduled-sends?fan_id=20001")).toBe(true);
     expect(urls.some((u) => u === "/admin/fans/10001/20001/ai-status")).toBe(true);
     expect(urls.some((u) => u === "/admin/ai-chatter/sessions?account_id=10001")).toBe(true);
+    expect(urls.filter((u) => u === "/ppv-history").length).toBe(1);
+    expect(urls.filter((u) => u === "/fan").length).toBe(1);
+    for (const u of ["/chat-media", "/last-purchases", "/fan-spend", "/notif-list", "/of-user"]) {
+      expect(urls.filter((x) => x === u), u).toHaveLength(1);
+    }
+    expect(urls).not.toContain("/of-user-row");
     const chatUrls = urls.filter((u) => u.startsWith("/api/of/v2/chats?"));
     expect(chatUrls.some((u) => u.includes("offset=0"))).toBe(true);
     expect(chatUrls.some((u) => u.includes("offset=25"))).toBe(false);
@@ -295,11 +336,9 @@ describe("idle safety polling and SSE reconnect catch-up", () => {
     // Second drop -> reconnect within 30s cooldown -> deferred to end of cooldown, never dropped.
     relayGet.mockClear();
     await act(async () => {
-      sseConnected = false;
-      for (const fn of stateListeners) fn(false);
+      drop();
       await vi.advanceTimersByTimeAsync(100);
-      sseConnected = true;
-      for (const fn of stateListeners) fn(true);
+      resume();
       await vi.advanceTimersByTimeAsync(6_000);
     });
     expect(urlsCalled()).toEqual([]);
@@ -310,24 +349,39 @@ describe("idle safety polling and SSE reconnect catch-up", () => {
     });
     expect(urlsCalled().some((u) => u.includes("/api/of/v2/chats/20001/messages"))).toBe(true);
     expect(urlsCalled().some((u) => u === "/admin/accounts/roster-counts")).toBe(true);
+  });
 
-    // Advance past 30s cooldown, then simulate a setScope()-triggered reconnect -> skipped.
+  it("catches up again when the stream drops before the pending catch-up fires", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.2); // 1000ms jitter
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+    );
+    renderHook(
+      () => {
+        useInboxRealtime();
+        useRevenueQueries();
+      },
+      { wrapper },
+    );
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(31_000);
+      await vi.advanceTimersByTimeAsync(500);
     });
     relayGet.mockClear();
-    mockScope = { kind: "all" };
-    rerender();
+
     await act(async () => {
-      sseConnected = false;
-      for (const fn of stateListeners) fn(false);
-      await vi.advanceTimersByTimeAsync(100);
-      sseConnected = true;
-      for (const fn of stateListeners) fn(true);
-      await vi.advanceTimersByTimeAsync(6_000);
+      resume();
+      await vi.advanceTimersByTimeAsync(500);
+      drop();
+      await vi.advanceTimersByTimeAsync(1_000);
     });
-    expect(urlsCalled().filter((u) => u.includes("/chats/20001/messages"))).toEqual([]);
-    expect(urlsCalled().filter((u) => u === "/admin/accounts/roster-counts")).toEqual([]);
+    expect(urlsCalled().filter((u) => u === "/ppv-history").length).toBe(1);
+
+    await act(async () => {
+      resume();
+      await vi.advanceTimersByTimeAsync(31_000);
+    });
+    expect(urlsCalled().filter((u) => u === "/ppv-history").length).toBe(2);
   });
 
   it("still delivers missed messages when the SSE stream drops every 10s", async () => {
@@ -351,11 +405,9 @@ describe("idle safety polling and SSE reconnect catch-up", () => {
 
     // First drop -> reconnect triggers initial catch-up after 1s jitter.
     await act(async () => {
-      sseConnected = false;
-      for (const fn of stateListeners) fn(false);
+      drop();
       await vi.advanceTimersByTimeAsync(100);
-      sseConnected = true;
-      for (const fn of stateListeners) fn(true);
+      resume();
       await vi.advanceTimersByTimeAsync(1_500);
     });
     relayGet.mockClear();
@@ -363,11 +415,9 @@ describe("idle safety polling and SSE reconnect catch-up", () => {
     // Stream flaps fast (up 300ms / down 3s) -> pending catch-up timer is NOT starved and fires.
     for (let i = 0; i < 12; i++) {
       await act(async () => {
-        sseConnected = false;
-        for (const fn of stateListeners) fn(false);
+        drop();
         await vi.advanceTimersByTimeAsync(3_000);
-        sseConnected = true;
-        for (const fn of stateListeners) fn(true);
+        resume();
         await vi.advanceTimersByTimeAsync(300);
       });
     }
@@ -412,10 +462,10 @@ describe("idle safety polling and SSE reconnect catch-up", () => {
           );
         }
       }
-      await vi.advanceTimersByTimeAsync(100);
+      await vi.advanceTimersByTimeAsync(1_100);
     });
     expect(urlsCalled().filter((u) => u.includes("/ai-chatter/sessions")).length).toBe(0);
-    expect(urlsCalled().filter((u) => u.includes("/ai-status")).length).toBeGreaterThanOrEqual(1);
+    expect(urlsCalled().filter((u) => u.includes("/ai-status")).length).toBe(1);
 
     // transaction_recorded still invalidates ai-chatter/sessions.
     relayGet.mockClear();
@@ -431,50 +481,32 @@ describe("idle safety polling and SSE reconnect catch-up", () => {
     expect(urlsCalled().filter((u) => u.includes("/ai-chatter/sessions")).length).toBe(1);
   });
 
-  it("still catches up on a real drop after a model switch", async () => {
-    vi.spyOn(Math, "random").mockReturnValue(0.2); // 1000ms jitter
+  it("transaction_recorded refetches the open chat rows' spend chips once", async () => {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const wrapper = ({ children }: { children: ReactNode }) => (
       <QueryClientProvider client={qc}>{children}</QueryClientProvider>
     );
-
-    const { rerender } = renderHook(
+    renderHook(
       () => {
         useInboxRealtime();
-        useChatMessages({ accountId: "10001", fanId: 20001, enabled: true });
+        useQuery({ queryKey: ["fan-spend", "10001", "20001"], queryFn: () => relayGet("/fan-spend"), staleTime: Infinity });
       },
       { wrapper },
     );
     await act(async () => {
       await vi.advanceTimersByTimeAsync(500);
     });
-
-    // Model switch disconnect -> reconnect (skipped).
-    mockScope = { kind: "all" };
-    rerender();
-    await act(async () => {
-      sseConnected = false;
-      for (const fn of stateListeners) fn(false);
-      await vi.advanceTimersByTimeAsync(50);
-      sseConnected = true;
-      for (const fn of stateListeners) fn(true);
-      await vi.advanceTimersByTimeAsync(2_000);
-    });
-
-    // Subsequent real transport drop -> reconnect MUST still catch up.
     relayGet.mockClear();
     await act(async () => {
-      sseConnected = false;
-      for (const fn of stateListeners) fn(false);
-      await vi.advanceTimersByTimeAsync(50);
-      sseConnected = true;
-      for (const fn of stateListeners) fn(true);
-      await vi.advanceTimersByTimeAsync(2_000);
+      for (const fn of eventHandlers.get("transaction_recorded") ?? []) {
+        fn({ __account_id: "10001", transaction_recorded: { fan_id: 20001 } }, "transaction_recorded");
+      }
+      await vi.advanceTimersByTimeAsync(100);
     });
-    expect(urlsCalled().some((u) => u.includes("/api/of/v2/chats/20001/messages"))).toBe(true);
+    expect(urlsCalled().filter((u) => u === "/fan-spend")).toHaveLength(1);
   });
 
-  it("clears pending catch-up timer and unsubscribes onStateChange on unmount", async () => {
+  it("clears pending catch-up timer and unsubscribes onResumeAfterDrop on unmount", async () => {
     vi.spyOn(Math, "random").mockReturnValue(0.5); // 2500ms jitter
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const wrapper = ({ children }: { children: ReactNode }) => (
@@ -492,15 +524,13 @@ describe("idle safety polling and SSE reconnect catch-up", () => {
 
     // Arm catch-up timer, then unmount useInboxRealtime before jitter fires.
     await act(async () => {
-      sseConnected = false;
-      for (const fn of stateListeners) fn(false);
+      drop();
       await vi.advanceTimersByTimeAsync(50);
-      sseConnected = true;
-      for (const fn of stateListeners) fn(true);
+      resume();
     });
-    const listenersBeforeUnmount = stateListeners.size;
+    expect(resumeListeners.size).toBe(1);
     rt.unmount();
-    expect(stateListeners.size).toBe(listenersBeforeUnmount - 1);
+    expect(resumeListeners.size).toBe(0);
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(6_000);

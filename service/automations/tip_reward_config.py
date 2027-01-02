@@ -16,7 +16,7 @@ import logging
 from db.engine import get_session
 from db.models import AccountAiConfig
 
-from ._common import DEFAULT_TIP_ASK_ENABLED
+from ._common import DEFAULT_TIP_ASK_ENABLED, get_account_ai_config
 from ._vault_pick import folder_list
 
 log = logging.getLogger("of-relay.automation.tip_reward")
@@ -301,8 +301,7 @@ async def _load_config(account_id: str) -> dict:
     """account_ai_config.tip_reward_config_json shallow-merged over _DEFAULTS.
     Absent/NULL/parse-error → defaults (disabled). `tiers`, when present, REPLACES
     the default list wholesale (it's a list, not a dict to merge)."""
-    async with get_session() as s:
-        cfg = await s.get(AccountAiConfig, str(account_id))
+    cfg = await get_account_ai_config(account_id)
     raw = getattr(cfg, "tip_reward_config_json", None) if cfg else None
     merged = dict(_DEFAULTS)
     if raw:

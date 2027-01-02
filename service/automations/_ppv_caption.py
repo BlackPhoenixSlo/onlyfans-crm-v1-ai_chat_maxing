@@ -67,18 +67,19 @@ from __future__ import annotations
 
 import logging
 import random
+import re
 from typing import Any
 
 from sqlalchemy import select
 
 import ownership
-import vision
 from db.engine import get_session
 from db.models import CatalogItem, Fan, FanProfile, VaultItem
 
 from . import describe_media as dm
 from ._common import apply_word_restriction
 from .names import resolve_fan_name
+from .pack_claim import plain_line
 # The 600-char chat-list clip. Imported from the module that already owns the
 # value every 1:1 send path uses, rather than becoming a FOURTH copy of it
 # (welcome_chatter_for_info, autoreply and pack_claim each declare their own).
@@ -396,6 +397,16 @@ async def _him_context(account_id: str, fan_id: int,
     return him_lines(f, prof, spend_facts, name=name or "")
 
 
+_AMOUNT = re.compile(r"[$]\s*(\d+(?:\.\d{1,2})?)|(\d+(?:\.\d{1,2})?)\s*(?:bucks?|dollars?|usd)\b",
+                     re.I)
+
+
+def _prices_ok(line: str, price_cents: int | None, was_cents: int | None) -> bool:
+    """Every amount the caption names is one the paywall shows: the price, or the old one."""
+    wire = {int(c) for c in (price_cents, was_cents) if c is not None}
+    return all(round(float(a or b) * 100) in wire for a, b in _AMOUNT.findall(line))
+
+
 async def caption_for(account_id: str, fan_id: int, media_ids: list[int], *,
                       voice: str = "her", price_cents: int | None = None,
                       was_cents: int | None = None,
@@ -436,14 +447,11 @@ async def caption_for(account_id: str, fan_id: int, media_ids: list[int], *,
         log.info("ppv_caption %s account=%s fan=%s — keeping the canned line",
                  res.get("status"), account_id, fan_id)
         return None
-    line = str((res.get("data") or {}).get("caption") or "").strip()
-    if not line:
-        log.debug("ppv_caption empty account=%s fan=%s style=%s",
-                  account_id, fan_id, style)
-        return None
-    if vision.declines(line):
-        log.info("ppv_caption refused account=%s fan=%s: %r", account_id, fan_id,
-                 line[:120])
+    said = (res.get("data") or {}).get("caption")
+    line = plain_line(said)
+    if not line or not _prices_ok(line, price_cents, was_cents):
+        log.info("ppv_caption refused account=%s fan=%s style=%s: %r", account_id, fan_id,
+                 style, str(said)[:120])
         return None
     log.info("ppv_caption written account=%s fan=%s media=%s style=%s cost_mc=%s",
              account_id, fan_id, item.media_id, style, res.get("cost_millicents"))

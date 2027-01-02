@@ -49,7 +49,7 @@ import {
   sweepAbortedNote,
   useVaultSweep,
 } from "@/hooks/useVaultSweep";
-import { relay, type VaultList, type VaultMedia } from "@/lib/relay";
+import { relay, writeErr, type VaultList, type VaultMedia } from "@/lib/relay";
 import { type FanId } from "@/lib/fanId";
 
 type MediaType = "all" | "photo" | "video" | "gif" | "audio";
@@ -136,6 +136,7 @@ export default function VaultManagePanel() {
   const [needsReview, setNeedsReview] = useState(0);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [busy, setBusy] = useState<string>("");
+  const [actionErr, setActionErr] = useState<string | null>(null);
   const [promptVersion, setPromptVersion] = useState<"v1" | "v2">("v2");
   const drawerRef = useRef<HTMLElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -432,11 +433,14 @@ export default function VaultManagePanel() {
 
   async function addSelectedToFolder(listId: FanId) {
     if (selected.size === 0) return;
+    setActionErr(null);
     setBusy("adding to OF…");
     try {
       await addToOfFolder(accountId, listId, [...selected]);
       setSelected(new Set());
       refreshAll();
+    } catch (e) {
+      setActionErr(writeErr(e, "Failed to add items to folder"));
     } finally {
       setBusy("");
     }
@@ -445,13 +449,20 @@ export default function VaultManagePanel() {
   async function newFolderWithSelection() {
     const name = window.prompt("New OF folder name:");
     if (!name?.trim()) return;
+    setActionErr(null);
     setBusy("creating OF folder…");
     try {
-      await createOfFolder(accountId, name.trim(), [...selected]);
-      setSelected(new Set());
-      refreshAll();
+      const res = await createOfFolder(accountId, name.trim(), [...selected]);
+      if (selected.size > 0 && (res?.added ?? 0) < selected.size) {
+        setActionErr("Folder created, but the media was not added");
+      } else {
+        setSelected(new Set());
+      }
+    } catch (e) {
+      setActionErr(writeErr(e, "Failed to create folder"));
     } finally {
       setBusy("");
+      refreshAll();
     }
   }
 
@@ -507,10 +518,13 @@ export default function VaultManagePanel() {
 
   async function setOrder(m: VaultMedia, value: number | null) {
     if (ofFolderId == null) return;
-    await reorderItems(accountId, ofFolderId, [{ media_id: m.id, manual_order: value }]).catch(
-      () => {},
-    );
-    qc.invalidateQueries({ queryKey: mirrorItemsKey(accountId) });
+    setActionErr(null);
+    try {
+      await reorderItems(accountId, ofFolderId, [{ media_id: m.id, manual_order: value }]);
+      qc.invalidateQueries({ queryKey: mirrorItemsKey(accountId) });
+    } catch (e) {
+      setActionErr(writeErr(e, "Failed to reorder items"));
+    }
   }
 
   // ── Folder management (real OF writes) ──────────────────────────
@@ -521,20 +535,38 @@ export default function VaultManagePanel() {
   async function onNewFolder() {
     const name = window.prompt("New OF folder name:");
     if (!name?.trim()) return;
-    await createOfFolder(accountId, name.trim(), []).catch(() => {});
-    refreshAll();
+    setActionErr(null);
+    try {
+      await createOfFolder(accountId, name.trim(), []);
+    } catch (e) {
+      setActionErr(writeErr(e, "Failed to create folder"));
+    } finally {
+      refreshAll();
+    }
   }
   async function onRenameFolder(f: VaultList) {
     const name = window.prompt("Rename folder:", f.name);
     if (!name?.trim() || name.trim() === f.name) return;
-    await renameOfFolder(accountId, f.id, name.trim()).catch(() => {});
-    refreshAll();
+    setActionErr(null);
+    try {
+      await renameOfFolder(accountId, f.id, name.trim());
+    } catch (e) {
+      setActionErr(writeErr(e, "Failed to rename folder"));
+    } finally {
+      refreshAll();
+    }
   }
   async function onDeleteFolder(f: VaultList) {
     if (!window.confirm(`Delete folder “${f.name}”? (media stays in your vault)`)) return;
-    await deleteOfFolder(accountId, f.id).catch(() => {});
-    if (ofFolderId === f.id) setOfFolderId(null);
-    refreshAll();
+    setActionErr(null);
+    try {
+      await deleteOfFolder(accountId, f.id);
+      if (ofFolderId === f.id) setOfFolderId(null);
+    } catch (e) {
+      setActionErr(writeErr(e, "Failed to delete folder"));
+    } finally {
+      refreshAll();
+    }
   }
   // ── Customize (drag) folder order → OF customOrder ──────────────
   function startCustomize() {
@@ -560,8 +592,14 @@ export default function VaultManagePanel() {
   async function onDropFolder() {
     setDraggedId(null);
     if (!localOrder) return;
-    await sortOfFolders(accountId, { customOrder: localOrder }).catch(() => {});
-    refreshAll();
+    setActionErr(null);
+    try {
+      await sortOfFolders(accountId, { customOrder: localOrder });
+    } catch (e) {
+      setActionErr(writeErr(e, "Failed to save folder order"));
+    } finally {
+      refreshAll();
+    }
   }
 
   const displayFolders =
@@ -571,6 +609,12 @@ export default function VaultManagePanel() {
 
   return (
     <div className="space-y-3">
+      {actionErr && (
+        <div role="alert" className="text-xs px-3 py-2 rounded-md border bg-err/10 border-err/30 text-err flex items-center justify-between gap-2">
+          <span>{actionErr}</span>
+          <button type="button" onClick={() => setActionErr(null)} className="text-err/80 hover:text-err">×</button>
+        </div>
+      )}
       {/* top controls — the model picker is the page header's, not this panel's */}
       <div className="flex flex-wrap items-center gap-3 justify-end">
         <div className="flex flex-wrap md:flex-nowrap items-center gap-2">
@@ -1043,6 +1087,7 @@ export default function VaultManagePanel() {
                   media={preview}
                   accountId={accountId}
                   onExpand={() => setPlayMedia(preview)}
+                  occluded={!!playMedia}
                 />
               }
               deleteSlot={

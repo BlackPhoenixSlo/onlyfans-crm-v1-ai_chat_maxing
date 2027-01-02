@@ -68,4 +68,24 @@ describe("VaultPicker folder dropdown", () => {
     const urls = relayGet.mock.calls.map(([u]) => String(u));
     expect(urls.some((u) => u.includes("list_id=951605470987055100"))).toBe(false);
   });
+
+  it("shows account-wide most-used chips for numeric OnlyFans folder ids", async () => {
+    const folder = (id: number, name: string) =>
+      ({ id, name, type: "custom", hasMedia: true, videosCount: 1, photosCount: 0, mediasCount: 1 });
+    relayGet.mockImplementation(async (url: string) => {
+      if (url.includes("/vault/lists")) {
+        return { list: [folder(5, "A"), folder(6, "B"), folder(7, "C"), folder(8, "Rare")], hasMore: false };
+      }
+      if (url.includes("/vault/media")) return { list: [], hasMore: false };
+      return { list: [], count: 0, media_ids: [] };
+    });
+    window.localStorage.setItem("chatterly:vault-folder-counts:1000001", JSON.stringify({ "8": 10 }));
+
+    render(
+      <VaultPicker open accountId="1000001" fanId={50001} initialSelectedIds={[]} onClose={vi.fn()} onConfirm={vi.fn()} />,
+      { wrapper },
+    );
+
+    expect(await screen.findByTitle("Switch to 'Rare' · most-used across all your fans")).toBeTruthy();
+  });
 });

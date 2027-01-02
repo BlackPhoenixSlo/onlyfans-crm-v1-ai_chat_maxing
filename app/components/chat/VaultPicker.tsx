@@ -30,9 +30,11 @@ import { useWallMedia } from "@/hooks/useWallMedia";
 import { useBlurMode, blurImageClass } from "@/hooks/useBlurMode";
 import { type VaultList, type VaultMedia } from "@/lib/relay";
 import { proxyImage, proxyScrubFrame } from "@/lib/mediaUrl";
-import { isValidFanId, type FanId } from "@/lib/fanId";
+import { resolveShareToken } from "@/lib/shareToken";
+import { isValidFanId, sameUserId, type FanId } from "@/lib/fanId";
 import { fmtDuration } from "@/lib/format";
 import { perfLog, perfOpId, perfPainted } from "@/lib/perfLog";
+import { setBoundedStorageItem } from "@/lib/boundedStorage";
 
 // Hover-preview slideshow tuning. 12 evenly-spaced frames @ 600ms each
 // cycles a full video clip in 7.2 seconds — comfortable scrub speed and
@@ -151,10 +153,7 @@ export function VaultAiCaptionOverlay({
       <div
         className={cn(
           "absolute inset-0",
-          "bg-gradient-to-t from-black/85 via-black/55 to-transparent",
-          "backdrop-blur-[2px]",
-          "[mask-image:linear-gradient(to_top,black_55%,transparent)]",
-          "[-webkit-mask-image:linear-gradient(to_top,black_55%,transparent)]",
+          "bg-gradient-to-t from-black/90 via-black/60 to-transparent",
         )}
       />
       {/* Unmasked content — always fully opaque. Description first (clamped to
@@ -238,6 +237,12 @@ const TYPE_CHIPS: Array<{ value: MediaType; label: string }> = [
 ];
 
 const MRU_CAP = 3;
+const VAULT_STATE_PREFIX = "chatterly:vault-state:";
+const VAULT_MRU_PREFIX = "chatterly:vault-mru:";
+const VAULT_COUNTS_PREFIX = "chatterly:vault-folder-counts:";
+const MAX_VAULT_FAN_KEYS = 100;
+const MAX_VAULT_COUNT_ACCOUNTS = 32;
+const MAX_VAULT_COUNT_FOLDERS = 200;
 
 interface PickerFanState {
   listId: FanId | null;
@@ -247,17 +252,17 @@ interface PickerFanState {
 
 function fanStateKey(accountId: string | null, fanId: FanId | null): string | null {
   if (!accountId || fanId == null) return null;
-  return `chatterly:vault-state:${accountId}:${fanId}`;
+  return `${VAULT_STATE_PREFIX}${accountId}:${fanId}`;
 }
 
 function fanMruKey(accountId: string | null, fanId: FanId | null): string | null {
   if (!accountId || fanId == null) return null;
-  return `chatterly:vault-mru:${accountId}:${fanId}`;
+  return `${VAULT_MRU_PREFIX}${accountId}:${fanId}`;
 }
 
 function accountCountsKey(accountId: string | null): string | null {
   if (!accountId) return null;
-  return `chatterly:vault-folder-counts:${accountId}`;
+  return `${VAULT_COUNTS_PREFIX}${accountId}`;
 }
 
 /** Full picker state for one fan — folder, sort order, media type. We
@@ -286,10 +291,7 @@ export function loadFanState(accountId: string | null, fanId: FanId | null): Pic
 function saveFanState(accountId: string | null, fanId: FanId | null, state: PickerFanState): void {
   const k = fanStateKey(accountId, fanId);
   if (!k || typeof window === "undefined") return;
-  try {
-    // EVICT-BY: created-at — see plan/17_cache_strategy.md §7
-    window.localStorage.setItem(k, JSON.stringify(state));
-  } catch { /* quota / private mode — ignore */ }
+  setBoundedStorageItem(VAULT_STATE_PREFIX, k, JSON.stringify(state), MAX_VAULT_FAN_KEYS);
 }
 
 /** Per-fan folder MRU. Drives the quick-chip row when this specific fan
@@ -309,9 +311,7 @@ export function loadFanMru(accountId: string | null, fanId: FanId | null): FanId
 function saveFanMru(accountId: string | null, fanId: FanId | null, mru: FanId[]): void {
   const k = fanMruKey(accountId, fanId);
   if (!k || typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(k, JSON.stringify(mru.slice(0, MRU_CAP)));
-  } catch { /* ignore */ }
+  setBoundedStorageItem(VAULT_MRU_PREFIX, k, JSON.stringify(mru.slice(0, MRU_CAP)), MAX_VAULT_FAN_KEYS);
 }
 
 /** Account-wide folder usage counters — sum of picks across every fan.
@@ -335,7 +335,11 @@ function bumpAccountCount(accountId: string | null, folderId: FanId): void {
   try {
     const cur = loadAccountCounts(accountId);
     cur[String(folderId)] = (cur[String(folderId)] || 0) + 1;
-    window.localStorage.setItem(k, JSON.stringify(cur));
+    const entries = Object.entries(cur);
+    const trimmed = entries.length > MAX_VAULT_COUNT_FOLDERS
+      ? Object.fromEntries(entries.sort((a, b) => b[1] - a[1]).slice(0, MAX_VAULT_COUNT_FOLDERS))
+      : cur;
+    setBoundedStorageItem(VAULT_COUNTS_PREFIX, k, JSON.stringify(trimmed), MAX_VAULT_COUNT_ACCOUNTS);
   } catch { /* ignore */ }
 }
 
@@ -349,7 +353,7 @@ export interface VaultPickerProps {
    *  no single fan in scope. */
   fanId?: FanId | null;
   /** Already-attached ids from the Composer so we can pre-select them. */
-  initialSelectedIds: number[];
+  initialSelectedIds: FanId[];
   /** Caller receives the full media objects so it can render previews. */
   onConfirm: (picked: VaultMedia[]) => void;
 }
@@ -369,11 +373,11 @@ export function VaultPicker({ open, onClose, accountId, fanId = null, initialSel
   // Per-fan folder MRU (last 3 used). Lives in localStorage so it
   // survives reloads + transfers between tabs.
   const [folderMru, setFolderMru] = useState<FanId[]>([]);
-  const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set(initialSelectedIds));
+  const [selectedIds, setSelectedIds] = useState<Set<FanId>>(() => new Set(initialSelectedIds));
   // Cache of media metadata for ids the user picked across filter switches
   // so we can return the full VaultMedia[] on confirm even if the user
   // selects from one filter then jumps to another.
-  const [selectedMeta, setSelectedMeta] = useState<Map<number, VaultMedia>>(
+  const [selectedMeta, setSelectedMeta] = useState<Map<FanId, VaultMedia>>(
     () => new Map(),
   );
 
@@ -447,7 +451,7 @@ export function VaultPicker({ open, onClose, accountId, fanId = null, initialSel
     [folderAccessQ.data],
   );
   const allowedFolderIds = useMemo(
-    () => new Set(allowedFolders.map((f) => f.folder_id)),
+    () => new Set(allowedFolders.map((f) => String(f.folder_id))),
     [allowedFolders],
   );
   // Folder dropdown source. Owners (and unrestricted chatters): OF's full
@@ -470,10 +474,10 @@ export function VaultPicker({ open, onClose, accountId, fanId = null, initialSel
       return parts.join(" · ");
     };
     if (restricted) {
-      const byId = new Map(lists.map((l) => [l.id, l] as const));
+      const byId = new Map(lists.map((l) => [String(l.id), l] as const));
       return allowedFolders.map((f) => {
-        const name = f.folder_name || byId.get(f.folder_id)?.name || `Folder ${f.folder_id}`;
-        const counts = countsOf(byId.get(f.folder_id));
+        const name = f.folder_name || byId.get(String(f.folder_id))?.name || `Folder ${f.folder_id}`;
+        const counts = countsOf(byId.get(String(f.folder_id)));
         return { id: f.folder_id, name, label: counts ? `${name} — ${counts}` : name };
       });
     }
@@ -709,10 +713,7 @@ export function VaultPicker({ open, onClose, accountId, fanId = null, initialSel
       // active for this session id. `keepalive: true` lets the request
       // survive even if the user closes the picker immediately.
       if (urlForCancel) {
-        const tok = typeof window !== "undefined"
-          ? new URLSearchParams(window.location.search).get("t")
-            ?? window.localStorage.getItem("chatterly:share_token")
-          : null;
+        const tok = resolveShareToken();
         const qs = new URLSearchParams();
         qs.set("u", urlForCancel);
         if (sidForCancel) qs.set("sid", sidForCancel);
@@ -811,8 +812,8 @@ export function VaultPicker({ open, onClose, accountId, fanId = null, initialSel
   // through past a folder that was deleted/emptied on OF (per DA-3).
   const firstUsableFolderId = useMemo<FanId | null>(() => {
     if (allowedFolders.length === 0) return null;
-    const liveIds = new Set((listsQ.data?.list ?? []).map((l) => l.id));
-    const live = allowedFolders.find((f) => liveIds.has(f.folder_id));
+    const liveIds = new Set((listsQ.data?.list ?? []).map((l) => String(l.id)));
+    const live = allowedFolders.find((f) => liveIds.has(String(f.folder_id)));
     // Fall back to the first allowed folder even if listsQ hasn't loaded
     // yet (or reports none with media) so we never default to the denied
     // "All" view; an empty grid is a better floor than a soft-denied one.
@@ -821,7 +822,7 @@ export function VaultPicker({ open, onClose, accountId, fanId = null, initialSel
 
   useEffect(() => {
     if (!open || !restricted) return;
-    if (listId != null && allowedFolderIds.has(listId)) return;
+    if (listId != null && allowedFolderIds.has(String(listId))) return;
     if (firstUsableFolderId != null) setListId(firstUsableFolderId);
   }, [open, restricted, listId, allowedFolderIds, firstUsableFolderId]);
 
@@ -841,7 +842,7 @@ export function VaultPicker({ open, onClose, accountId, fanId = null, initialSel
     if (!open || listId == null) return;
     bumpAccountCount(accountId, listId);
     setFolderMru((prev) => {
-      const next = [listId, ...prev.filter((id) => id !== listId)].slice(0, MRU_CAP);
+      const next = [listId, ...prev.filter((id) => !sameUserId(id, listId))].slice(0, MRU_CAP);
       saveFanMru(accountId, fanId, next);
       return next;
     });
@@ -920,7 +921,7 @@ export function VaultPicker({ open, onClose, accountId, fanId = null, initialSel
   const confirmWith = useCallback(
     (extra?: VaultMedia) => {
       const picked: VaultMedia[] = [];
-      const seenInList = new Map(vault.items.map((m) => [m.id, m]));
+      const seenInList = new Map<FanId, VaultMedia>(vault.items.map((m) => [m.id, m]));
       const ids = new Set(selectedIds);
       if (extra) ids.add(extra.id);
       for (const id of ids) {
@@ -970,14 +971,16 @@ export function VaultPicker({ open, onClose, accountId, fanId = null, initialSel
   const folderChips = useMemo<Chip[]>(() => {
     const allFolders = listsQ.data?.list ?? [];
     if (allFolders.length === 0) return [];
-    const byId = new Map(allFolders.map((l) => [l.id, l]));
+    // String keys: OF folder ids arrive as numbers, but MRU/count keys are strings.
+    const byId = new Map(allFolders.map((l) => [String(l.id), l]));
     const out: Chip[] = [];
-    const seen = new Set<FanId>();
+    const seen = new Set<string>();
     const push = (id: FanId, source: Chip["source"]) => {
-      if (out.length >= MRU_CAP || seen.has(id)) return;
-      const l = byId.get(id);
+      const key = String(id);
+      if (out.length >= MRU_CAP || seen.has(key)) return;
+      const l = byId.get(key);
       if (!l) return; // folder deleted upstream — skip
-      seen.add(id);
+      seen.add(key);
       out.push({ id: l.id, name: l.name, source });
     };
     // (1) Per-fan MRU.
@@ -1205,7 +1208,7 @@ export function VaultPicker({ open, onClose, accountId, fanId = null, initialSel
                 }
                 className={cn(
                   "px-2 py-0.5 rounded-full border transition-colors max-w-[10rem] truncate",
-                  listId === f.id
+                  sameUserId(listId, f.id)
                     ? "bg-info/15 border-info/40 text-info"
                     : "bg-transparent border-border text-fg-dim hover:text-fg",
                 )}
@@ -1369,10 +1372,8 @@ export function VaultPicker({ open, onClose, accountId, fanId = null, initialSel
                           src={thumb}
                           alt=""
                           aria-hidden
-                          // Cache path = permanent on-disk thumbs → load ALL at
-                          // once, paint as each arrives. Live path stays lazy so
-                          // we don't flood OF with off-screen fetches.
-                          loading={useLocalVault ? "eager" : "lazy"}
+                          // Always lazy so off-screen tiles don't eagerly decode.
+                          loading="lazy"
                           decoding="async"
                           className={cn(
                             "absolute inset-0 w-full h-full object-cover",
@@ -1766,6 +1767,7 @@ export function VaultVideoPreview({
           <video
             src={src}
             poster={poster || undefined}
+            preload="metadata"
             autoPlay
             controls
             loop

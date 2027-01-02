@@ -29,9 +29,10 @@
  * window (the last ~30 messages by default).
  */
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 
 import { cn, decodeHtmlEntities } from "@/lib/utils";
+import { sameUserId, type FanId } from "@/lib/fanId";
 import type { OFMessage } from "@/lib/relay";
 
 // Width-match the ChatList sidebar (320px in app/app/inbox/page.tsx) so
@@ -48,7 +49,7 @@ interface PinnedBarProps {
   onToggle: () => void;
 }
 
-export function PinnedBar({ pinned, open, onToggle }: PinnedBarProps) {
+export const PinnedBar = memo(function PinnedBar({ pinned, open, onToggle }: PinnedBarProps) {
   if (pinned.length === 0) return null;
   return (
     <button
@@ -70,17 +71,17 @@ export function PinnedBar({ pinned, open, onToggle }: PinnedBarProps) {
       </span>
     </button>
   );
-}
+});
 
 interface PinnedPopoverProps {
   pinned: OFMessage[];
-  ownerUserId: number | null;
+  ownerUserId: FanId | null;
   open: boolean;
   onClose: () => void;
   onJumpTo: (messageId: number) => void;
 }
 
-export function PinnedPopover({
+export const PinnedPopover = memo(function PinnedPopover({
   pinned, ownerUserId, open, onClose, onJumpTo,
 }: PinnedPopoverProps) {
   const ref = useRef<HTMLDivElement | null>(null);
@@ -187,7 +188,7 @@ export function PinnedPopover({
       </div>
       <div className="overflow-y-auto flex-1">
         {ordered.map((m) => {
-          const isOutgoing = ownerUserId != null && m.fromUser?.id === ownerUserId;
+          const isOutgoing = sameUserId(m.fromUser?.id, ownerUserId);
           const senderName = isOutgoing
             ? "You"
             : decodeHtmlEntities(m.fromUser?.name || m.fromUser?.username || "fan");
@@ -229,7 +230,7 @@ export function PinnedPopover({
       </div>
     </div>
   );
-}
+});
 
 /**
  * PinnedSidePanel — full-height, in-flow left column for the popout
@@ -240,11 +241,11 @@ export function PinnedPopover({
  */
 interface PinnedSidePanelProps {
   pinned: OFMessage[];
-  ownerUserId: number | null;
+  ownerUserId: FanId | null;
   onJumpTo: (messageId: number) => void;
 }
 
-export function PinnedSidePanel({
+export const PinnedSidePanel = memo(function PinnedSidePanel({
   pinned, ownerUserId, onJumpTo,
 }: PinnedSidePanelProps) {
   const ordered = useMemo(() => {
@@ -278,7 +279,7 @@ export function PinnedSidePanel({
       ) : (
         <div className="overflow-y-auto flex-1">
           {ordered.map((m) => {
-            const isOutgoing = ownerUserId != null && m.fromUser?.id === ownerUserId;
+            const isOutgoing = sameUserId(m.fromUser?.id, ownerUserId);
             const senderName = isOutgoing
               ? "You"
               : decodeHtmlEntities(m.fromUser?.name || m.fromUser?.username || "fan");
@@ -318,7 +319,7 @@ export function PinnedSidePanel({
       )}
     </div>
   );
-}
+});
 
 function stripPreview(html: string, max: number): string {
   const plain = html.replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim();

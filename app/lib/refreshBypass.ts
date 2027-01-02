@@ -1,8 +1,11 @@
+import { boundedSetAdd } from "./boundedMap";
+
+const MAX_PENDING_REFRESH = 200;
 const _pendingRefresh = new Set<string>();
 
 /** Mark a logical cache key so its next hook queryFn passes `{ refresh: true }`. */
 export function markNextRefresh(key: string): void {
-  _pendingRefresh.add(key);
+  boundedSetAdd(_pendingRefresh, key, MAX_PENDING_REFRESH);
 }
 
 /** Consume a one-shot refresh mark (returns true once, then clears). */

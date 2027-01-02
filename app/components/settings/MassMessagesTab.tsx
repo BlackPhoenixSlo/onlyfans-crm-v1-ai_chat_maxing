@@ -17,6 +17,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Lock, Paperclip } from "lucide-react";
 
 import { Button, Card } from "@/components/ui/primitives";
+import { RulesGateNote } from "@/components/automations/RulesGateNote";
 import { useActiveAccounts } from "@/hooks/useAccounts";
 import {
   useCancelMassMessage,
@@ -447,7 +448,9 @@ function AutoUnsendPanel({ accountId, label }: { accountId: string; label: strin
   const saving = createM.isPending || updateM.isPending;
   const err = createM.error || updateM.error;
 
+  const canSave = rulesQ.data !== undefined;
   const save = () => {
+    if (!canSave) return;
     const policy: Record<string, number> = {};
     if (text.on) policy.mass_text_hours = text.h;
     if (img.on) policy.mass_media_hours = img.h;
@@ -490,10 +493,11 @@ function AutoUnsendPanel({ accountId, label }: { accountId: string; label: strin
       <AutoClassRow label="With image / video" v={img} set={setImg} />
       <AutoClassRow label="PPV (priced)" v={price} set={setPrice} />
       <div className="flex items-center gap-2 pt-1 flex-wrap">
-        <Button size="sm" variant="secondary" onClick={save} disabled={saving}>
+        <Button size="sm" variant="secondary" onClick={save} disabled={saving || !canSave}>
           {saving ? "Saving…" : existing ? "Update" : "Save"}
         </Button>
         {err && <span className="text-xs text-err">{err.message}</span>}
+        <RulesGateNote rulesQ={rulesQ} />
         {existing?.last_run && (
           <span className="text-[10px] text-fg-dim">
             last run: {existing.last_run.status}

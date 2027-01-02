@@ -26,7 +26,8 @@ import { useEffect, useMemo, useRef } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 
 import { eventBus, type EventEnvelope } from "@/lib/events";
-import { useScope } from "@/contexts/ScopeContext";
+import { capAccountRows, type ChatsPage } from "@/lib/chatPages";
+import { isInEventBatch, onEventBatchEnd } from "@/lib/eventBatch";
 import { useActiveAccounts } from "@/hooks/useAccounts";
 import { triggerChatHeadCatchUp } from "@/hooks/useChatList";
 import {
@@ -37,6 +38,8 @@ import {
   type RosterDelta,
 } from "@/hooks/useRosterCounts";
 import { scheduledSendsKey } from "@/hooks/useServerScheduledSends";
+import { aiStatusKey } from "@/hooks/useAiStatus";
+import { aiChatterSessionsKey } from "@/hooks/useCatalog";
 import type { OFChatItem, OFMessage } from "@/lib/relay";
 import { isValidFanId, sameUserId, type FanId } from "@/lib/fanId";
 
@@ -76,6 +79,8 @@ export interface ChatTarget {
   msg: ChatMessagePayload;
   fromId: number;
 }
+
+const DEFAULT_PAGE_LIMIT = 25;
 
 /**
  * Pure: resolve which chat an `api2_chat_message` envelope targets, and whether
@@ -117,8 +122,7 @@ export function findFanChatRow(
   accountId: string,
   fanId: FanId,
 ): OFChatItem | null {
-  type Page = { rows: OFChatItem[]; hasMore: boolean };
-  type Infinite = { pages: Page[]; pageParams: unknown[] };
+  type Infinite = { pages: ChatsPage[]; pageParams: unknown[] };
   let best: OFChatItem | null = null;
   let bestAt = -Infinity;
   for (const q of qc.getQueryCache().findAll({ queryKey: ["chats"] })) {
@@ -162,26 +166,6 @@ export function rosterDeltaForEvent(args: {
   return rosterDelta(isOutbound, prior);
 }
 
-/**
- * Drop every cache that renders money for this fan. Prefix-matched, so the
- * trailing key parts (limit / purchased flag) are covered too. Active queries
- * (drawer open — including pinned/popout, which never remount and therefore
- * never hit staleTime on their own) refetch immediately; inactive ones just
- * go stale and refetch on next mount.
- */
-function invalidateFanRevenue(qc: QueryClient, accountId: string, fanId: FanId) {
-  // Local ledger — the chart ("PPV purchases by fan") + Sales row spine.
-  void qc.invalidateQueries({ queryKey: ["fan-ppv-history", accountId, fanId] });
-  // OF gallery enrichment — thumbnails/text for Sales + the Unsold list.
-  void qc.invalidateQueries({ queryKey: ["fan-chat-media", accountId, fanId] });
-  // Live OF profile — lifetime spend / tips / messages stats grid.
-  void qc.invalidateQueries({ queryKey: ["of-user", accountId, fanId] });
-  // Our local fan mirror — lifetime_spend_cents fallback.
-  void qc.invalidateQueries({ queryKey: ["fan", accountId, fanId] });
-  // Per-account payouts walk — "Last purchase" stat (24h staleTime otherwise).
-  void qc.invalidateQueries({ queryKey: ["last-purchases", accountId] });
-}
-
 /** Normalize a message timestamp to a UTC ISO string (…Z).
  *
  *  The relay emits live (`emit_live`) outbound rows — welcome / AI reply / mass
@@ -213,6 +197,8 @@ export function toUtcIso(raw: string | undefined): string {
  *  arrival order). Timestamps are normalized for the compare so a zoned REST row
  *  and a zone-less live row sort consistently. */
 export function insertByCreatedAt(list: OFMessage[], row: OFMessage): OFMessage[] {
+  const incomingKey = String(row.id);
+  if (list.some((m) => String(m.id) === incomingKey)) return list;
   const t = Date.parse(toUtcIso(row.createdAt));
   if (Number.isNaN(t)) return [...list, row];
   let i = list.length;
@@ -255,278 +241,367 @@ export function useInboxRealtime({ roster = true }: { roster?: boolean } = {}) {
   const patchLocalRef = useRef(patchLocal);
   patchLocalRef.current = patchLocal;
 
-  let eventScope: string | null = null;
-  try {
-    eventScope = useScope().eventScope;
-  } catch {
-    eventScope = null;
-  }
-  const prevEventScopeRef = useRef<string | null>(eventScope);
-  const scopeSwitchRef = useRef(false);
-  if (prevEventScopeRef.current !== null && eventScope !== null && prevEventScopeRef.current !== eventScope) {
-    scopeSwitchRef.current = true;
-  }
-  prevEventScopeRef.current = eventScope;
-
   useEffect(() => {
-    const offMsg = eventBus.on("api2_chat_message", (env: EventEnvelope) => {
-      const target = resolveChatTarget(env as unknown as ChatMessageEvent);
-      if (!target) return;
-      const { accountId, fanId, isOutbound, msg, fromId } = target;
-      const fromUser = msg.fromUser!;
+    // A burst of messages refetches a fan's AI status once, ~1s after the first.
+    const AI_STATUS_COALESCE_MS = 1_000;
+    const aiStatusTimers = new Map<string, ReturnType<typeof setTimeout>>();
+    const invalidateAiStatusSoon = (accountId: string, fanId: FanId) => {
+      const k = `${accountId}:${fanId}`;
+      if (aiStatusTimers.has(k)) return;
+      aiStatusTimers.set(k, setTimeout(() => {
+        aiStatusTimers.delete(k);
+        void qc.invalidateQueries({ queryKey: aiStatusKey(accountId, fanId) });
+      }, AI_STATUS_COALESCE_MS));
+    };
 
-      // Drop events for models not on this principal's account. Without
-      // this, webhooks for other owners' models would prepend to the list.
-      // Guard against the cold-start window where accounts haven't loaded
-      // yet (empty set) by letting events through until we know the roster.
+    type Infinite = { pages: ChatsPage[]; pageParams: unknown[] };
+
+    let pendingMsgs: EventEnvelope[] = [];
+    let pendingTxs: EventEnvelope[] = [];
+
+    const flushBatch = () => {
+      if (pendingMsgs.length === 0 && pendingTxs.length === 0) return;
+      const msgBatch = pendingMsgs;
+      const txBatch = pendingTxs;
+      pendingMsgs = [];
+      pendingTxs = [];
+
       const allowed = allowedRef.current;
-      if (allowed.size > 0 && !allowed.has(accountId)) return;
+      // Track the freshest effective row per (accountId, fanId) across this batch
+      // so consecutive messages to the same fan in one frame dedupe roster deltas
+      // and accumulate unread bumps accurately.
+      const effectiveRow = new Map<string, OFChatItem | null>();
+      const rosterDeltas = new Map<string, RosterDelta[]>();
+      const coldRosterAccounts = new Set<string>();
+      const msgsByChat = new Map<string, { accountId: string; fanId: FanId; items: OFMessage[] }>();
+      // Ordered list of non-stale chat-list updates (last occurrence wins per key,
+      // ordered by latest arrival so the newest sits at index 0 of page 0).
+      interface ChatRowPatch {
+        key: string;
+        accountId: string;
+        fanId: FanId;
+        isOutbound: boolean;
+        fromName: string;
+        unreadInc: number;
+        lastMessage: OFChatItem["lastMessage"];
+      }
+      const chatPatches = new Map<string, ChatRowPatch>();
+      const scheduledInv = new Map<string, { accountId: string; fanId: FanId }>();
+      const revenueFans = new Map<string, { accountId: string; fanId: FanId }>();
+      const revenueAccounts = new Set<string>();
 
-      // Prior conversation state, read NOW before any patch below mutates it. It
-      // drives BOTH the optimistic roster delta and the staleness guard: an event
-      // older than the fan's cached last message is a replay/reorder and must not
-      // move the badge OR reorder/bump the chat-list row (that would show a stale
-      // preview, inflate unread, and poison the very row we read as `prior` next
-      // time). Mirrors the message-thread insertByCreatedAt guard.
-      const owned = allowedRef.current.has(accountId);
-      const priorRow = owned ? findFanChatRow(qc, accountId, fanId) : null;
-      const eventAt = toUtcIso(msg.createdAt);
-      const evtMs = Date.parse(eventAt);
-      const priorMs = priorRow?.lastMessage?.createdAt
-        ? Date.parse(priorRow.lastMessage.createdAt)
-        : NaN;
-      const isStale =
-        Number.isFinite(evtMs) && Number.isFinite(priorMs) && evtMs < priorMs;
+      for (const env of msgBatch) {
+        try {
+          const target = resolveChatTarget(env as unknown as ChatMessageEvent);
+          if (!target) continue;
+          const { accountId, fanId, isOutbound, msg, fromId } = target;
+          const fromUser = msg.fromUser!;
 
-      // Roster badge counts (per-model unread / owe-reply) move on every inbound
-      // (adds unread) and outbound (clears the owe-reply we answered). We already
-      // have the message AND the fan's PRIOR row, so derive the delta LOCALLY and
-      // patch the badge instantly — no extra OF round-trip.
-      //   • Manual outbound sends already decremented at send-time in
-      //     useSendMessage; by the time their echo lands here the row is flipped,
-      //     so the delta is a no-op. This branch moves AUTOMATION outbound
-      //     (welcome / AI / mass / funnel — they never touched useSendMessage).
-      //   • Cold (fan not in the loaded list) → can't derive a delta, so fall back
-      //     to ONE authoritative re-read (cooldown-guarded) — for outbound too,
-      //     since an off-screen owe-reply fan we just answered still needs clearing.
-      // Gate strictly on the owned set: during cold start `allowedRef` is empty and
-      // the guard above lets events through for LIST patching, but a roster patch
-      // for a foreign/unknown account is wasted and could hit the pre-auth cache.
-      // (rosterDeltaForEvent re-checks staleness itself, so no `isStale` guard here.)
-      if (rosterRef.current && owned) {
-        if (!priorRow) {
-          void refreshOneRef.current(accountId);
-        } else {
-          const delta = rosterDeltaForEvent({ isOutbound, existing: priorRow, eventCreatedAt: eventAt });
-          if (delta && (delta.dUnread !== 0 || delta.dOwe !== 0)) {
-            patchLocalRef.current(accountId, (cur) => applyRosterDelta(cur, delta));
+          if (allowed.size > 0 && !allowed.has(accountId)) continue;
+
+          const chatKey = `${accountId}:${String(fanId)}`;
+          const owned = allowed.has(accountId);
+          let priorRow: OFChatItem | null;
+          if (effectiveRow.has(chatKey)) {
+            priorRow = effectiveRow.get(chatKey)!;
+          } else {
+            priorRow = owned ? findFanChatRow(qc, accountId, fanId) : null;
+            effectiveRow.set(chatKey, priorRow);
           }
-        }
-      }
 
-      // A scheduled send firing arrives as an outbound message. Drop its ghost
-      // bubble the instant the real one lands (instead of waiting for the poll).
-      if (isOutbound) {
-        void qc.invalidateQueries({ queryKey: scheduledSendsKey(accountId, fanId) });
-      }
-      void qc.invalidateQueries({ queryKey: ["ai-status", accountId, fanId] });
+          const eventAt = toUtcIso(msg.createdAt);
+          const evtMs = Date.parse(eventAt);
+          const priorMs = priorRow?.lastMessage?.createdAt
+            ? Date.parse(priorRow.lastMessage.createdAt)
+            : NaN;
+          const isSameLastMsg =
+            priorRow?.lastMessage?.id != null &&
+            String(priorRow.lastMessage.id) === String(msg.id);
+          const isStale =
+            isSameLastMsg ||
+            (Number.isFinite(evtMs) && Number.isFinite(priorMs) && evtMs < priorMs);
 
-      const candidate: OFMessage = {
-        id: msg.id,
-        text: msg.text ?? "",
-        fromUser: { id: fromId, name: fromUser.name ?? fromUser.username ?? "" },
-        createdAt: eventAt,
-        media: msg.media ?? [],
-        mediaCount: msg.mediaCount ?? 0,
-        price: msg.price ?? 0,
-      };
+          if (rosterRef.current && owned && !isSameLastMsg) {
+            if (!priorRow) {
+              coldRosterAccounts.add(accountId);
+            } else {
+              const delta = rosterDeltaForEvent({ isOutbound, existing: priorRow, eventCreatedAt: eventAt });
+              if (delta && (delta.dUnread !== 0 || delta.dOwe !== 0)) {
+                let list = rosterDeltas.get(accountId);
+                if (!list) {
+                  list = [];
+                  rosterDeltas.set(accountId, list);
+                }
+                list.push(delta);
+              }
+            }
+          }
 
-      // A tip rides on a normal inbound message (isTip + price>0) — refresh
-      // the revenue surfaces right away. The ledger ingest reconciles exact
-      // amounts a few minutes later via `transaction_recorded`.
-      if (!isOutbound && msg.isTip && (msg.price ?? 0) > 0) {
-        invalidateFanRevenue(qc, accountId, fanId);
-      }
+          if (isOutbound) {
+            scheduledInv.set(chatKey, { accountId, fanId });
+          }
+          invalidateAiStatusSoon(accountId, fanId);
 
-      // Insert into the messages cache in created_at order (de-dup by id).
-      // Blind-appending pinned live funnel/mass bubbles to the bottom when they
-      // landed after newer rows were already cached; insertByCreatedAt drops
-      // each row where its timestamp belongs.
-      qc.setQueryData<OFMessage[]>(["messages", accountId, fanId], (prev = []) => {
-        const incoming = String(candidate.id);
-        if (prev.some((m) => String(m.id) === incoming)) return prev;
-        return insertByCreatedAt(prev, candidate);
-      });
+          const candidate: OFMessage = {
+            ...(msg as Partial<OFMessage>),
+            id: msg.id,
+            text: msg.text ?? "",
+            fromUser: { id: fromId, name: fromUser.name ?? fromUser.username ?? "" },
+            createdAt: eventAt,
+            media: msg.media ?? [],
+            mediaCount: msg.mediaCount ?? 0,
+            price: msg.price ?? 0,
+          };
 
-      // Move the matching row to the top of page 0 — matches legacy /ui
-      // behavior (incoming message bubbles to the top, unread badge bumps).
-      // The InfiniteData cache is shaped { pages: [{ rows, hasMore }], pageParams }.
-      // Strategy: pluck the row from whatever page it's on, update it,
-      // prepend to page 0. useChatList's flatten step dedupes by
-      // (accountId, fanId) so any stale copy on a later page is ignored.
-      // `findAll({ queryKey: ["chats"] })` prefix-matches EVERY chats cache,
-      // but the full key is
-      //   ["chats", scope.kind, accountKey, filter, listId, query, limit].
-      // We must not inject a brand-new row into a filtered / folder / search
-      // view this fan may not belong to (pinned/priority/<folder>/<search>):
-      // the flatten step only de-dupes, it never re-applies the filter, so a
-      // bogus row would stay until that view's next refetch. So only patch a
-      // cache that ALREADY contains this fan's row (bump-to-top, always valid),
-      // and only synthesize a NEW row in the unfiltered key
-      // (filter==null && listId==null && query==null).
-      type Page = { rows: OFChatItem[]; hasMore: boolean };
-      type Infinite = { pages: Page[]; pageParams: unknown[] };
-      // Out-of-order replay: the message-thread insert above already slotted it by
-      // timestamp; do NOT reorder/bump the chat-list row — that would surface a
-      // stale preview, inflate unread, and corrupt the prior we read next event.
-      if (isStale) return;
-      qc.getQueryCache().findAll({ queryKey: ["chats"] }).forEach((q) => {
-        const data = q.state.data as Infinite | undefined;
-        if (!data?.pages?.length) return;
+          if (!isOutbound && msg.isTip && (msg.price ?? 0) > 0) {
+            revenueFans.set(chatKey, { accountId, fanId });
+            revenueAccounts.add(accountId);
+          }
 
-        const filterKey = q.queryKey[3] ?? null;
-        const listIdKey = q.queryKey[4] ?? null;
-        const queryKeyText = q.queryKey[5] ?? null;
-        const isUnfiltered =
-          filterKey === null && listIdKey === null && queryKeyText === null;
+          let bucket = msgsByChat.get(chatKey);
+          if (!bucket) {
+            bucket = { accountId, fanId, items: [] };
+            msgsByChat.set(chatKey, bucket);
+          }
+          bucket.items.push(candidate);
 
-        // Does this cache's SCOPE actually include the event's account? The key
-        // is ["chats", kind, accountKey, …]; accountKey is the single id in a
-        // model scope, or the sorted comma-joined included ids in an all scope.
-        // An inbound DM for one of the principal's models (model A) must NOT be
-        // synthesized into ANOTHER of its models' single-account list (model B) —
-        // that's the cross-model leak where the same fan shows up under a model
-        // it doesn't belong to, double-counting unread until the next refetch.
-        const scopeKind = q.queryKey[1];
-        const accountKey = String(q.queryKey[2] ?? "");
-        const accountInScope =
-          scopeKind === "model"
-            ? accountKey === accountId
-            : accountKey.split(",").includes(accountId);
+          if (isStale) continue;
 
-        let existing: OFChatItem | null = null;
-        const stripped: Page[] = data.pages.map((p) => ({
-          ...p,
-          rows: p.rows.filter((c) => {
-            if ((c.__accountId ?? "") !== accountId) return true;
-            if (!sameUserId(c.withUser.id, fanId)) return true;
-            existing = c;
-            return false;
-          }),
-        }));
-
-        // Only SYNTHESIZE a brand-new row into a cache that can validly hold it.
-        // Skip when the fan isn't already present AND either:
-        //   • it's a filtered/folder/search view (we can't know the fan matches
-        //     the filter), or
-        //   • the event's account isn't in this cache's scope (a DIFFERENT
-        //     model's list — the cross-model leak).
-        // Bumping an EXISTING row is always fine: it's already correctly scoped,
-        // so this guard only gates the new-row path.
-        if (!existing && (!isUnfiltered || !accountInScope)) return;
-
-        const base: OFChatItem = existing ?? ({
-          __accountId: accountId,
-          // Outbound to a fan not yet in the list: fromUser is US, so we don't
-          // know the fan's name — leave it blank; the 90s head-page poll fills
-          // it in (we prepend to page 0, which is the page that poll re-reads).
-          withUser: {
-            id: fanId,
-            name: isOutbound ? "" : (fromUser.name ?? fromUser.username ?? ""),
-          },
-        } as OFChatItem);
-        const updatedRow: OFChatItem = {
-          ...base,
-          // We sent it → don't raise the unread badge; only inbound bumps it.
-          hasUnread: isOutbound ? (base.hasUnread ?? false) : true,
-          unreadMessagesCount: isOutbound
-            ? (base.unreadMessagesCount ?? 0)
-            : (base.unreadMessagesCount ?? 0) + 1,
-          lastMessage: {
+          const prevPatch = chatPatches.get(chatKey);
+          const lastMessage: OFChatItem["lastMessage"] = {
             id: candidate.id as number,
             text: candidate.text,
             createdAt: candidate.createdAt,
             mediaCount: candidate.mediaCount ?? 0,
             fromUser: candidate.fromUser,
+          };
+          const nextPatch: ChatRowPatch = {
+            key: chatKey,
+            accountId,
+            fanId,
+            isOutbound,
+            fromName: isOutbound ? (prevPatch?.fromName ?? "") : (fromUser.name ?? fromUser.username ?? ""),
+            unreadInc: (prevPatch?.unreadInc ?? 0) + (isOutbound ? 0 : 1),
+            lastMessage,
+          };
+          // Re-insert so Map iteration order reflects latest arrival order.
+          chatPatches.delete(chatKey);
+          chatPatches.set(chatKey, nextPatch);
+
+          if (owned) {
+            const cur =
+              priorRow ??
+              ({
+                __accountId: accountId,
+                withUser: { id: fanId, name: nextPatch.fromName },
+              } as OFChatItem);
+            effectiveRow.set(chatKey, {
+              ...cur,
+              hasUnread: isOutbound ? (cur.hasUnread ?? false) : true,
+              unreadMessagesCount: isOutbound
+                ? (cur.unreadMessagesCount ?? 0)
+                : (cur.unreadMessagesCount ?? 0) + 1,
+              lastMessage,
+            });
+          }
+        } catch (err) {
+          console.error("[useInboxRealtime] message batch item error", err);
+        }
+      }
+
+      // 1. Apply roster updates (once per account, clamping sequentially per delta)
+      for (const aid of coldRosterAccounts) {
+        void refreshOneRef.current(aid);
+      }
+      for (const [aid, deltas] of rosterDeltas) {
+        patchLocalRef.current(aid, (cur) => deltas.reduce(applyRosterDelta, cur));
+      }
+
+      // 2. Apply per-chat message inserts (once per affected chat).
+      // Only patch threads that are already cached or actively mounted (#183).
+      for (const { accountId, fanId, items } of msgsByChat.values()) {
+        const msgKey = ["messages", accountId, fanId] as const;
+        const existingMsgQuery = qc.getQueryCache().find({ queryKey: msgKey, exact: true });
+        if (
+          !existingMsgQuery ||
+          (existingMsgQuery.state.data === undefined && existingMsgQuery.getObserversCount() === 0)
+        ) {
+          continue;
+        }
+        const existingRows = existingMsgQuery.state.data as OFMessage[] | undefined;
+        const hasNew = items.some(
+          (candidate) => !existingRows?.some((m) => String(m.id) === String(candidate.id)),
+        );
+        if (!hasNew) continue;
+        qc.setQueryData<OFMessage[]>(
+          msgKey,
+          (prev = []) => {
+            let next = prev;
+            for (const candidate of items) {
+              const incoming = String(candidate.id);
+              if (next.some((m) => String(m.id) === incoming)) continue;
+              next = insertByCreatedAt(next, candidate);
+            }
+            return next;
           },
-        };
+          { updatedAt: existingMsgQuery.state.dataUpdatedAt },
+        );
+      }
 
-        const [first, ...rest] = stripped;
-        const newPages: Page[] = [
-          { ...first, rows: [updatedRow, ...first.rows] },
-          ...rest,
-        ];
-        qc.setQueryData(q.queryKey, { ...data, pages: newPages });
-      });
-    });
+      // 3. Patch every ["chats"] cache ONCE per frame for all non-stale updates
+      if (chatPatches.size > 0) {
+        const orderedPatches = Array.from(chatPatches.values());
+        qc.getQueryCache().findAll({ queryKey: ["chats"] }).forEach((q) => {
+          const data = q.state.data as Infinite | undefined;
+          if (!data?.pages?.length) return;
 
-    // A revenue row landed in the local transactions ledger (PPV unlock seen
-    // by the payouts ingest, tip promote, status flip). Emitted post-commit
-    // server-side, so refetching here always reads the new row.
-    const offTx = eventBus.on("transaction_recorded", (env: EventEnvelope) => {
-      const accountId = env.__account_id ?? null;
-      const tx = env.transaction_recorded as { fan_id?: FanId } | undefined;
-      const fanId = tx?.fan_id ?? null;
-      if (!accountId || !isValidFanId(fanId)) return;
-      const allowed = allowedRef.current;
-      if (allowed.size > 0 && !allowed.has(accountId)) return;
-      invalidateFanRevenue(qc, accountId, fanId);
-      // A ppv_message ledger row means a PPV just unlocked. Force the thread's
-      // head page to refetch so OF's now-true `isOpened` lands on the bubble
-      // (our is_paid stamp already flips it via the DB seed, but an already-
-      // open thread renders off the OF `["messages"]` cache, not the seed).
-      void qc.invalidateQueries({ queryKey: ["messages", accountId, fanId] });
-      void qc.invalidateQueries({ queryKey: ["ai-status", accountId, fanId] });
-      void qc.invalidateQueries({ queryKey: ["ai-chatter", "sessions", accountId] });
-    });
+          const filterKey = q.queryKey[3] ?? null;
+          const listIdKey = q.queryKey[4] ?? null;
+          const queryKeyText = q.queryKey[5] ?? null;
+          const isUnfiltered =
+            filterKey === null && listIdKey === null && queryKeyText === null;
+          const scopeKind = q.queryKey[1];
+          const accountKey = String(q.queryKey[2] ?? "");
+          const accountSet = scopeKind === "model" ? null : new Set(accountKey.split(","));
+          const accountInScope = (aid: string) =>
+            scopeKind === "model" ? accountKey === aid : accountSet!.has(aid);
 
-    // Catch up active chat/inbox caches after a real SSE drop -> reconnect so
-    // any messages or status changes missed during the outage land immediately.
-    // Jittered (0-5s) and rate-limited (at most once per 30s) to avoid thundering
-    // herds across open tabs; uses page-0-only head catch-up for ["chats"] and
-    // skips reconnects caused by setScope().
-    const CATCHUP_JITTER_MS = 5_000;
-    const CATCHUP_COOLDOWN_MS = 30_000;
-    let sawConnected = false;
-    let needsCatchUp = false;
-    let lastCatchUpAt = -Infinity;
-    let catchUpTimer: ReturnType<typeof setTimeout> | null = null;
-    const clearCatchUpTimer = () => {
-      if (catchUpTimer != null) {
-        clearTimeout(catchUpTimer);
-        catchUpTimer = null;
+          const existingByKey = new Map<string, OFChatItem>();
+          for (const p of data.pages) {
+            for (const c of p.rows) {
+              const k = `${c.__accountId ?? ""}:${String(c.withUser.id)}`;
+              if (chatPatches.has(k) && !existingByKey.has(k)) {
+                existingByKey.set(k, c);
+              }
+            }
+          }
+
+          const applicable: ChatRowPatch[] = [];
+          const removeKeys = new Set<string>();
+          for (const patch of orderedPatches) {
+            const existing = existingByKey.get(patch.key);
+            if (!existing && (!isUnfiltered || !accountInScope(patch.accountId))) continue;
+            applicable.push(patch);
+            if (existing) removeKeys.add(patch.key);
+          }
+          if (applicable.length === 0) return;
+
+          const stripped: ChatsPage[] = removeKeys.size === 0
+            ? data.pages
+            : data.pages.map((p) => ({
+                ...p,
+                rows: p.rows.filter((c) => !removeKeys.has(`${c.__accountId ?? ""}:${String(c.withUser.id)}`)),
+              }));
+
+          // Prepend in reverse arrival order so the latest patch lands at index 0.
+          const prepended: OFChatItem[] = [];
+          for (let i = applicable.length - 1; i >= 0; i--) {
+            const patch = applicable[i];
+            const existing = existingByKey.get(patch.key);
+            const base: OFChatItem = existing ?? ({
+              __accountId: patch.accountId,
+              withUser: { id: patch.fanId, name: patch.fromName },
+            } as OFChatItem);
+            prepended.push({
+              ...base,
+              hasUnread: patch.unreadInc > 0 ? true : (base.hasUnread ?? false),
+              unreadMessagesCount: (base.unreadMessagesCount ?? 0) + patch.unreadInc,
+              lastMessage: patch.lastMessage,
+            });
+          }
+
+          const [first, ...rest] = stripped;
+          const limitVal = Number(q.queryKey[6]);
+          const pageLimit = Number.isFinite(limitVal) && limitVal > 0 ? limitVal : DEFAULT_PAGE_LIMIT;
+          let newPages: ChatsPage[] = [{ ...first, rows: [...prepended, ...first.rows] }, ...rest];
+          const touchedAccounts = new Set(applicable.map((p) => p.accountId));
+          for (const aid of touchedAccounts) {
+            newPages = capAccountRows(newPages, aid, pageLimit);
+          }
+          qc.setQueryData(q.queryKey, { ...data, pages: newPages });
+        });
+      }
+
+      // 4. Deduplicated invalidations for scheduled sends + tip revenue
+      for (const { accountId, fanId } of scheduledInv.values()) {
+        void qc.invalidateQueries({ queryKey: scheduledSendsKey(accountId, fanId) });
+      }
+
+      // 5. Process transaction_recorded batch (deduplicated per fan & per account)
+      const txFans = new Map<string, { accountId: string; fanId: FanId }>();
+      const txAccounts = new Set<string>();
+      for (const env of txBatch) {
+        const accountId = env.__account_id ?? null;
+        const tx = env.transaction_recorded as { fan_id?: FanId } | undefined;
+        const fanId = tx?.fan_id ?? null;
+        if (!accountId || !isValidFanId(fanId)) continue;
+        if (allowed.size > 0 && !allowed.has(accountId)) continue;
+        const k = `${accountId}:${String(fanId)}`;
+        txFans.set(k, { accountId, fanId });
+        revenueFans.set(k, { accountId, fanId });
+        revenueAccounts.add(accountId);
+        txAccounts.add(accountId);
+      }
+
+      for (const { accountId, fanId } of revenueFans.values()) {
+        void qc.invalidateQueries({ queryKey: ["fan-ppv-history", accountId, fanId] });
+        void qc.invalidateQueries({ queryKey: ["fan-chat-media", accountId, fanId] });
+        void qc.invalidateQueries({ queryKey: ["of-user", accountId, fanId] });
+        void qc.invalidateQueries({ queryKey: ["fan", accountId, fanId] });
+      }
+      for (const accountId of revenueAccounts) {
+        void qc.invalidateQueries({ queryKey: ["last-purchases", accountId] });
+        void qc.invalidateQueries({ queryKey: ["fan-spend", accountId] });
+      }
+      for (const { accountId, fanId } of txFans.values()) {
+        void qc.invalidateQueries({ queryKey: ["messages", accountId, fanId] });
+        void qc.invalidateQueries({ queryKey: aiStatusKey(accountId, fanId) });
+      }
+      for (const accountId of txAccounts) {
+        void qc.invalidateQueries({ queryKey: aiChatterSessionsKey(accountId) });
       }
     };
-    const offState =
-      typeof eventBus.onStateChange === "function"
-        ? eventBus.onStateChange((connected) => {
-            if (connected) {
-              scopeSwitchRef.current = false;
-              if (needsCatchUp && catchUpTimer == null) {
-                const cooldownWait = Math.max(0, CATCHUP_COOLDOWN_MS - (Date.now() - lastCatchUpAt));
-                const delay = cooldownWait + Math.floor(Math.random() * CATCHUP_JITTER_MS);
-                catchUpTimer = setTimeout(() => {
-                  catchUpTimer = null;
-                  needsCatchUp =
-                    typeof eventBus.isConnected === "function" ? !eventBus.isConnected() : false;
-                  lastCatchUpAt = Date.now();
-                  triggerChatHeadCatchUp();
-                  void qc.invalidateQueries({ queryKey: ["messages"], refetchType: "active" });
-                  void qc.invalidateQueries({ queryKey: ["roster-counts"], refetchType: "active" });
-                  void qc.invalidateQueries({ queryKey: ["scheduled-sends"], refetchType: "active" });
-                  void qc.invalidateQueries({ queryKey: ["ai-status"], refetchType: "active" });
-                  void qc.invalidateQueries({ queryKey: ["ai-chatter", "sessions"], refetchType: "active" });
-                }, delay);
-              }
-              sawConnected = true;
-            } else if (scopeSwitchRef.current) {
-              // Intentional teardown from setScope() — not a transport drop.
-              clearCatchUpTimer();
-            } else if (sawConnected) {
-              needsCatchUp = true;
-            }
-          })
-        : () => {};
+
+    const offBatchEnd = onEventBatchEnd(flushBatch);
+
+    const offMsg = eventBus.on("api2_chat_message", (env: EventEnvelope) => {
+      pendingMsgs.push(env);
+      if (!isInEventBatch()) flushBatch();
+    });
+
+    const offTx = eventBus.on("transaction_recorded", (env: EventEnvelope) => {
+      pendingTxs.push(env);
+      if (!isInEventBatch()) flushBatch();
+    });
+
+    // Catch up active caches when the bus resumes after an unintended outage,
+    // so anything missed while it was down lands now. Jittered (0-5s) and at
+    // most once per 30s to avoid thundering herds across tabs; a resume during
+    // a pending catch-up is covered by that catch-up (it runs later).
+    const CATCHUP_JITTER_MS = 5_000;
+    const CATCHUP_COOLDOWN_MS = 30_000;
+    let lastCatchUpAt = -Infinity;
+    let catchUpTimer: ReturnType<typeof setTimeout> | null = null;
+    const offResume = eventBus.onResumeAfterDrop(() => {
+      if (catchUpTimer != null) return;
+      const cooldownWait = Math.max(0, CATCHUP_COOLDOWN_MS - (Date.now() - lastCatchUpAt));
+      catchUpTimer = setTimeout(() => {
+        catchUpTimer = null;
+        lastCatchUpAt = Date.now();
+        triggerChatHeadCatchUp();
+        for (const queryKey of [
+          ["messages"], ["roster-counts"], ["scheduled-sends"], ["ai-status"],
+          ["ai-chatter", "sessions"], ["fan-ppv-history"], ["fan"],
+          ["fan-chat-media"], ["last-purchases"], ["fan-spend"], ["notif-list"],
+          // Only enabled observers refetch (open drawers via useOFUser, group
+          // panes); chat rows / headers observe with enabled:false and no
+          // queryFn, so they cost nothing and can't hijack the refetch.
+          ["of-user"],
+        ]) {
+          void qc.invalidateQueries({ queryKey, refetchType: "active" });
+        }
+      }, cooldownWait + Math.floor(Math.random() * CATCHUP_JITTER_MS));
+    });
 
     // Note: we used to invalidate ["chats"] on every "chat_messages" event,
     // but with useInfiniteQuery that refetches *every* loaded page — after a
@@ -537,6 +612,15 @@ export function useInboxRealtime({ roster = true }: { roster?: boolean } = {}) {
     // that slipped through near the top. Deep rows keep moving on this handler
     // alone, which is exactly why the poll no longer needs to re-walk them.
 
-    return () => { offMsg(); offTx(); offState(); clearCatchUpTimer(); };
+    return () => {
+      offBatchEnd();
+      offMsg();
+      offTx();
+      offResume();
+      pendingMsgs = [];
+      pendingTxs = [];
+      aiStatusTimers.forEach(clearTimeout);
+      if (catchUpTimer != null) clearTimeout(catchUpTimer);
+    };
   }, [qc]);
 }

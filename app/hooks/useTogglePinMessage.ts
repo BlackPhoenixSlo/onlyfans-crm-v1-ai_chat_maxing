@@ -13,20 +13,21 @@
  * sender direction here.
  */
 
-import { useCallback } from "react";
+import { useCallback, useMemo } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
 import { relay, type OFMessage } from "@/lib/relay";
 import { type FanId } from "@/lib/fanId";
+import { identityGuard } from "@/lib/rqPersistSync";
 
 export function useTogglePinMessage(accountId: string | null, fanId: FanId | null) {
   const qc = useQueryClient();
-  const queryKey = ["messages", accountId, fanId] as const;
+  const queryKey = useMemo(() => ["messages", accountId, fanId] as const, [accountId, fanId]);
 
   const patchLocal = useCallback(
     (messageId: string, isPinned: boolean) => {
-      qc.setQueryData<OFMessage[]>(queryKey, (prev = []) =>
-        prev.map((m) => (String(m.id) === messageId ? { ...m, isPinned } : m)),
+      qc.setQueryData<OFMessage[]>(queryKey, (prev) =>
+        prev?.map((m) => (String(m.id) === messageId ? { ...m, isPinned } : m)),
       );
     },
     [qc, queryKey],
@@ -40,6 +41,7 @@ export function useTogglePinMessage(accountId: string | null, fanId: FanId | nul
       const id = String(msg.id ?? "");
       if (!/^\d+$/.test(id) || /^0+$/.test(id)) return;
       const next = !msg.isPinned;
+      const sameLogin = identityGuard();
       patchLocal(id, next);
       try {
         if (next) {
@@ -62,11 +64,11 @@ export function useTogglePinMessage(accountId: string | null, fanId: FanId | nul
         qc.invalidateQueries({ queryKey: ["chat-pinned", accountId, String(fanId)] });
       } catch (err) {
         console.warn("[pin] failed — reverting", err);
-        patchLocal(id, !next);
+        if (sameLogin()) patchLocal(id, !next);
       }
     },
     [accountId, fanId, patchLocal, qc],
   );
 
-  return { toggle };
+  return useMemo(() => ({ toggle }), [toggle]);
 }

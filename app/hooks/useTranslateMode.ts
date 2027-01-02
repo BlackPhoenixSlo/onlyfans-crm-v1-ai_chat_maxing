@@ -12,6 +12,8 @@
 
 import { useEffect, useState } from "react";
 
+import { onStorageReset } from "@/lib/cachedStorage";
+
 const STORAGE_KEY = "chatterly:translate-en";
 const EVENT = "chatterly-translate-mode-change";
 
@@ -20,6 +22,13 @@ const EVENT = "chatterly-translate-mode-change";
 // via this variable, so the button can never show ON while the thread stays
 // untranslated. null = not read yet this page load.
 let current: boolean | null = null;
+
+onStorageReset(() => {
+  current = null;
+  if (typeof window !== "undefined") {
+    try { window.dispatchEvent(new Event(EVENT)); } catch { /* ignore */ }
+  }
+});
 
 export function readTranslateMode(): boolean {
   if (current !== null) return current;

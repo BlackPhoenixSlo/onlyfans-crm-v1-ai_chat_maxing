@@ -104,4 +104,29 @@ describe("useAccountAvatar + useAccountProfile cache sharing", () => {
     });
     expect(getMock).toHaveBeenCalledTimes(2);
   });
+
+  it("observers mounted together share one fetch (+1 retry); a later mount after the failure retries so a cold owner id recovers", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retryDelay: 0 } } });
+    getMock.mockReset();
+    getMock.mockRejectedValue(new Error("transient 502"));
+    const { rerender, getByText } = render(
+      <QueryClientProvider client={qc}>
+        <Probe accountId="100001" />
+        <AvatarOnly accountId="100001" />
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(qc.getQueryState(["of-me", "100001"])?.status).toBe("error"));
+    expect(getMock).toHaveBeenCalledTimes(2);
+
+    getMock.mockResolvedValue({ id: 100001, name: "Creator Alpha", avatar: "https://cdn.example/later.jpg" });
+    rerender(
+      <QueryClientProvider client={qc}>
+        <Probe accountId="100001" />
+        <AvatarOnly accountId="100001" />
+        <AvatarOnly accountId="100001" />
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(getByText("Creator Alpha")).toBeTruthy());
+    expect(getMock).toHaveBeenCalledTimes(3);
+  });
 });

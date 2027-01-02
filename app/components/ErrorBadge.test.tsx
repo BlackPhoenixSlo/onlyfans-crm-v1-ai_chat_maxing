@@ -1,8 +1,26 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { render, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
-const getMock = vi.fn().mockResolvedValue({ count: 2, since_hours: 24, list: [] });
+const getMock = vi.fn().mockImplementation((url: string) =>
+  Promise.resolve({
+    count: 2,
+    since_hours: 24,
+    list: url.includes("include_details=false")
+      ? []
+      : [
+          {
+            id: 1,
+            occurred_at: new Date().toISOString(),
+            source: "browser",
+            kind: "error",
+            message: "Boom",
+            stack: "Error: Boom\n at foo",
+            url: "/inbox",
+          },
+        ],
+  }),
+);
 
 vi.mock("@/lib/relay", () => ({
   relay: {
@@ -47,7 +65,7 @@ describe("ErrorBadge viewport gating", () => {
     expect(getMock).not.toHaveBeenCalled();
   });
 
-  it("polls /admin/errors on desktop viewports >= 1024px", async () => {
+  it("polls lightweight count-only /admin/errors while closed on desktop and loads details on open", async () => {
     mockViewport(true);
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
@@ -56,7 +74,16 @@ describe("ErrorBadge viewport gating", () => {
       </QueryClientProvider>,
     );
     await waitFor(() => {
+      expect(getMock).toHaveBeenCalledWith(
+        "/admin/errors?since_hours=24&limit=50&include_details=false",
+      );
+    });
+    expect(getMock).not.toHaveBeenCalledWith("/admin/errors?since_hours=24&limit=50");
+
+    fireEvent.click(await screen.findByRole("button", { name: "Recent errors" }));
+    await waitFor(() => {
       expect(getMock).toHaveBeenCalledWith("/admin/errors?since_hours=24&limit=50");
     });
+    expect(await screen.findByText("Boom")).toBeTruthy();
   });
 });

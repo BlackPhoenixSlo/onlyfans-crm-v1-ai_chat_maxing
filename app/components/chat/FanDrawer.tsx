@@ -16,7 +16,7 @@
  * The mutation patches the cache directly so the panel feels instant.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { useFan } from "@/hooks/useFan";
@@ -29,6 +29,7 @@ import { stripOFHtml } from "@/lib/ofHtml";
 import { relay, type FanRecord, type OFChatItem, type VaultMedia } from "@/lib/relay";
 import { markNextRefresh } from "@/lib/refreshBypass";
 import { proxyImage, proxyScrubFrame } from "@/lib/mediaUrl";
+import { resolveShareToken } from "@/lib/shareToken";
 import { type FanId } from "@/lib/fanId";
 import { cn, fmtRelTime, interpretSubStatus } from "@/lib/utils";
 import { PersonaClaims } from "./PersonaClaims";
@@ -114,9 +115,9 @@ function MassExcludeToggle({
   );
 }
 
-export function FanDrawer({
+export const FanDrawer = memo(function FanDrawer({
   open, onClose, accountId, fanId, chat,
-  pinned = false, alwaysOn = false, overlayHideOnDesktopWhenPinned = false,
+  pinned = false, alwaysOn = false,
   onComposeWith,
 }: {
   open: boolean;
@@ -132,10 +133,6 @@ export function FanDrawer({
    *  entirely. The popout window uses this so the fan info is always
    *  visible — closing it would defeat the point of the popout. */
   alwaysOn?: boolean;
-  /** Overlay-branch only: when true, hide the entire overlay on
-   *  `md+` screens. Used in tandem with a pinned sibling — desktop
-   *  shows the pinned column, mobile falls back to this overlay. */
-  overlayHideOnDesktopWhenPinned?: boolean;
   /** When set, the Unsold-PPVs section's "Send to chat" buttons call
    *  this with a PickedTemplate-shaped payload to populate the parent
    *  Composer's text + attachments + price. Without it, that button
@@ -151,56 +148,32 @@ export function FanDrawer({
   const [salesLimit, setSalesLimit] = useState(12);
   const ppvHistoryQ = useFanPpvHistory(accountId, fanId, salesLimit);
 
-  // Read last purchase + spend from our local ledger (ppvHistoryQ) instead of
-  // firing an OF /payouts/transactions call on every drawer open. If ChatList
-  // already populated ["last-purchases", accountId], fold it in passively with
-  // zero network fetch.
-  const { lastPurchase, recentSpend } = useMemo(() => {
-    let lp: string | null = ppvHistoryQ.data?.summary.last_purchase_at ?? null;
-    let spend = ppvHistoryQ.data?.summary.total_cents ?? 0;
-    const cachedTxs = qc.getQueryData<Array<{
-      amount?: number;
-      net?: number;
-      createdAt?: string;
-      user?: { id?: number | string };
-    }>>(["last-purchases", accountId]);
-    if (Array.isArray(cachedTxs)) {
-      let cachedSpend = 0;
-      for (const row of cachedTxs) {
-        if (String(row.user?.id ?? "") !== String(fanId)) continue;
-        const amount = typeof row.amount === "number" ? row.amount : (row.net ?? 0);
-        if (amount <= 0) continue;
-        cachedSpend += Math.round(amount * 100);
-        if (row.createdAt && (!lp || Date.parse(row.createdAt) > Date.parse(lp))) {
-          lp = row.createdAt;
-        }
-      }
-      if (cachedSpend > spend) spend = cachedSpend;
-    }
-    return { lastPurchase: lp, recentSpend: spend };
-  }, [ppvHistoryQ.data?.summary.last_purchase_at, ppvHistoryQ.data?.summary.total_cents, qc, accountId, fanId]);
+  // Ledger only: the OF payout feed keeps refunded rows, so folding it in can resurrect refunded spend.
+  const lastPurchase = ppvHistoryQ.data?.summary.last_purchase_at ?? null;
+  const recentSpend = ppvHistoryQ.data?.summary.total_cents ?? 0;
 
   // Below-the-fold Sales / Unsold PPVs gallery: defer both OF /chats/{id}/media
   // calls until the bottom section nears the drawer's scroll viewport (or the
   // user clicks Refresh).
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const gallerySentinelRef = useRef<HTMLDivElement | null>(null);
-  const [galleryVisible, setGalleryVisible] = useState(false);
-  useEffect(() => {
-    setGalleryVisible(false);
-  }, [accountId, fanId]);
+  // Keyed by fan so switching fans hides the gallery in the same render, not one effect later.
+  const fanKey = `${accountId}:${fanId}`;
+  const [galleryVisibleFor, setGalleryVisibleFor] = useState<string | null>(null);
+  const galleryVisible = galleryVisibleFor === fanKey;
+  const setGalleryVisible = useCallback(() => setGalleryVisibleFor(fanKey), [fanKey]);
   useEffect(() => {
     if (!open || galleryVisible) return;
     const target = gallerySentinelRef.current;
     if (!target) return;
     if (typeof IntersectionObserver === "undefined") {
-      setGalleryVisible(true);
+      setGalleryVisible();
       return;
     }
     const obs = new IntersectionObserver(
       (entries) => {
         if (entries.some((e) => e.isIntersecting)) {
-          setGalleryVisible(true);
+          setGalleryVisible();
           obs.disconnect();
         }
       },
@@ -208,7 +181,7 @@ export function FanDrawer({
     );
     obs.observe(target);
     return () => obs.disconnect();
-  }, [open, galleryVisible, fan]);
+  }, [open, galleryVisible, fan, setGalleryVisible]);
 
   // OF gallery for thumbnails + message text — gated on the drawer
   // being open, scrolled near the Sales section, AND the local ledger
@@ -244,7 +217,7 @@ export function FanDrawer({
   // the fan just unlocked something and doesn't want to wait the 30 min
   // SWR window for the panel to catch up.
   const refreshChatMedia = () => {
-    setGalleryVisible(true);
+    setGalleryVisible();
     markNextRefresh(`fan-chat-media:${accountId}:${fanId}:true`);
     markNextRefresh(`fan-chat-media:${accountId}:${fanId}:false`);
     markNextRefresh(`last-purchases:${accountId}`);
@@ -671,10 +644,7 @@ export function FanDrawer({
       className={
         pinned
           ? "contents"
-          : cn(
-              "absolute inset-0 z-30 flex pointer-events-none",
-              overlayHideOnDesktopWhenPinned && "md:hidden",
-            )
+          : "absolute inset-0 z-30 flex pointer-events-none"
       }
     >
       {!pinned && (
@@ -686,7 +656,7 @@ export function FanDrawer({
       {panel}
     </div>
   );
-}
+});
 
 function Field({
   label, hint, children,
@@ -1347,10 +1317,7 @@ function VideoScrubThumb({
   // an immediate unmount (e.g. clicked away from the drawer).
   useEffect(() => {
     if (hovered || !sessionId || !thumb.rawVideoUrl) return;
-    const tok = typeof window !== "undefined"
-      ? new URLSearchParams(window.location.search).get("t")
-        ?? window.localStorage.getItem("chatterly:share_token")
-      : null;
+    const tok = resolveShareToken();
     const qs = new URLSearchParams();
     qs.set("u", thumb.rawVideoUrl);
     qs.set("sid", sessionId);
@@ -1456,6 +1423,7 @@ function MediaLightbox({ media, onClose }: { media: LightboxMedia; onClose: () =
       {media.isVideo ? (
         <video
           src={media.proxiedUrl}
+          preload="metadata"
           controls
           autoPlay
           playsInline

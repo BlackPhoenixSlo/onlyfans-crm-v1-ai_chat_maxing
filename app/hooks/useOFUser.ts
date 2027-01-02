@@ -114,6 +114,35 @@ export function isSlimOFUser(u: unknown): boolean {
   );
 }
 
+/** Merge a slim identity payload into a cached `["of-user"]` entry. Slim
+ *  payloads omit fields rather than clear them, so a null/undefined field keeps
+ *  the cached value; a full profile stays full (no `_slim`). Returns `prev`
+ *  unchanged by reference when no field actually changes, skipping the object
+ *  copy and TanStack Query's structural-sharing walk during SSE bursts. */
+export function mergeSlimOFUser<T extends object>(
+  prev: T | null | undefined,
+  patch: Partial<T>,
+): T {
+  const wantSlim = !prev || isSlimOFUser(prev);
+  if (prev) {
+    const prevRec = prev as Record<string, unknown>;
+    let changed = wantSlim && prevRec._slim !== true;
+    if (!changed) {
+      for (const [k, v] of Object.entries(patch)) {
+        if (v != null && prevRec[k] !== v) {
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (!changed) return prev;
+  }
+  const out: Record<string, unknown> = { ...(prev ?? {}) };
+  for (const [k, v] of Object.entries(patch)) if (v != null) out[k] = v;
+  if (wantSlim) out._slim = true;
+  return out as T;
+}
+
 export function useOFUser(accountId: string, fanId: FanId | null) {
   return useQuery<OFUser>({
     queryKey: ["of-user", accountId, fanId],

@@ -20,12 +20,16 @@ import type { QueryClient } from "@tanstack/react-query";
 
 import { useScope } from "@/contexts/ScopeContext";
 import { useActiveAccounts } from "@/hooks/useAccounts";
-import { isSlimOFUser } from "@/hooks/useOFUser";
+import { mergeSlimOFUser } from "@/hooks/useOFUser";
 import { useNotificationSettings } from "@/hooks/useNotificationSettings";
+import { boundedMapSet } from "@/lib/boundedMap";
+import { identityGuard } from "@/lib/rqPersistSync";
 import { chatTabName, openChatTab } from "@/lib/chatPopout";
+import { onStorageReset } from "@/lib/cachedStorage";
 import { eventBus, type EventEnvelope } from "@/lib/events";
+import { isInEventBatch, onEventBatchEnd, onEventBatchWrap } from "@/lib/eventBatch";
 import { resolveChatTarget, toUtcIso, type ChatTarget } from "@/hooks/useInboxRealtime";
-import { relay } from "@/lib/relay";
+import { relay, type OFUserMini } from "@/lib/relay";
 import { proxyImage } from "@/lib/mediaUrl";
 import { isValidFanId, type FanId } from "@/lib/fanId";
 import type { NotificationUser } from "@/lib/moneyRailStorage";
@@ -35,6 +39,7 @@ import {
   dispatchNotifCleared,
   mapOfTypeToKey,
   patchNotifHistoryUser,
+  runWithCoalescedNotifHistory,
   type NotifSettings,
   type NotifTypeKey,
 } from "@/lib/notifSettings";
@@ -45,6 +50,7 @@ import {
 // unbounded for the life of the tab — older ids can't recur as
 // dupes anyway (OF only re-pushes recent locale variants).
 const MAX_SEEN_IDS = 500;
+const MAX_SEEN_ACCOUNTS = 64;
 const seenIdsByAccount = new Map<string, Set<string>>();
 
 // Atomically claim an arrival id for an account: false = already seen (the
@@ -60,7 +66,7 @@ function claimUnseen(aid: string, id: string): boolean {
     if (oldest === undefined) break;
     seen.delete(oldest);
   }
-  seenIdsByAccount.set(aid, seen);
+  boundedMapSet(seenIdsByAccount, aid, seen, MAX_SEEN_ACCOUNTS);
   return true;
 }
 
@@ -90,9 +96,22 @@ interface Toast {
 
 const TOAST_TTL_MS = 8_000;
 const MAX_TOASTS_VISIBLE = 6;
+// History-only cutoff for replayed events (e.g. after laptop sleep): mirror
+// into history/rail, but skip transient toasts/badge/OS pings for events older
+// than 2 minutes.
+const STALE_PING_AGE_MS = 2 * 60_000;
 
 const toastListeners = new Set<(toasts: Toast[]) => void>();
+const toastTimers = new Map<string, number>();
 let currentToasts: Toast[] = [];
+
+function clearToastTimer(dedupKey: string) {
+  const handle = toastTimers.get(dedupKey);
+  if (handle !== undefined) {
+    window.clearTimeout(handle);
+    toastTimers.delete(dedupKey);
+  }
+}
 
 function publish() {
   for (const fn of toastListeners) fn(currentToasts);
@@ -101,17 +120,35 @@ function publish() {
 function pushToast(t: Toast) {
   const dedupKey = `${t.accountId}:${t.id}`;
   if (currentToasts.some((x) => `${x.accountId}:${x.id}` === dedupKey)) return;
-  currentToasts = [...currentToasts, t].slice(-MAX_TOASTS_VISIBLE);
+  const next = [...currentToasts, t];
+  if (next.length > MAX_TOASTS_VISIBLE) {
+    for (const evicted of next.slice(0, next.length - MAX_TOASTS_VISIBLE)) {
+      clearToastTimer(`${evicted.accountId}:${evicted.id}`);
+    }
+    currentToasts = next.slice(-MAX_TOASTS_VISIBLE);
+  } else {
+    currentToasts = next;
+  }
   publish();
   const ttl = Math.max(0, t.expiresAt - Date.now());
-  window.setTimeout(() => dismissToast(t.accountId, t.id), ttl);
+  clearToastTimer(dedupKey);
+  toastTimers.set(
+    dedupKey,
+    window.setTimeout(() => {
+      toastTimers.delete(dedupKey);
+      dismissToast(t.accountId, t.id);
+    }, ttl),
+  );
 }
 
 function dismissToast(accountId: string, id: string) {
+  clearToastTimer(`${accountId}:${id}`);
   const before = currentToasts.length;
   currentToasts = currentToasts.filter((t) => !(t.accountId === accountId && t.id === id));
   if (currentToasts.length !== before) publish();
 }
+
+onStorageReset(() => { currentToasts = []; publish(); });
 
 function patchToastHref(accountId: string, id: string, href: string): void {
   const idx = currentToasts.findIndex((x) => x.accountId === accountId && x.id === id);
@@ -121,10 +158,6 @@ function patchToastHref(accountId: string, id: string, href: string): void {
   publish();
 }
 
-// Username → user-id cache. SSE-pushed likes carry only the @username;
-// we resolve eagerly so the toast's click target is canonical and the
-// chat popout's header renders instantly.
-const resolvedIdByUsername = new Map<string, FanId>();
 const inflightLookups = new Map<string, Promise<FanId | null>>();
 
 async function resolveUsernameId(
@@ -132,12 +165,17 @@ async function resolveUsernameId(
   username: string,
   qc: QueryClient,
 ): Promise<FanId | null> {
-  const key = `${accountId}:${username}`;
-  const cached = resolvedIdByUsername.get(key);
-  if (cached) return cached;
+  const lower = username.toLowerCase();
+  for (const [, cached] of qc.getQueriesData<OFUserMini>({ queryKey: ["of-user", accountId] })) {
+    if (cached?.username?.toLowerCase() === lower && isValidFanId(cached.id)) {
+      return cached.id;
+    }
+  }
+  const key = `${accountId}:${lower}`;
   const inflight = inflightLookups.get(key);
   if (inflight) return inflight;
 
+  const sameLogin = identityGuard();
   const p = (async () => {
     try {
       const u = await relay.get<{
@@ -149,24 +187,12 @@ async function resolveUsernameId(
         `/api/of/v2/users/${encodeURIComponent(username)}`,
         { accountId },
       );
-      // Keep the id as sent — `Number(...)` + `as number` truncated a Fansly
-      // snowflake and then seeded ["of-user", accountId, id] with it, so the
-      // cache entry was keyed off an id nothing else in the app looks up.
       const id = u?.id;
-      if (!isValidFanId(id)) return null;
-      resolvedIdByUsername.set(key, id);
-      qc.setQueryData<Record<string, unknown> | undefined>(
+      if (!isValidFanId(id) || !sameLogin()) return null;
+      qc.setQueryData<OFUserMini>(
         ["of-user", accountId, id],
-        (prev) => ({
-          ...(prev && !isSlimOFUser(prev) ? prev : { _slim: true }),
-          id,
-          name: u.name,
-          username: u.username,
-          avatar: u.avatar ?? null,
-          // Preserve a previously-stitched team nickname so a notification
-          // resolve doesn't wipe what enrichWithUsers populated.
-          customNickname:
-            (prev as { customNickname?: string | null } | undefined)?.customNickname ?? null,
+        (prev) => mergeSlimOFUser(prev, {
+          id, name: u.name, username: u.username ?? username, avatar: u.avatar,
         }),
       );
       return id;
@@ -264,6 +290,7 @@ function deliverNotification(
     replacePairs?: Record<string, string>;
     createdMs: number;
     href: string | null;
+    skipStaleCutoff?: boolean;
   },
 ): boolean {
   appendNotifHistory({
@@ -283,6 +310,8 @@ function deliverNotification(
   });
 
   if (!settings.enabled || (n.typeKey && !settings.toast[n.typeKey])) return false;
+  const nowMs = typeof eventBus.serverNow === "function" ? eventBus.serverNow() : Date.now();
+  if (!n.skipStaleCutoff && nowMs - n.createdMs > STALE_PING_AGE_MS) return false;
 
   dispatchNotifArrived();
   pushToast({
@@ -313,16 +342,50 @@ function deliverNotification(
   return true;
 }
 
+const inScope = (targetIds: string[] | null, aid: string) =>
+  targetIds == null || targetIds.includes(aid);
+
 function NotificationDeltaPoller() {
   const { accountId } = useScope();
   const active = useActiveAccounts();
   const { settings } = useNotificationSettings();
   const qc = useQueryClient();
 
-  const targetIds = useMemo<string[]>(
-    () => (accountId ? [accountId] : active.map((a) => a.id)),
+  // null = all-model scope before the roster resolves: the stream is already
+  // principal-scoped, so let events through (same cold-start rule as useInboxRealtime).
+  const targetIds = useMemo<string[] | null>(
+    () => (accountId ? [accountId] : active.length ? active.map((a) => a.id) : null),
     [accountId, active],
   );
+
+  // Wrap each SSE frame batch synchronously in runWithCoalescedNotifHistory
+  // (no deferred timer, nothing pending between tasks) and coalesce notif-list
+  // invalidations once per account per batch.
+  const pendingNotifListAccounts = useMemo(() => new Set<string>(), []);
+  useEffect(() => {
+    const offWrap = onEventBatchWrap((next) => runWithCoalescedNotifHistory(next));
+    const offEnd = onEventBatchEnd(() => {
+      if (pendingNotifListAccounts.size === 0) return;
+      const aids = Array.from(pendingNotifListAccounts);
+      pendingNotifListAccounts.clear();
+      for (const aid of aids) {
+        void qc.invalidateQueries({ queryKey: ["notif-list", aid], exact: false });
+      }
+    });
+    return () => {
+      offWrap();
+      offEnd();
+      pendingNotifListAccounts.clear();
+    };
+  }, [qc, pendingNotifListAccounts]);
+
+  const invalidateNotifList = (aid: string) => {
+    if (isInEventBatch()) {
+      pendingNotifListAccounts.add(aid);
+    } else {
+      void qc.invalidateQueries({ queryKey: ["notif-list", aid], exact: false });
+    }
+  };
 
   // SSE: direct "toasts" event — OF pushes the full notification payload
   // here within ~1s of the underlying action. This is our only source of
@@ -335,7 +398,7 @@ function NotificationDeltaPoller() {
   useEffect(() => {
     const off = eventBus.on("toasts", (env: EventEnvelope) => {
       const aid = env.__account_id;
-      if (!aid || !targetIds.includes(aid)) return;
+      if (!aid || !inScope(targetIds, aid)) return;
       const arr = (env as { toasts?: unknown }).toasts;
       if (!Array.isArray(arr)) return;
 
@@ -407,16 +470,10 @@ function NotificationDeltaPoller() {
         };
 
         if (user.id != null) {
-          qc.setQueryData<Record<string, unknown> | undefined>(
+          qc.setQueryData<OFUserMini>(
             ["of-user", aid, user.id],
-            (prev) => ({
-              ...(prev && !isSlimOFUser(prev) ? prev : { _slim: true }),
-              id: user.id,
-              name: user.name,
-              username: user.username,
-              avatar: user.avatar ?? null,
-              customNickname:
-                (prev as { customNickname?: string | null } | undefined)?.customNickname ?? null,
+            (prev) => mergeSlimOFUser(prev, {
+              id: user.id, name: user.name, username: user.username, avatar: user.avatar,
             }),
           );
         }
@@ -463,7 +520,7 @@ function NotificationDeltaPoller() {
       }
 
       if (handledAny) {
-        qc.invalidateQueries({ queryKey: ["notif-list", aid], exact: false });
+        invalidateNotifList(aid);
       }
     });
     return off;
@@ -486,7 +543,7 @@ function NotificationDeltaPoller() {
       if (!target) return;
       const { accountId: aid, fanId, isOutbound, msg, fromId } = target;
       if (isOutbound) return;                 // only a fan's inbound DM pings
-      if (!targetIds.includes(aid)) return;   // in-scope accounts only
+      if (!inScope(targetIds, aid)) return;   // in-scope accounts only
 
       // Namespace the id with "m" so a message can't collide with an OF
       // notification id in the shared per-account seen set / toast dedup.
@@ -501,16 +558,10 @@ function NotificationDeltaPoller() {
         avatar: fromUser.avatar,
       };
       if (user.id != null) {
-        qc.setQueryData<Record<string, unknown> | undefined>(
+        qc.setQueryData<OFUserMini>(
           ["of-user", aid, user.id],
-          (prev) => ({
-            ...(prev && !isSlimOFUser(prev) ? prev : { _slim: true }),
-            id: user.id,
-            name: user.name,
-            username: user.username,
-            avatar: user.avatar ?? null,
-            customNickname:
-              (prev as { customNickname?: string | null } | undefined)?.customNickname ?? null,
+          (prev) => mergeSlimOFUser(prev, {
+            id: user.id, name: user.name, username: user.username, avatar: user.avatar,
           }),
         );
       }
@@ -538,7 +589,7 @@ function NotificationDeltaPoller() {
         createdMs,
         href: `/chat/${encodeURIComponent(aid)}/${fanId}`,
       });
-      if (pinged) qc.invalidateQueries({ queryKey: ["notif-list", aid], exact: false });
+      if (pinged) invalidateNotifList(aid);
     });
     return off;
   }, [qc, settings, targetIds]);
@@ -561,7 +612,7 @@ function NotificationDeltaPoller() {
   useEffect(() => {
     const off = eventBus.on("purchase_notified", (env: EventEnvelope) => {
       const aid = env.__account_id;
-      if (!aid || !targetIds.includes(aid)) return;
+      if (!aid || !inScope(targetIds, aid)) return;
       const p = env.purchase_notified as {
         notif_id?: string; fan_id?: FanId; amount_cents?: number;
         created_at?: string | null; name?: string | null;
@@ -602,11 +653,12 @@ function NotificationDeltaPoller() {
         user,
         text,
         createdMs,
+        skipStaleCutoff: true,
         // Same one-shot refresh flag the money toasts and rail rows carry —
         // the fan just moved money, so the popout's caches are stale.
         href: withRefreshFlag(`/chat/${encodeURIComponent(aid)}/${fanId}`, "purchases"),
       });
-      if (pinged) qc.invalidateQueries({ queryKey: ["notif-list", aid], exact: false });
+      if (pinged) invalidateNotifList(aid);
     });
     return off;
   }, [qc, settings, targetIds]);

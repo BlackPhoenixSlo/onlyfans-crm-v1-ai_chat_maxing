@@ -20,7 +20,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState, useCallback } from "react";
 
-import { relay } from "@/lib/relay";
+import { relay, writeErr } from "@/lib/relay";
 import { resolveShareToken } from "@/lib/shareToken";
 import { Button } from "@/components/ui/primitives";
 
@@ -58,6 +58,8 @@ export default function RemoteChallengePopup({
   const pendingRef = useRef<InputEvent[]>([]);
   const lastMoveRef = useRef(0);
   const [otp, setOtp] = useState("");
+  const [otpBusy, setOtpBusy] = useState(false);
+  const [otpErr, setOtpErr] = useState<string | null>(null);
   const doneFiredRef = useRef(false);
 
   const statusQ = useQuery<RemoteJobStatus>({
@@ -135,10 +137,19 @@ export default function RemoteChallengePopup({
   const cancel = () =>
     relay.post(`/admin/login/remote/${encodeURIComponent(jobId)}/cancel`).catch(() => {});
 
-  const submitOtp = () => {
-    if (!otp.trim()) return;
-    relay.post(`/admin/login/remote/${encodeURIComponent(jobId)}/otp`, { code: otp.trim() }).catch(() => {});
-    setOtp("");
+  const submitOtp = async () => {
+    const code = otp.trim();
+    if (!code || otpBusy) return;
+    setOtpErr(null);
+    setOtpBusy(true);
+    try {
+      await relay.post(`/admin/login/remote/${encodeURIComponent(jobId)}/otp`, { code });
+      setOtp("");
+    } catch (e) {
+      setOtpErr(writeErr(e, "Failed to submit code"));
+    } finally {
+      setOtpBusy(false);
+    }
   };
 
   const w = status?.frame_w ?? 1366;
@@ -164,17 +175,20 @@ export default function RemoteChallengePopup({
         </div>
 
         {status?.state === "otp" && (
-          <div className="flex items-center gap-2 px-4 py-2 border-b border-border bg-bg-elev-1/40">
+          <div className="flex flex-wrap items-center gap-2 px-4 py-2 border-b border-border bg-bg-elev-1/40">
             <span className="text-xs text-fg-dim">Enter the 2FA code OnlyFans sent:</span>
             <input
               value={otp}
               onChange={(e) => setOtp(e.target.value.replace(/[^0-9]/g, ""))}
-              onKeyDown={(e) => { if (e.key === "Enter") submitOtp(); }}
+              onKeyDown={(e) => { if (e.key === "Enter") void submitOtp(); }}
               inputMode="numeric"
               className="bg-bg border border-border rounded px-2 py-1 text-sm w-28 font-mono"
               placeholder="123456"
             />
-            <Button size="sm" onClick={submitOtp}>Submit</Button>
+            <Button size="sm" disabled={otpBusy} onClick={() => void submitOtp()}>
+              {otpBusy ? "Submitting…" : "Submit"}
+            </Button>
+            {otpErr && <span role="alert" className="text-xs text-err">{otpErr}</span>}
           </div>
         )}
 

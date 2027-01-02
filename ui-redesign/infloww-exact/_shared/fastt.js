@@ -555,18 +555,46 @@
     "post_published", "post_updated", "post_expire", "post_fundraising_updated",
     "syncInProcess", "newTagsCount",
   ];
-  /** Fastt.sse(handler, extraTypes?) — handler(payload, eventName). */
+  /** Fastt.sse(handler, extraTypes?) — handler(payload, eventName).
+   *  Multiplexes all callers in one document over a single EventSource("/events")
+   *  so overlays.js + messages.js share one stream instead of opening two. */
+  let _sharedEs = null;
+  const _sharedEsTypes = new Set();
+  const _sseSubs = new Set();
+  function _bindSharedType(name) {
+    if (!_sharedEs || _sharedEsTypes.has(name)) return;
+    _sharedEsTypes.add(name);
+    _sharedEs.addEventListener(name, (ev) => {
+      let data = ev.data;
+      try { data = JSON.parse(ev.data); } catch { /* ping sends a bare ts */ }
+      for (const sub of _sseSubs) {
+        if (!sub.types.has(name)) continue;
+        try { sub.fn(data, name); } catch (err) { console.error(err); }
+      }
+    });
+  }
   function sse(onEvent, extraTypes) {
-    const es = new EventSource("/events");
-    const types = SSE_TYPES.concat(extraTypes || []);
-    for (const name of types) {
-      es.addEventListener(name, (ev) => {
-        let data = ev.data;
-        try { data = JSON.parse(ev.data); } catch { /* ping sends a bare ts */ }
-        try { onEvent(data, name); } catch (err) { console.error(err); }
-      });
+    if (!_sharedEs || _sharedEs.readyState === 2) {
+      _sharedEs = new EventSource("/events");
+      _sharedEsTypes.clear();
+      for (const existing of _sseSubs) {
+        for (const t of existing.types) _bindSharedType(t);
+      }
     }
-    return es;
+    const types = new Set(SSE_TYPES.concat(extraTypes || []));
+    const sub = { fn: onEvent, types };
+    _sseSubs.add(sub);
+    for (const name of types) _bindSharedType(name);
+    return {
+      close() {
+        _sseSubs.delete(sub);
+        if (_sseSubs.size === 0 && _sharedEs) {
+          _sharedEs.close();
+          _sharedEs = null;
+          _sharedEsTypes.clear();
+        }
+      },
+    };
   }
 
   // ── boot ─────────────────────────────────────────────────────
@@ -1301,7 +1329,12 @@
       btn.querySelector(".ft-mb-n").textContent = tabs.length > 1 ? String(tabs.length) : "";
       btn.setAttribute("aria-label", "Switch creator — currently " + label);
     };
-    new MutationObserver(sync).observe(ctabs, { childList: true, subtree: true });
+    new MutationObserver(sync).observe(ctabs, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["class"],
+    });
     sync();
 
     // Home and Group chat are both "leave this screen" -- on a phone they sit

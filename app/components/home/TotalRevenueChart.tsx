@@ -74,9 +74,9 @@ export default function TotalRevenueChart() {
   const to = useMemo(() => endOfTodayIso(), [dayStamp]);
 
   const q = useQuery<RevenueResp>({
-    queryKey: ["stats", "revenue-total", range, from, to],
+    queryKey: ["stats", "revenue-day-kind", "__all__", from, to] as const,
     queryFn: () => {
-      const qs = new URLSearchParams({ group_by: "day", from, to });
+      const qs = new URLSearchParams({ group_by: "day", by_kind: "true", from, to });
       return relay.get<RevenueResp>(`/admin/stats/revenue?${qs.toString()}`, BG_CTX);
     },
     staleTime: 30_000,

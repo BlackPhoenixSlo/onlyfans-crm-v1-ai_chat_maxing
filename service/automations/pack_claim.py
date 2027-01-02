@@ -52,8 +52,23 @@ ASK_NOUN: dict[str, str] = {"feet": "feet pics"}
 _VOICE_BAN = re.compile(r"[0-9$€£]|\bpics?\b|\bphotos?\b|\bvideos?\b|\bset\b", re.I)
 
 
-def _banned(line: str) -> bool:
-    return bool(_VOICE_BAN.search(line)) or declines(line) or false_tease(line)
+# Tags, JSON and entities: model output that is not a text she typed.
+MARKUP = re.compile(r"<\s*/?\s*[a-z!]|[{}\[\]]|&#?\w+;", re.I)
+
+
+def plain_line(text) -> str:
+    """Model output as one line she could have typed, or "" when it is not one: not a
+    string, markup, a refusal, or a false tease."""
+    if not isinstance(text, str):
+        return ""
+    line = " ".join(text.split())
+    return "" if MARKUP.search(line) or declines(line) or false_tease(line) else line
+
+
+def _voice(text) -> str:
+    """Her line under a claim: a plain line that states no second claim, or ""."""
+    line = plain_line(text)
+    return "" if _VOICE_BAN.search(line) else line
 
 
 # Owner, 2026-12-27: "part 2 is coming" and "just unlocked this for u" never go out.
@@ -72,15 +87,14 @@ _ADV = r"(?:(?:just|already|finally|even|have|had|really|actually|only|literally
 _HIM = (r"(?:\b(?P<him%d>u|you|ya|who|some(?:one|body)|" + _THING + r"(?:'?s)?(?:\s+is)?)"
         r"(?:'?ve)?\s+)?")
 _FALSE_TEASE = re.compile(
-    r"\b(?:(?:part|pt\.?)\s*#?\s*(?:[2-9]|two|three|ii+)|2nd part)\b(?!\s+of\s+(?!(?:it|this|these)\b"
-    r"|(?:my|the|that)\s+(?:[\w']+\s+){0,2}?" + _NOUN + r"))"
+    r"\b(?P<sequel>(?:part|pt\.?|episode)\s*#?\s*(?:[2-9]|two|three|ii+)|2nd part)\b"
     r"|\b(?:more|another (?:one|set)|(?:next|second) (?:one|part|set)"
     r"|the rest(?: of (?:it|them))?)(?:'?s)?\s+(?:(?:is|are|def|already)\s+)*"
     r"(?:coming|on (?:the|its) way)\b(?!\s+(?:over|home|back)\b)"
     r"|\bsend(?:ing)?\s+(?:(?:u|you)\s+)?the rest\s+" + _SOON +
-    r"|\b(?:something|surprise|sets?|vids?|pics?)\s+(?:[\w']+\s+){0,2}?coming\s+(?:up\s+)?"
+    r"|\b(?:(?P<something>something)|surprise|sets?|vids?|pics?)\s+(?:[\w']+\s+){0,2}?coming\s+(?P<up>up\s+)?"
     + _SOON +
-    r"|\b(?:it'?s|consider it)\s+(?:(?:all|already|def|finally)\s+)*unlocked\b(?!(?:\s+(?:yet|now))?\s*\?)"
+    r"|\b(?P<its>it'?s|consider it)\s+(?:(?:all|already|def|finally)\s+)*unlocked\b(?!(?:\s+(?:yet|now))?\s*\?)"
     r"|" + _HIM % 1 + _ADV + r"\bunlock(?:ed|ing)\s+(?:" + _SET + r"\s+(?:[\w']+\s+){0,3}?"
     r"|(?:(?:just|now|already|here)\s+)?)" + _FOR_U +
     r"|" + _HIM % 2 + r"(?:\bi(?:'?ve)?\s+" + _ADV + r"unlocked"
@@ -89,15 +103,60 @@ _FALSE_TEASE = re.compile(
     r"(?:" + _SET + r"\s+(?:[\w']+\s+){0,3}?)?" + _FOR_U, re.I)
 
 _UNLOCKED = re.compile(r"\bunlock(?:ed|ing)\b", re.I)
+_UNLOCK_WORD = re.compile(r"\bunlock", re.I)
+_NOT_YET = re.compile(r"\b(?:once|when|after|until|till|if)\s+(?:(?:it|this|that)(?:['\u2019]s|\s+is)?\s+)?"
+                      r"(?:(?:already|finally|fully)\s+)?$", re.I)
 _ASKS_HIM = re.compile(r"\bunlock(?:ed|ing)\b(?:\s+" + _SET + r")?"
                        r"(?:\s+yet\b|(?:\s+(?:already|now|tonight|today|soon|later))?\s*\?)", re.I)
 _FOR_U_THEN = re.compile(r"\b" + _FOR_U + r"\s+" + _ADV + r"unlock(?:ed|ing)(?:\s+" + _SET + r"|$)",
                          re.I)
 
 
+# Every reply on the account passes through here, so ordinary chat that only shares
+# the words must keep its bubble: a sequel with a screen named in its clause ("did u
+# like the dune part 2 movie"), her own plans ("got something coming up tomorrow"), a
+# door that is unlocked. "part 2 of my set" is hers, whatever is around it.
+# Driver, 2026-12-28: no title guessing. A lost bubble is cheap, a tease is not, so a
+# sequel with no screen word, or with "coming"/a time in it, goes. "show" is a screen
+# only as a noun, and a clause with "my"/"our" in it is hers, whatever the screen.
+_SCREEN = re.compile(r"^(?!.*\b(?:my|our)\b).*\b(?:movies?|films?|(?:the|that|this|a)\s+shows?"
+                     r"|series|seasons?|episodes?|netflix|trailers?|cinema|anime)\b", re.I)
+_LATER = re.compile(r"\b(?:coming|comin\b|upcoming|on (?:its|it's|the) way|otw\b|drops?\b"
+                    r"|this weekend|" + _SOON + ")", re.I)
+_OF_HERS = re.compile(r"\s+of\s+(?:my|the|this|that|these)\s+(?:[\w']+\s+){0,2}?" + _NOUN, re.I)
+_CLAUSE = re.compile(r"[.?!,;\n\u2014\u2013]")
+_HER_PLANS = re.compile(r"\b(?:got|have|has|had)\s+$", re.I)
+_THING_BEFORE = re.compile(r"\b" + _THING, re.I)
+_TO_HIM = re.compile(r"\b" + _FOR_U, re.I)
+
+
+def _ordinary(m: re.Match, line: str) -> bool:
+    clause = _CLAUSE.split(line[:m.start()])[-1]
+    if _TO_HIM.search(line[m.end():]):
+        return False
+    if m["sequel"]:
+        after = _CLAUSE.split(line[m.end():])[0]
+        said = f"{clause} {after}"
+        return (not _OF_HERS.match(after) and bool(_SCREEN.search(said))
+                and not _LATER.search(said))
+    if m["up"]:
+        return bool(m["something"]) and bool(_HER_PLANS.search(clause))
+    if m["its"]:
+        return bool(_THING_BEFORE.search(clause))
+    return False
+
+
 def false_tease(line: str | None) -> bool:
-    return any(not (m["him1"] or m["him2"])
-               for m in _FALSE_TEASE.finditer(str(line or "")))
+    line = line if isinstance(line, str) else ""
+    return any(not (m["him1"] or m["him2"] or _ordinary(m, line))
+               for m in _FALSE_TEASE.finditer(line))
+
+
+def claims_unlocked(line: str) -> bool:
+    """She says that she unlocked it for him. A promise of a next set or "once it's unlocked" is no such claim."""
+    return any((u := _UNLOCK_WORD.search(m[0])) and not (m["him1"] or m["him2"] or _ordinary(m, line))
+               and not _NOT_YET.search(line[:m.start() + u.start()])
+               for m in _FALSE_TEASE.finditer(line))
 
 
 def drop_false_teases(text: str | None) -> str:
@@ -321,7 +380,7 @@ def clean_action(text: str | None) -> str:
     """
     line = " ".join(str(text or "").split()).strip().strip('"').strip()
     line = line.rstrip(".!").strip().lower()
-    if not line or _banned(line):
+    if not _voice(line):
         return ""
     if len(line) > _ACTION_MAX_CHARS:
         line = line[:_ACTION_MAX_CHARS].rsplit(" ", 1)[0].strip()
@@ -402,8 +461,7 @@ def voice_line_ok(text: str | None) -> bool:
     chars, lowercased, repaired-or-dropped). A voice line is her reply to the
     thread and is bounded by `compose_caption`'s own remaining budget.
     """
-    line = " ".join(str(text or "").split())
-    return bool(line) and not _banned(line)
+    return bool(_voice(text))
 
 
 def compose_caption(claim: Claim, voice_line: str | None) -> str:
@@ -417,8 +475,8 @@ def compose_caption(claim: Claim, voice_line: str | None) -> str:
     currency symbol, a content-claim word or a refusal. The clause above it is the contract
     and a second claim underneath can only contradict it.
     """
-    line = " ".join(str(voice_line or "").split())
-    if not line or _banned(line):
+    line = _voice(voice_line)
+    if not line:
         return claim.text
     budget = _REPLY_MAX_CHARS - len(claim.text) - 2
     if budget <= 0:

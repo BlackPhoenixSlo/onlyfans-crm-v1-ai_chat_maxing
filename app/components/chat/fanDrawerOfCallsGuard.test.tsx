@@ -111,6 +111,44 @@ describe("FanDrawer OF call guards", () => {
     });
   });
 
+  it("Last purchase and spend come from the ledger only, ignoring a cached OF payout feed", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    qc.setQueryData(["last-purchases", "555001"], [
+      { amount: 999, createdAt: new Date().toISOString(), user: { id: 7 } },
+    ]);
+    const Wrap = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+    );
+
+    render(<FanDrawer open onClose={vi.fn()} accountId="555001" fanId={7} chat={CHAT} />, { wrapper: Wrap });
+
+    await waitFor(() => {
+      expect(screen.getByText("Last purchase").nextElementSibling?.textContent).toBe("2h ago");
+      expect(screen.getByText("Lifetime spend").nextElementSibling?.textContent).toBe("$45.00");
+    });
+  });
+
+  it("switching fans hides the gallery again without fetching the next fan's media", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const Wrap = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+    );
+    const { rerender } = render(
+      <FanDrawer open onClose={vi.fn()} accountId="555001" fanId={7} chat={CHAT} />, { wrapper: Wrap },
+    );
+    await waitFor(() => expect(ioCallback).not.toBeNull());
+    act(() => {
+      ioCallback!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver);
+    });
+    await waitFor(() =>
+      expect(relayGet.mock.calls.filter(([p]) => String(p).includes("/chats/7/media")).length).toBe(2),
+    );
+
+    rerender(<FanDrawer open onClose={vi.fn()} accountId="555001" fanId={8} chat={CHAT} />);
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    expect(relayGet.mock.calls.filter(([p]) => String(p).includes("/chats/8/media")).length).toBe(0);
+  });
+
   it("clicking Refresh gallery enables and fetches /chats/{id}/media before scroll", async () => {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const Wrap = ({ children }: { children: ReactNode }) => (

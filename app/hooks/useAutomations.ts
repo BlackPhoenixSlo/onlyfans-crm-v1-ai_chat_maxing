@@ -14,7 +14,6 @@
  */
 
 import {
-  keepPreviousData,
   useMutation,
   useQuery,
   useQueryClient,
@@ -134,7 +133,6 @@ export function useAutomationRules(accountId: string | null) {
     staleTime: 15_000,
     refetchInterval: 30_000,
     refetchOnWindowFocus: true,
-    placeholderData: keepPreviousData,
   });
 }
 

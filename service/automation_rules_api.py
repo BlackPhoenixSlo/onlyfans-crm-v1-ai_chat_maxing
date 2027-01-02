@@ -25,19 +25,21 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from datetime import datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import String, cast, delete, select, update
 
-from auth import assert_account_owned, clamp_account_filter
+from auth import assert_account_owned, assert_principal, clamp_account_filter
 from automation_registry import (canonical_kind, is_registered, kind_family,
                                  load_automation_plugins, registered_kinds)
 from automations import _customs
 from db.engine import get_session
 from db.models import AutomationRule, AutomationRun, ScheduledJob
+import smart_list_service as _sls
 
 log = logging.getLogger("of-relay.automation.rules_api")
 
@@ -98,6 +100,19 @@ _CATALOG: dict[str, dict[str, Any]] = {
             {"key": "model", "type": "str", "hint": "LLM override (else account default)"},
             {"key": "dry_run", "type": "bool", "hint": "generate but don't send"},
             {"key": "force_ids", "type": "ids", "hint": "[fan_id,…] bypass gates (manual targeting)"},
+            {"key": "only_fan_ids", "type": "ids", "hint": "[fan_id,…] scope the sweep (gates still apply)"},
+        ],
+    },
+    "script_chatter": {
+        "label": "Script Chatter (chaptered sequences)", "recurring": True, "surface": "ready_made",
+        "cadence_default_s": 60,
+        "summary": "Sibling script-driven chatter+seller governed by AccountAiConfig.reply_owner (split or full script ownership).",
+        "example": "every 60s · max_replies 8",
+        "knobs": [
+            {"key": "max_replies", "type": "int", "min": 1, "hint": "replies per tick"},
+            {"key": "model", "type": "str", "hint": "LLM override (else account default)"},
+            {"key": "use_llm", "type": "bool", "default": True, "hint": "use LLM writer/reader (false = deterministic fallback)"},
+            {"key": "dry_run", "type": "bool", "hint": "generate but don't send"},
             {"key": "only_fan_ids", "type": "ids", "hint": "[fan_id,…] scope the sweep (gates still apply)"},
         ],
     },
@@ -367,7 +382,7 @@ _CATALOG: dict[str, dict[str, Any]] = {
         "summary": "On a schedule, post random photos from a vault folder as stories, auto-deleting each after N hours.",
         "example": "daily · folder_id 99 · per_run 1 · hours_to_live 24",
         "knobs": [
-            {"key": "folder_id", "type": "int", "min": 1, "hint": "vault folder/list id to pull photos from"},
+            {"key": "folder_id", "type": "int", "id": True, "min": 1, "hint": "vault folder/list id to pull photos from"},
             {"key": "per_run", "type": "int", "min": 1, "default": 1, "hint": "stories to post per trigger"},
             {"key": "hours_to_live", "type": "int", "min": 0, "hint": "auto-delete each story after N hours (0 = keep)"},
             {"key": "watermark_text", "type": "str", "hint": "optional watermark stamped on re-upload"},
@@ -433,7 +448,46 @@ _CATALOG: dict[str, dict[str, Any]] = {
             {"key": "dry_run", "type": "bool", "hint": "plan only — no send, no enqueue"},
         ],
     },
+    "smart_list_sync": {
+        "label": "Smart Lists sync", "recurring": True, "surface": "internal",
+        "cadence_default_s": 1800,
+        "summary": "Background reconciliation of active OnlyFans Smart Lists and pending deletions.",
+        "example": "managed automatically by Smart Lists",
+        "knobs": [],
+    },
 }
+
+# System-managed internal kinds whose schedule and jobs are owned exclusively
+# by their subsystem (e.g. Smart Lists). Direct HTTP CRUD / switch / run-now /
+# one-shot enqueue are refused so callers cannot bypass quotas, platform gates,
+# or idle shutdown; internal `ensure_kind_rule()` calls remain allowed.
+_SYSTEM_MANAGED_KINDS: frozenset[str] = frozenset({"smart_list_sync"})
+
+
+def _forbid_system_kind(kind: str) -> None:
+    canon = canonical_kind(kind)
+    if canon in _SYSTEM_MANAGED_KINDS:
+        raise HTTPException(
+            403,
+            f"{canon} is system-managed and cannot be modified or triggered directly",
+        )
+
+
+async def _assert_reply_owner_allows_enable(s, account_id: str, kind: str) -> None:
+    """409 when `reply_owner` hands this account's chat to another engine.
+
+    The write lock comes first, so a concurrent owner switch cannot land between
+    this check and the caller's write. Kinds the owner does not govern take no lock.
+    """
+    from automations import _effect_reservations as _er, _reply_owner
+
+    if canonical_kind(kind) not in _reply_owner.OWNED_CHAT_KINDS:
+        return
+    await _er._begin_immediate(s)
+    ok, _ep, why = await _reply_owner.account_allows_kind_in_session(s, account_id, kind)
+    if not ok:
+        raise HTTPException(409, f"cannot enable {kind} under current reply_owner ({why})")
+
 
 # Maps a knob `type` to the UI input widget the editor renders. A knob may set
 # `widget` explicitly to override (e.g. a future `str` enum → "select").
@@ -553,6 +607,8 @@ def _validate_payload(payload: Any) -> dict:
         raise HTTPException(422, "payload must be a JSON object")
     if "instant" in payload:
         raise HTTPException(422, "instant is set by the relay, not by a payload")
+    if _sls.SMART_LIST_ORG_DENIED_KEY in payload:
+        raise HTTPException(422, f"{_sls.SMART_LIST_ORG_DENIED_KEY} is set by the relay, not by a payload")
     # Round-trips cleanly (rejects NaN/Infinity and non-serialisable values).
     try:
         json.dumps(payload)
@@ -571,6 +627,24 @@ def _coerce_whole(key: str, val: Any) -> int:
     return n
 
 
+def _coerce_id_item(key: str, val: Any) -> int:
+    """Whole int, safe float-whole int (<= 2^53 - 1), or canonical positive base-10 int64 string."""
+    if isinstance(val, str):
+        try:
+            return _sls.parse_canonical_fan_id(val)
+        except _sls.SmartListRuleError as e:
+            raise HTTPException(422, f"{key}: {e}") from e
+    if isinstance(val, float):
+        if not math.isfinite(val) or abs(val) > _sls._MAX_SAFE_JS_INT:
+            raise HTTPException(
+                422, f"{key}: float id exceeds safe integer precision; quote large IDs as strings",
+            )
+    n = _coerce_whole(key, val)
+    if n < 1 or n > _sls.MAX_INT64:
+        raise HTTPException(422, f"{key} must be a positive int64")
+    return n
+
+
 def _validate_payload_for_kind(kind: str, payload: Any) -> dict:
     """`_validate_payload` (object + JSON-serialisable) PLUS per-knob value
     checks from the kind's catalog so the typed editor's contract is enforced
@@ -579,6 +653,10 @@ def _validate_payload_for_kind(kind: str, payload: Any) -> dict:
     untouched — forward-compat with payload fields newer than the catalog, and
     with the raw-JSON escape hatch. Returns the (coerced) payload dict."""
     payload = _validate_payload(payload)
+    # Internal admission/reconciliation markers cannot be injected via public API.
+    for internal_key in ("_reconcile_issuer", "_admitted_epoch", "_reply_epoch", "_reply_owner"):
+        if internal_key in payload:
+            raise HTTPException(422, f"reserved internal payload key: {internal_key!r}")
     knobs = {k["key"]: k for k in _CATALOG.get(kind, {}).get("knobs", [])}
     out = dict(payload)
     for key, val in payload.items():
@@ -586,6 +664,8 @@ def _validate_payload_for_kind(kind: str, payload: Any) -> dict:
         if kn is None:
             continue  # unknown/future knob — leave as-is
         if val is None:
+            if kind == "auto_follow" and key == "targets":
+                raise HTTPException(422, "targets must be a JSON object")
             # ⚠️ A NULL FOR A CATALOGUED KNOB IS DROPPED AT THE BOUNDARY, not
             # stored and resolved later.
             #
@@ -608,7 +688,11 @@ def _validate_payload_for_kind(kind: str, payload: Any) -> dict:
             out.pop(key, None)
             continue
         t = kn["type"]
-        if t == "int":
+        if kn.get("id"):
+            # A Fansly id stays the string it came as: JSON numbers past 2^53 round in the browser.
+            n = _coerce_id_item(key, val)
+            out[key] = val if isinstance(val, str) else n
+        elif t == "int":
             n = _coerce_whole(key, val)
             lo, hi = kn.get("min"), kn.get("max")
             if lo is not None and n < lo:
@@ -628,9 +712,9 @@ def _validate_payload_for_kind(kind: str, payload: Any) -> dict:
         elif t == "ids":
             if not isinstance(val, list):
                 raise HTTPException(422, f"{key} must be a list of ids")
-            out[key] = [_coerce_whole(key, x) for x in val]
+            out[key] = [_coerce_id_item(key, x) for x in val]
         # "json": structured free-form — already proven serialisable above.
-    return out
+    return _sls.normalize_wire_fan_id_lists(out)
 
 
 def _validate_quiet_hours(qh: Any) -> list[int] | None:
@@ -679,25 +763,209 @@ def _trigger_of(rule: AutomationRule) -> dict:
         return {}
 
 
-def _payload_of(rule: AutomationRule) -> dict:
+def _payload_of(rule: AutomationRule, *, strip_internal: bool = True) -> dict:
     try:
         p = json.loads(rule.steps_json or "{}")
     except (TypeError, ValueError):
         return {}
-    return p if isinstance(p, dict) else {}
+    if not isinstance(p, dict):
+        return {}
+    if strip_internal and _sls.SMART_LIST_ORG_DENIED_KEY in p:
+        p = {k: v for k, v in p.items() if k != _sls.SMART_LIST_ORG_DENIED_KEY}
+    return p
+
+
+def _raise_smart_list_http(err: Exception) -> None:
+    if isinstance(err, _sls.SmartListAccessError):
+        raise HTTPException(403, str(err)) from err
+    if isinstance(err, _sls.SmartListNotFoundError):
+        raise HTTPException(404, str(err)) from err
+    if isinstance(err, (_sls.SmartListCorruptError, _sls.SmartListPlatformError, _sls.SmartListRuleError)):
+        raise HTTPException(422, str(err)) from err
+    raise err
+
+
+async def _assert_rule_smart_list_auth(
+    s,
+    account_id: str,
+    kind: str,
+    payload: Any,
+    *,
+    allowed_ids: set[str] | None,
+    require_live_list: bool = False,
+) -> str | None:
+    try:
+        return await _sls.assert_automation_smart_list_access(
+            s,
+            account_id,
+            kind,
+            payload,
+            allowed_account_ids=allowed_ids,
+            require_live_list=require_live_list,
+        )
+    except Exception as e:
+        _raise_smart_list_http(e)
+        return None
+
+
+async def _stamp_payload_scope(
+    s,
+    account_id: str,
+    kind: str,
+    payload: dict,
+    allowed_ids: set[str] | None,
+) -> dict:
+    out = {k: v for k, v in payload.items() if k != _sls.SMART_LIST_ORG_DENIED_KEY}
+    if kind == "auto_follow" and allowed_ids is not None:
+        org_ok = await _sls.can_access_org_scope(
+            account_id, allowed_account_ids=allowed_ids, session=s,
+        )
+        if not org_ok:
+            out[_sls.SMART_LIST_ORG_DENIED_KEY] = True
+    return out
+
+
+async def _rule_visible_to_caller(
+    s, rule: AutomationRule, allowed_ids: set[str] | None,
+) -> bool:
+    canon = canonical_kind(rule.kind)
+    if canon in _SYSTEM_MANAGED_KINDS:
+        return False
+    if allowed_ids is None or canon != "auto_follow":
+        return True
+    try:
+        await _sls.assert_automation_smart_list_access(
+            s,
+            rule.account_id,
+            "auto_follow",
+            _payload_of(rule, strip_internal=False),
+            allowed_account_ids=allowed_ids,
+            require_live_list=False,
+        )
+        return True
+    except _sls.SmartListAccessError:
+        return False
 
 
 def _iso(dt: datetime | None) -> str | None:
     return dt.isoformat() if dt else None
 
 
-async def _last_run(s, account_id: str, kind: str) -> AutomationRun | None:
+def _strict_json_dict(raw: str | None) -> dict[str, Any] | None:
+    """Decode a stored JSON text strictly as a dict; return None on empty,
+    malformed, or non-object JSON so scope stamping never coerces corrupt rows
+    into executable `{}` payloads."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _is_sqlite(s) -> bool:
+    bind = getattr(s, "bind", None)
+    if bind is None and hasattr(s, "get_bind"):
+        try:
+            bind = s.get_bind()
+        except Exception:
+            bind = None
+    return bind is not None and bind.dialect.name == "sqlite"
+
+
+def _rule_snapshot(
+    r: AutomationRule, created_at_raw: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "id": int(r.id),
+        "account_id": str(r.account_id),
+        "kind": r.kind,
+        "name": r.name,
+        "trigger_json": r.trigger_json,
+        "steps_json": r.steps_json,
+        "is_enabled": bool(r.is_enabled),
+        "quiet_hours_json": r.quiet_hours_json,
+        "frequency_caps_json": r.frequency_caps_json,
+        "created_at": r.created_at,
+        "created_at_raw": created_at_raw,
+    }
+
+
+def _rule_cas_where(snap: dict[str, Any], *, is_sqlite: bool) -> list[Any]:
+    conds: list[Any] = [
+        AutomationRule.id == snap["id"],
+        AutomationRule.account_id == snap["account_id"],
+        AutomationRule.kind == snap["kind"],
+        AutomationRule.name == snap["name"],
+        AutomationRule.trigger_json == snap["trigger_json"],
+        AutomationRule.steps_json == snap["steps_json"],
+        AutomationRule.is_enabled.is_(snap["is_enabled"]),
+        (
+            AutomationRule.quiet_hours_json.is_(None)
+            if snap["quiet_hours_json"] is None
+            else AutomationRule.quiet_hours_json == snap["quiet_hours_json"]
+        ),
+        (
+            AutomationRule.frequency_caps_json.is_(None)
+            if snap["frequency_caps_json"] is None
+            else AutomationRule.frequency_caps_json == snap["frequency_caps_json"]
+        ),
+    ]
+    if is_sqlite and snap["created_at_raw"] is not None:
+        conds.append(cast(AutomationRule.created_at, String) == snap["created_at_raw"])
+    elif snap["created_at"] is None:
+        conds.append(AutomationRule.created_at.is_(None))
+    else:
+        conds.append(AutomationRule.created_at == snap["created_at"])
+    return conds
+
+
+async def _stamp_pending_rule_jobs(s, account_id: str, rule_id: int) -> None:
+    """Propagate `_smart_list_org_denied` onto any valid pending ScheduledJob
+    for this rule, leaving malformed/empty/non-object payloads untouched."""
+    jobs = (
+        await s.execute(
+            select(ScheduledJob).where(
+                ScheduledJob.account_id == str(account_id),
+                ScheduledJob.rule_id == int(rule_id),
+                ScheduledJob.kind.in_(kind_family("auto_follow")),
+                ScheduledJob.status == "pending",
+            )
+        )
+    ).scalars().all()
+    for job in jobs:
+        orig_raw = job.payload_json
+        jp = _strict_json_dict(orig_raw)
+        if jp is None:
+            continue
+        if not jp.get(_sls.SMART_LIST_ORG_DENIED_KEY):
+            jp[_sls.SMART_LIST_ORG_DENIED_KEY] = True
+            await s.execute(
+                update(ScheduledJob)
+                .where(
+                    ScheduledJob.id == job.id,
+                    ScheduledJob.account_id == str(account_id),
+                    ScheduledJob.rule_id == int(rule_id),
+                    ScheduledJob.kind == job.kind,
+                    ScheduledJob.status == "pending",
+                    ScheduledJob.payload_json == orig_raw,
+                )
+                .values(payload_json=json.dumps(jp))
+                .execution_options(synchronize_session=False)
+            )
+
+
+async def _last_run(
+    s, account_id: str, kind: str, *, allow_org_runs: bool = True,
+) -> AutomationRun | None:
+    q = select(AutomationRun).where(
+        AutomationRun.account_id == account_id, AutomationRun.kind == kind)
+    if not allow_org_runs:
+        q = q.where(~_sls.org_scoped_run_cond())
     return (
         await s.execute(
-            select(AutomationRun)
-            .where(AutomationRun.account_id == account_id, AutomationRun.kind == kind)
-            .order_by(AutomationRun.started_at.desc())
-            .limit(1)
+            q.order_by(AutomationRun.started_at.desc(), AutomationRun.id.desc()).limit(1)
         )
     ).scalars().first()
 
@@ -724,7 +992,9 @@ async def _has_pending_job(s, account_id: str, kind: str) -> bool:
     return row is not None
 
 
-async def _serialize(s, rule: AutomationRule) -> dict[str, Any]:
+async def _serialize(
+    s, rule: AutomationRule, *, allowed_ids: set[str] | None = None,
+) -> dict[str, Any]:
     """One rule + live status (last run, next-due estimate, pending job).
 
     A legacy-kind row (migration 0062 not yet run on its DB) serializes under
@@ -733,11 +1003,18 @@ async def _serialize(s, rule: AutomationRule) -> dict[str, Any]:
     UI's kind catalog only knows live names."""
     kind = canonical_kind(rule.kind)
     every = _every_seconds_of(rule)
-    last = await _last_run(s, rule.account_id, kind)
+    allow_org_runs = True
+    if allowed_ids is not None and kind == "auto_follow":
+        allow_org_runs = await _sls.can_access_org_scope(
+            rule.account_id, allowed_account_ids=allowed_ids, session=s,
+        )
+    last = await _last_run(s, rule.account_id, kind, allow_org_runs=allow_org_runs)
     next_due: str | None = None
     if rule.is_enabled and every:
         base = last.started_at if last else datetime.utcnow()
         next_due = _iso(base + timedelta(seconds=every))
+    import subscriber_roster as _sr
+    plat = _sr.account_platform(rule.account_id)
     return {
         "id": rule.id,
         "account_id": rule.account_id,
@@ -752,7 +1029,7 @@ async def _serialize(s, rule: AutomationRule) -> dict[str, Any]:
         "is_enabled": rule.is_enabled,
         "every_seconds": every,
         "trigger": _trigger_of(rule),
-        "payload": _payload_of(rule),
+        "payload": _sls.wire_safe_json_ids(_payload_of(rule), platform=plat),
         "quiet_hours": json.loads(rule.quiet_hours_json) if rule.quiet_hours_json else None,
         "created_at": _iso(rule.created_at),
         "last_run": None if last is None else {
@@ -760,7 +1037,7 @@ async def _serialize(s, rule: AutomationRule) -> dict[str, Any]:
             "started_at": _iso(last.started_at),
             "completed_at": _iso(last.completed_at),
             "error_text": last.error_text,
-            "stats": _safe_json(last.stats_json),
+            "stats": _sls.wire_safe_json_ids(_safe_json(last.stats_json), platform=plat),
         },
         "next_due_at": next_due,
         "has_pending_job": await _has_pending_job(s, rule.account_id, kind),
@@ -798,6 +1075,9 @@ async def ensure_kind_rule(
     s, account_id: str, kind: str, *, enable: bool,
     name: str | None = None, every_seconds: int | None = None,
     steps: dict[str, Any] | None = None,
+    selected_out: list[AutomationRule] | None = None,
+    selected_snaps_out: list[dict[str, Any]] | None = None,
+    apply_existing: bool = True,
 ) -> str:
     """Find-or-create the account's rule for `kind` and set its switch.
 
@@ -829,22 +1109,30 @@ async def ensure_kind_rule(
     Returns "created" | "updated" | "parked" | "unchanged" (for the log line).
     """
     kind = canonical_kind(kind)
-    rules = list((await s.execute(
-        select(AutomationRule).where(
+    rule_pairs = list((await s.execute(
+        select(
+            AutomationRule,
+            cast(AutomationRule.created_at, String).label("created_at_raw"),
+        ).where(
             AutomationRule.account_id == str(account_id),
             AutomationRule.kind.in_(kind_family(kind)),
         ).order_by(AutomationRule.id)
-    )).scalars())
+    )).all())
 
     if not enable:
-        running = [r for r in rules if r.is_enabled]
-        for r in running:
-            r.is_enabled = False
+        running = [(r, raw_c) for r, raw_c in rule_pairs if r.is_enabled]
+        if selected_out is not None:
+            selected_out.extend(r for r, _ in running)
+        if selected_snaps_out is not None:
+            selected_snaps_out.extend(_rule_snapshot(r, raw_c) for r, raw_c in running)
+        if apply_existing:
+            for r, _ in running:
+                r.is_enabled = False
         return "parked" if running else "unchanged"
 
     meta = _CATALOG.get(kind) or {}
-    if not rules:
-        s.add(AutomationRule(
+    if not rule_pairs:
+        created = AutomationRule(
             account_id=str(account_id), kind=kind,
             name=(name or meta.get("label") or kind),
             trigger_json=json.dumps({"every_seconds": int(
@@ -852,23 +1140,36 @@ async def ensure_kind_rule(
                 else meta.get("cadence_default_s") or _FALLBACK_EVERY_S)}),
             steps_json=json.dumps(steps if steps is not None
                                   else _CREATE_PAYLOAD.get(kind, {})),
-            is_enabled=True))
+            is_enabled=True)
+        s.add(created)
+        if selected_out is not None:
+            selected_out.append(created)
         return "created"
 
-    rule = next((r for r in rules if r.is_enabled), rules[0])
+    rule, raw_c = next(
+        ((r, c) for r, c in rule_pairs if r.is_enabled), rule_pairs[0],
+    )
+    if selected_out is not None:
+        selected_out.append(rule)
+    if selected_snaps_out is not None:
+        selected_snaps_out.append(_rule_snapshot(rule, raw_c))
     changed = not rule.is_enabled
-    rule.is_enabled = True
+    if apply_existing:
+        rule.is_enabled = True
     if name and rule.name != name:
-        rule.name = name
+        if apply_existing:
+            rule.name = name
         changed = True
     if every_seconds is not None:
         trigger = json.dumps({"every_seconds": int(every_seconds)})
         changed = changed or rule.trigger_json != trigger
-        rule.trigger_json = trigger
+        if apply_existing:
+            rule.trigger_json = trigger
     if steps is not None:
         payload = json.dumps(steps)
         changed = changed or rule.steps_json != payload
-        rule.steps_json = payload
+        if apply_existing:
+            rule.steps_json = payload
     return "updated" if changed else "unchanged"
 
 
@@ -882,6 +1183,7 @@ async def list_kinds() -> dict[str, Any]:
 
 @router.get("/admin/automation-rules")
 async def list_rules(account_id: str | None = Query(None)) -> dict[str, Any]:
+    allowed_ids = assert_principal()
     account_ids = clamp_account_filter(account_id)
     async with get_session() as s:
         q = select(AutomationRule)
@@ -889,7 +1191,8 @@ async def list_rules(account_id: str | None = Query(None)) -> dict[str, Any]:
             q = q.where(AutomationRule.account_id.in_(account_ids))
         q = q.order_by(AutomationRule.kind, AutomationRule.id)
         rules = (await s.execute(q)).scalars().all()
-        return {"rules": [await _serialize(s, r) for r in rules]}
+        visible = [r for r in rules if await _rule_visible_to_caller(s, r, allowed_ids)]
+        return {"rules": [await _serialize(s, r, allowed_ids=allowed_ids) for r in visible]}
 
 
 class KindSwitch(BaseModel):
@@ -908,12 +1211,93 @@ async def switch_kind(body: KindSwitch = Body(...)) -> dict[str, Any]:
     them left the account half-off. `ensure_kind_rule` is that decision, made once
     and applied inside a single transaction.
     """
+    allowed_ids = assert_principal()
     assert_account_owned(body.account_id)
     kind = canonical_kind(body.kind)
+    _forbid_system_kind(kind)
     if not is_registered(kind):
         raise HTTPException(422, f"unknown automation kind {body.kind!r}")
     async with get_session() as s:
-        action = await ensure_kind_rule(s, body.account_id, kind, enable=body.enable)
+        if body.enable:
+            await _assert_reply_owner_allows_enable(s, body.account_id, kind)
+        selected_rows: list[AutomationRule] = []
+        selected_snaps: list[dict[str, Any]] = []
+        action = await ensure_kind_rule(
+            s,
+            body.account_id,
+            kind,
+            enable=body.enable,
+            selected_out=selected_rows,
+            selected_snaps_out=selected_snaps,
+            apply_existing=False,
+        )
+        needs_org_stamp = False
+        if kind == "auto_follow":
+            # Authorize and validate the exact row(s) selected by ensure_kind_rule
+            # from its single read under no_autoflush so any 403/422 rolls back
+            # without flushing unvalidated writes.
+            with s.no_autoflush:
+                if allowed_ids is not None:
+                    for r in selected_rows:
+                        await _assert_rule_smart_list_auth(
+                            s, r.account_id, kind, _payload_of(r, strip_internal=False),
+                            allowed_ids=allowed_ids, require_live_list=False,
+                        )
+                if body.enable and action != "created":
+                    for r in selected_rows:
+                        strict_p = _strict_json_dict(r.steps_json)
+                        if strict_p is None:
+                            raise HTTPException(
+                                422,
+                                "auto_follow rule has malformed steps_json — update its payload before enabling",
+                            )
+                        try:
+                            _sls.validate_auto_follow_targets(strict_p)
+                        except _sls.SmartListRuleError as e:
+                            _raise_smart_list_http(e)
+                if body.enable and allowed_ids is not None:
+                    org_ok = await _sls.can_access_org_scope(
+                        body.account_id, allowed_account_ids=allowed_ids, session=s,
+                    )
+                    needs_org_stamp = not org_ok
+        if action == "created":
+            created = selected_rows[0]
+            if kind == "auto_follow" and needs_org_stamp:
+                raw_p = _strict_json_dict(created.steps_json)
+                if raw_p is not None and not raw_p.get(_sls.SMART_LIST_ORG_DENIED_KEY):
+                    raw_p[_sls.SMART_LIST_ORG_DENIED_KEY] = True
+                    created.steps_json = json.dumps(raw_p)
+            await s.flush()
+        else:
+            # Conditional CAS updates against the full observed identity so a
+            # concurrent DELETE + INSERT reusing the same SQLite rowid aborts
+            # with 409 instead of overwriting an unrelated replacement rule.
+            sqlite = _is_sqlite(s)
+            for snap in selected_snaps:
+                vals: dict[str, Any] = {}
+                if bool(body.enable) != snap["is_enabled"]:
+                    vals["is_enabled"] = bool(body.enable)
+                stamp_jobs = False
+                if kind == "auto_follow" and body.enable and needs_org_stamp:
+                    stamp_jobs = True
+                    raw_p = _strict_json_dict(snap["steps_json"])
+                    if raw_p is not None and not raw_p.get(_sls.SMART_LIST_ORG_DENIED_KEY):
+                        raw_p[_sls.SMART_LIST_ORG_DENIED_KEY] = True
+                        vals["steps_json"] = json.dumps(raw_p)
+                cas_vals = vals if vals else {"is_enabled": snap["is_enabled"]}
+                res = await s.execute(
+                    update(AutomationRule)
+                    .where(*_rule_cas_where(snap, is_sqlite=sqlite))
+                    .values(**cas_vals)
+                    .execution_options(synchronize_session=False)
+                )
+                if res.rowcount != 1:
+                    raise HTTPException(
+                        409,
+                        "automation rule changed concurrently; retry",
+                    )
+                if stamp_jobs:
+                    await _stamp_pending_rule_jobs(s, snap["account_id"], snap["id"])
     log.info("automation_kind_switch account=%s kind=%s enable=%s action=%s",
              body.account_id, kind, body.enable, action)
     return {"account_id": body.account_id, "kind": kind,
@@ -922,10 +1306,12 @@ async def switch_kind(body: KindSwitch = Body(...)) -> dict[str, Any]:
 
 @router.post("/admin/automation-rules")
 async def create_rule(body: RuleCreate = Body(...)) -> dict[str, Any]:
+    allowed_ids = assert_principal()
     assert_account_owned(body.account_id)
     # Canonical at the write boundary: a caller still sending a retired kind
     # name gets the live rule, never a fresh legacy row.
     kind = canonical_kind(body.kind)
+    _forbid_system_kind(kind)
     if not is_registered(kind):
         raise HTTPException(422, f"unknown automation kind {body.kind!r}")
     trigger = (_validate_trigger(body.trigger) if body.trigger is not None
@@ -935,24 +1321,36 @@ async def create_rule(body: RuleCreate = Body(...)) -> dict[str, Any]:
     name = (body.name or "").strip() or kind
 
     async with get_session() as s:
+        if body.is_enabled:
+            await _assert_reply_owner_allows_enable(s, body.account_id, kind)
+        validated_uid = await _assert_rule_smart_list_auth(
+            s, body.account_id, kind, payload,
+            allowed_ids=allowed_ids, require_live_list=True,
+        )
+        payload = _sls.pin_auto_follow_smart_list_uid(kind, payload, validated_uid)
+        stamped_payload = await _stamp_payload_scope(
+            s, body.account_id, kind, payload, allowed_ids,
+        )
         rule = AutomationRule(
             account_id=body.account_id,
             name=name,
             kind=kind,
             trigger_json=json.dumps(trigger),
-            steps_json=json.dumps(payload),
+            steps_json=json.dumps(stamped_payload),
             quiet_hours_json=json.dumps(quiet) if quiet else None,
             is_enabled=bool(body.is_enabled),
         )
         s.add(rule)
         await s.flush()
-        out = await _serialize(s, rule)
+        out = await _serialize(s, rule, allowed_ids=allowed_ids)
     log.info("automation_rule_created id=%s account=%s kind=%s enabled=%s",
              out["id"], body.account_id, body.kind, body.is_enabled)
     return out
 
 
 async def _load_owned(s, rule_id: int) -> AutomationRule:
+    if isinstance(rule_id, bool) or rule_id <= 0 or rule_id > _sls.MAX_INT64:
+        raise HTTPException(404, "rule not found")
     rule = await s.get(AutomationRule, rule_id)
     if rule is None:
         raise HTTPException(404, "rule not found")
@@ -960,38 +1358,155 @@ async def _load_owned(s, rule_id: int) -> AutomationRule:
     return rule
 
 
+async def _load_owned_with_snap(s, rule_id: int) -> tuple[AutomationRule, dict[str, Any]]:
+    if isinstance(rule_id, bool) or rule_id <= 0 or rule_id > _sls.MAX_INT64:
+        raise HTTPException(404, "rule not found")
+    row = (await s.execute(
+        select(
+            AutomationRule,
+            cast(AutomationRule.created_at, String).label("created_at_raw"),
+        ).where(AutomationRule.id == rule_id)
+    )).first()
+    if row is None:
+        raise HTTPException(404, "rule not found")
+    rule, raw_created = row
+    assert_account_owned(rule.account_id)
+    return rule, _rule_snapshot(rule, raw_created)
+
+
 @router.patch("/admin/automation-rules/{rule_id}")
 async def update_rule(rule_id: int, body: RulePatch = Body(...)) -> dict[str, Any]:
+    allowed_ids = assert_principal()
     async with get_session() as s:
-        rule = await _load_owned(s, rule_id)
+        rule, orig_snap = await _load_owned_with_snap(s, rule_id)
+        kind = canonical_kind(rule.kind)
+        _forbid_system_kind(kind)
+        if body.is_enabled:
+            await _assert_reply_owner_allows_enable(s, rule.account_id, kind)
+        await _assert_rule_smart_list_auth(
+            s, rule.account_id, kind, _payload_of(rule, strip_internal=False),
+            allowed_ids=allowed_ids, require_live_list=False,
+        )
+        values: dict[str, Any] = {}
+        stamp_jobs = False
         if body.name is not None:
             nm = body.name.strip()
             if not nm:
                 raise HTTPException(422, "name cannot be blank")
-            rule.name = nm
+            values["name"] = nm
         if body.trigger is not None:
-            rule.trigger_json = json.dumps(_validate_trigger(body.trigger))
+            values["trigger_json"] = json.dumps(_validate_trigger(body.trigger))
         elif body.every_seconds is not None:
-            rule.trigger_json = json.dumps({"every_seconds": _validate_every(body.every_seconds)})
+            values["trigger_json"] = json.dumps({"every_seconds": _validate_every(body.every_seconds)})
         if body.payload is not None:
-            rule.steps_json = json.dumps(
-                _validate_payload_for_kind(canonical_kind(rule.kind), body.payload))
+            orig_payload = _payload_of(rule, strip_internal=False)
+            new_payload = _validate_payload_for_kind(kind, body.payload)
+            if kind == "auto_follow":
+                orig_t = orig_payload.get("targets") if isinstance(orig_payload.get("targets"), dict) else {}
+                new_t = new_payload.get("targets") if isinstance(new_payload.get("targets"), dict) else {}
+                orig_sid = orig_t.get("smart_list_id")
+                new_sid = new_t.get("smart_list_id")
+                orig_uid = orig_t.get("smart_list_uid")
+                has_orig_uid = isinstance(orig_uid, str) and bool(orig_uid.strip())
+                # Carry forward the existing pinned uid ONLY when `smart_list_uid`
+                # is genuinely absent from `new_t` (so explicitly malformed values
+                # like true/null/1/"" reach validation and return 422), while still
+                # refusing silent rebind of an unpinned legacy rule (409).
+                if "smart_list_uid" not in new_t and new_sid is not None and orig_sid == new_sid:
+                    if not has_orig_uid:
+                        raise HTTPException(
+                            409,
+                            "existing Smart List target is unpinned — re-select the Smart List with its uid to rebind",
+                        )
+                    # Carry the existing pinned uid through validation so a stale
+                    # or orphaned pin cannot be cleared by omitting smart_list_uid.
+                    new_payload = dict(new_payload)
+                    new_payload["targets"] = {**new_t, "smart_list_uid": orig_uid.strip()}
+            validated_uid = await _assert_rule_smart_list_auth(
+                s, rule.account_id, kind, new_payload,
+                allowed_ids=allowed_ids, require_live_list=True,
+            )
+            new_payload = _sls.pin_auto_follow_smart_list_uid(
+                kind, new_payload, validated_uid,
+            )
+            stamped = await _stamp_payload_scope(
+                s, rule.account_id, kind, new_payload, allowed_ids,
+            )
+            values["steps_json"] = json.dumps(stamped)
+            if stamped.get(_sls.SMART_LIST_ORG_DENIED_KEY):
+                stamp_jobs = True
         if body.quiet_hours is not None:   # [0,0] clears, [s,e] sets
             quiet = _validate_quiet_hours(body.quiet_hours)
-            rule.quiet_hours_json = json.dumps(quiet) if quiet else None
+            values["quiet_hours_json"] = json.dumps(quiet) if quiet else None
         if body.is_enabled is not None:
-            rule.is_enabled = bool(body.is_enabled)
-        await s.flush()
-        out = await _serialize(s, rule)
+            values["is_enabled"] = bool(body.is_enabled)
+        if (
+            body.payload is None
+            and kind == "auto_follow"
+            and (
+                body.is_enabled is True
+                or body.trigger is not None
+                or body.every_seconds is not None
+                or body.quiet_hours is not None
+            )
+        ):
+            strict_p = _strict_json_dict(orig_snap["steps_json"])
+            if strict_p is None:
+                raise HTTPException(
+                    422,
+                    "auto_follow rule has malformed steps_json — provide a valid payload",
+                )
+            try:
+                _sls.validate_auto_follow_targets(strict_p)
+            except _sls.SmartListRuleError as e:
+                _raise_smart_list_http(e)
+            if allowed_ids is not None:
+                org_ok = await _sls.can_access_org_scope(
+                    rule.account_id, allowed_account_ids=allowed_ids, session=s,
+                )
+                if not org_ok:
+                    if not strict_p.get(_sls.SMART_LIST_ORG_DENIED_KEY):
+                        strict_p[_sls.SMART_LIST_ORG_DENIED_KEY] = True
+                        values["steps_json"] = json.dumps(strict_p)
+                    stamp_jobs = True
+        cas_vals = values if values else {"is_enabled": orig_snap["is_enabled"]}
+        res = await s.execute(
+            update(AutomationRule)
+            .where(*_rule_cas_where(orig_snap, is_sqlite=_is_sqlite(s)))
+            .values(**cas_vals)
+            .execution_options(synchronize_session=False)
+        )
+        if res.rowcount != 1:
+            raise HTTPException(409, "automation rule changed concurrently; retry")
+        if stamp_jobs:
+            await _stamp_pending_rule_jobs(s, orig_snap["account_id"], orig_snap["id"])
+        s.expire(rule)
+        refreshed = await s.get(AutomationRule, rule_id)
+        if refreshed is None:
+            raise HTTPException(409, "automation rule changed concurrently; retry")
+        out = await _serialize(s, refreshed, allowed_ids=allowed_ids)
     log.info("automation_rule_updated id=%s enabled=%s", rule_id, out["is_enabled"])
     return out
 
 
 @router.delete("/admin/automation-rules/{rule_id}")
 async def delete_rule(rule_id: int) -> dict[str, Any]:
+    allowed_ids = assert_principal()
     async with get_session() as s:
-        rule = await _load_owned(s, rule_id)
-        await s.delete(rule)
+        rule, orig_snap = await _load_owned_with_snap(s, rule_id)
+        _forbid_system_kind(rule.kind)
+        await _assert_rule_smart_list_auth(
+            s, rule.account_id, canonical_kind(rule.kind),
+            _payload_of(rule, strip_internal=False),
+            allowed_ids=allowed_ids, require_live_list=False,
+        )
+        res = await s.execute(
+            delete(AutomationRule)
+            .where(*_rule_cas_where(orig_snap, is_sqlite=_is_sqlite(s)))
+            .execution_options(synchronize_session=False)
+        )
+        if res.rowcount != 1:
+            raise HTTPException(409, "automation rule changed concurrently; retry")
     log.info("automation_rule_deleted id=%s", rule_id)
     return {"deleted": rule_id}
 
@@ -1004,12 +1519,37 @@ async def run_now(rule_id: int) -> dict[str, Any]:
     a job is already pending for this (account, kind) — the executor dedups."""
     from automation_executor import enqueue_job, wake_supervisor  # local: avoid load cycle
 
+    allowed_ids = assert_principal()
     async with get_session() as s:
         rule = await _load_owned(s, rule_id)
         # Canonical, matching _serialize — a legacy rule must not LIST as the
         # live kind and then answer run-now with the retired token.
         account_id, kind = rule.account_id, canonical_kind(rule.kind)
-        payload = _payload_of(rule)
+        _forbid_system_kind(kind)
+        raw_payload = _payload_of(rule, strip_internal=False)
+        await _assert_rule_smart_list_auth(
+            s, account_id, kind, raw_payload,
+            allowed_ids=allowed_ids, require_live_list=False,
+        )
+        if kind == "auto_follow":
+            if not isinstance(rule.steps_json, str) or not rule.steps_json.strip():
+                raise HTTPException(422, "rule steps_json is empty or missing")
+            try:
+                strict_payload = json.loads(rule.steps_json)
+            except (TypeError, ValueError) as e:
+                raise HTTPException(422, f"rule steps_json is not valid JSON: {e}") from e
+            try:
+                _sls.validate_auto_follow_targets(strict_payload)
+            except _sls.SmartListRuleError as e:
+                _raise_smart_list_http(e)
+        payload = await _stamp_payload_scope(
+            s, account_id, kind, raw_payload, allowed_ids,
+        )
+
+    from automations import _reply_owner
+    ok, _ep, why = await _reply_owner.account_allows_kind(account_id, kind, fresh=True)
+    if not ok:
+        raise HTTPException(409, f"cannot run {kind} under current reply_owner ({why})")
 
     job_id = await enqueue_job(account_id, kind, payload=payload, rule_id=rule_id)
     wake_supervisor()  # drain NOW (W7 pattern) — don't wait for the 30s poll tick
@@ -1035,11 +1575,26 @@ async def enqueue_one_shot(
     immediate job (no `run_at`) the supervisor is woken right after enqueue so it
     drains and runs in ~5ms instead of waiting up to a 30s poll tick.
     `run_at` schedules it for the future; omitted = immediate."""
+    allowed_ids = assert_principal()
     assert_account_owned(body.account_id)
     kind = canonical_kind(body.kind)
+    _forbid_system_kind(kind)
     if not is_registered(kind):
         raise HTTPException(422, f"unknown automation kind {body.kind!r}")
+    from automations import _reply_owner
+    ok, _ep, why = await _reply_owner.account_allows_kind(body.account_id, kind, fresh=True)
+    if not ok:
+        raise HTTPException(409, f"cannot enqueue {kind} under current reply_owner ({why})")
     payload = _validate_payload_for_kind(kind, body.payload)
+    async with get_session() as s:
+        validated_uid = await _assert_rule_smart_list_auth(
+            s, body.account_id, kind, payload,
+            allowed_ids=allowed_ids, require_live_list=True,
+        )
+        payload = _sls.pin_auto_follow_smart_list_uid(kind, payload, validated_uid)
+        payload = await _stamp_payload_scope(
+            s, body.account_id, kind, payload, allowed_ids,
+        )
     # Attribute the job to the acting employee when the picker piped a header.
     employee_id: int | None = None
     try:

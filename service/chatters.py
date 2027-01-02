@@ -243,6 +243,29 @@ async def allowed_folder_ids_for_chatter(account_id: str) -> "frozenset[int] | N
     return frozenset(r[0] for r in rows)
 
 
+async def assert_whole_vault_access(account_id: str | None) -> None:
+    """403 a folder-restricted chatter on a route that reads or writes vault
+    media without a folder filter. Call it next to `assert_account_owned`.
+
+    None = the request named no account: a folder restriction on ANY account
+    refuses."""
+    if account_id is not None:
+        restricted = await allowed_folder_ids_for_chatter(account_id) is not None
+    else:
+        actor = current_actor()
+        if actor is None or actor.kind != "chatter":
+            return
+        async with get_session() as s:
+            restricted = (await s.execute(
+                select(ChatterFolderAccess.folder_id)
+                .where(ChatterFolderAccess.chatter_id == actor.id)
+                .limit(1)
+            )).first() is not None
+    if restricted:
+        raise HTTPException(
+            403, "folder-restricted chatter cannot access the whole vault")
+
+
 async def _load_identity_and_seen(
     s, chatter_id: str,
 ) -> tuple["ChatterIdentity | None", datetime | None]:
@@ -339,6 +362,7 @@ class OwnerAccountDTO(BaseModel):
     account_id: str
     nickname: str | None = None
     color: str | None = None
+    platform: str = "onlyfans"
 
 
 class OwnerDTO(BaseModel):
@@ -351,6 +375,7 @@ class FlatAccountDTO(BaseModel):
     account_id: str
     nickname: str | None = None
     color: str | None = None
+    platform: str = "onlyfans"
     owner_id: str
     owner_username: str
     # Mirrors the owner-side /admin/accounts stamp. A chatter cannot REPAIR a
@@ -464,6 +489,12 @@ async def register(
         invite.used_by_chatter_id = new_id
         await s.flush()
 
+    from auth import (
+        COOKIE_NAME as _USER_COOKIE_NAME,
+        IMPERSONATE_COOKIE_NAME as _IMPERSONATE_COOKIE_NAME,
+    )
+    response.delete_cookie(_USER_COOKIE_NAME, samesite="lax")
+    response.delete_cookie(_IMPERSONATE_COOKIE_NAME, samesite="lax")
     _set_session_cookie(response, new_id)
     identity = await _load_identity_from_db(new_id)
     return await _me_response(identity)
@@ -539,7 +570,8 @@ async def me_accounts() -> list[FlatAccountDTO]:
 
 
 class FolderAccessDTO(BaseModel):
-    folder_id: int
+    # str on the way out: Fansly ids pass 2^53 and a JS number rounds them.
+    folder_id: str
     folder_name: str | None = None
 
 
@@ -577,10 +609,10 @@ async def me_folder_access(account_id: str = Query(..., min_length=1)) -> Folder
                 ChatterFolderAccess.account_id == account_id,
             )
         )).all()
-    folders = sorted(
-        (FolderAccessDTO(folder_id=fid, folder_name=fname) for fid, fname in rows),
-        key=lambda f: ((f.folder_name or "").lower(), f.folder_id),
-    )
+    folders = [
+        FolderAccessDTO(folder_id=str(fid), folder_name=fname)
+        for fid, fname in sorted(rows, key=lambda r: ((r[1] or "").lower(), r[0]))
+    ]
     return FolderAccessResp(
         account_id=account_id,
         restricted=bool(folders),
@@ -639,6 +671,7 @@ async def _owners_for(c: "ChatterIdentity") -> list[OwnerDTO]:
         # away from the chatter, so the picker only lists allowed models.
         restrictions = await _account_restrictions_for(s, c.id)
 
+    import subscriber_roster as _sr
     grouped: dict[str, list[OwnerAccountDTO]] = {uid: [] for uid in c.owner_user_ids}
     for r in acct_rows:
         limit = restrictions.get(r.user_id)
@@ -648,6 +681,7 @@ async def _owners_for(c: "ChatterIdentity") -> list[OwnerDTO]:
             account_id=r.account_id,
             nickname=r.nickname,
             color=r.color,
+            platform=_sr.account_platform(r.account_id),
         ))
     # Sort accounts within each owner; sort owners by username.
     out: list[OwnerDTO] = []
@@ -684,6 +718,7 @@ async def _flat_accounts_for(c: "ChatterIdentity") -> list[FlatAccountDTO]:
     # account in their UserAccount table (cross-grant), the chatter sees
     # it exactly once. The owner_username displayed is the alphabetically
     # first owner's — a deterministic, audit-friendly choice.
+    import subscriber_roster as _sr
     seen: dict[str, FlatAccountDTO] = {}
     for r in rows:
         limit = restrictions.get(r.user_id)
@@ -696,6 +731,7 @@ async def _flat_accounts_for(c: "ChatterIdentity") -> list[FlatAccountDTO]:
                 account_id=r.account_id,
                 nickname=r.nickname,
                 color=r.color,
+                platform=_sr.account_platform(r.account_id),
                 owner_id=r.user_id,
                 owner_username=r.username or r.user_id,
                 session_dead_at=health.at,
@@ -730,7 +766,11 @@ _CHATTER_BLOCKED_ADMIN_PREFIXES: tuple[str, ...] = (
     "/admin/audit",        # multi-tenant audit log
     "/admin/secrets",      # the SERVER's house keys — founder-only
     "/admin/webhooks",     # relay-wide event forwarding — master-only
+    "/admin/webhook-config",
+    "/admin/login/remote",
     "/admin/my-llm-keys",  # an agency's own LLM keys — the OWNER's, never a chatter's
+    "/admin/script-chatter",  # owner-only sibling Script Chatter engine config, switching & captions
+    "/admin/test-fan",     # the owner's sandbox chat with the account's automations
 )
 
 
@@ -1090,13 +1130,16 @@ class FolderGrant(BaseModel):
 
 
 class AccessResp(BaseModel):
-    # This owner's account allowlist for the chatter (empty = all of this
-    # owner's accounts).
+    # This owner's account allowlist for the chatter, minus accounts the owner
+    # no longer holds.
     account_ids: list[str]
+    # False = no limit. True with empty account_ids = limited to accounts the
+    # owner has since given away: the chatter sees none of the owner's models.
+    accounts_limited: bool
     # {account_id: [folder_id, ...]} — this owner's folder allowlists,
     # only for accounts the owner owns. Empty list for an account = all
     # folders.
-    folder_access: dict[str, list[int]]
+    folder_access: dict[str, list[str]]
 
 
 class _AccountAccessBody(BaseModel):
@@ -1133,7 +1176,7 @@ async def _assert_linked(s, chatter_id: str, owner_id: str) -> None:
 @admin_router.get("/{chatter_id}/access", response_model=AccessResp)
 async def get_chatter_access(chatter_id: str) -> AccessResp:
     """This owner's visibility grants for one linked chatter — the account
-    allowlist (empty = all of this owner's models) plus the per-account
+    allowlist (`accounts_limited` false = all of this owner's models) plus the per-account
     folder allowlists (only for accounts this owner owns)."""
     actor = assert_owner()
     async with get_session() as s:
@@ -1157,17 +1200,18 @@ async def get_chatter_access(chatter_id: str) -> AccessResp:
                     ChatterFolderAccess.account_id.in_(list(actor.account_ids)),
                 )
             )).all()
-    folder_access: dict[str, list[int]] = {}
+    folder_access: dict[str, list[str]] = {}
     for aid, fid in fa_rows:
-        folder_access.setdefault(aid, []).append(fid)
+        folder_access.setdefault(aid, []).append(str(fid))
     # Scope the account allowlist to accounts this owner STILL owns. A model
-    # transfer (or a revoked grant) can leave orphaned chatter_account_access
+    # transfer (or a revoked grant) keeps the chatter_account_access
     # rows for an account the owner no longer holds; surfacing one seeds the
     # editor's "Limit models" set, and "Save access" then re-sends that now-
     # foreign id → 403 "account X is not one of yours". Mirrors the
     # folder_access scoping above.
     return AccessResp(
         account_ids=[r[0] for r in acct_rows if r[0] in actor.account_ids],
+        accounts_limited=bool(acct_rows),
         folder_access=folder_access,
     )
 
@@ -1236,5 +1280,5 @@ async def put_chatter_folder_access(
         "ok": True,
         "chatter_id": chatter_id,
         "account_id": body.account_id,
-        "folder_ids": sorted(by_id.keys()),
+        "folder_ids": [str(fid) for fid in sorted(by_id)],
     }

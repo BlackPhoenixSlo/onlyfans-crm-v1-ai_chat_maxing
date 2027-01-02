@@ -23,7 +23,7 @@ interface BulkResult {
   errors: Array<{ line: number; text_redacted: string; reason: string }>;
 }
 
-interface ProxiesResp {
+export interface ProxiesResp {
   proxies: Array<
     ProxyMeta & {
       // Backend now returns a list (many accounts may share a proxy);

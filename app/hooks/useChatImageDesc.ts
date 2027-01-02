@@ -33,6 +33,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { relay } from "@/lib/relay";
 import { type FanId } from "@/lib/fanId";
+import { identityGuard } from "@/lib/rqPersistSync";
 
 export interface ImageDescResponse {
   by_msg_id: Record<string, string>;
@@ -77,8 +78,9 @@ export function useDescribeImage(accountId: string | null, fanId: FanId | null) 
         {},
       );
     },
-    onSuccess: (data, vars) => {
-      if (!data?.image_desc) return;
+    onMutate: identityGuard,
+    onSuccess: (data, vars, sameLogin) => {
+      if (!data?.image_desc || !sameLogin()) return;
       qc.setQueriesData<ImageDescResponse>(
         { queryKey: ["msg-image-desc", accountId, fanId] },
         (prev) => ({

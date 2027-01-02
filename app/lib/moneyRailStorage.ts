@@ -8,6 +8,7 @@
  * instead of component state.
  */
 
+import { onStorageReset } from "./cachedStorage";
 import { persistJSON, readJSON } from "./persist";
 import type { FanId } from "@/lib/fanId";
 
@@ -127,6 +128,13 @@ export function readSettings(): RailSettings {
 
 export const SETTINGS_EVENT = "chatterly:money-rail:settings";
 
+onStorageReset(() => {
+  quotaFallback = null;
+  if (typeof window !== "undefined") {
+    try { window.dispatchEvent(new CustomEvent(SETTINGS_EVENT)); } catch { /* ignore */ }
+  }
+});
+
 export function writeSettings(s: RailSettings): void {
   quotaFallback = persistJSON(SETTINGS_KEY, s) ? null : s;
   // Same-tab siblings (the bell's "show it here" restore button lives in a
@@ -204,6 +212,8 @@ const SNAPSHOT_KEY = "chatterly:money-rail:snapshot:v1";
 const SNAPSHOT_TTL_MS = 3 * 24 * 60 * 60 * 1000;
 /** Matches the fetch limit — persisting more than one response is waste. */
 export const SNAPSHOT_MAX_ITEMS = 20;
+export const SNAPSHOT_MAX_KEYS = 64;
+export const SNAPSHOT_REFRESH_MIN_MS = 60 * 60 * 1000;
 
 export interface NotificationUser {
   id?: FanId;
@@ -268,45 +278,22 @@ export function readMoneySnapshot(): SnapshotMap {
   return out;
 }
 
-let pendingSnapshot: SnapshotMap | null = null;
-let pendingSnapshotTimer: ReturnType<typeof setTimeout> | null = null;
+/** Both sides must be slimNotif output, so keys come in one order. */
+export function sameSnapshotItems(
+  a: readonly NotificationItem[] | undefined,
+  b: readonly NotificationItem[],
+): boolean {
+  return !!a && JSON.stringify(a) === JSON.stringify(b);
+}
 
 export function writeMoneySnapshot(map: SnapshotMap): void {
-  cancelMoneySnapshotWrite();
-  persistJSON(SNAPSHOT_KEY, map);
-}
-
-export function peekPendingMoneySnapshot(): SnapshotMap | null {
-  return pendingSnapshot;
-}
-
-export function scheduleMoneySnapshotWrite(map: SnapshotMap, delayMs = 250): void {
-  pendingSnapshot = map;
-  if (pendingSnapshotTimer !== null) clearTimeout(pendingSnapshotTimer);
-  pendingSnapshotTimer = setTimeout(() => {
-    pendingSnapshotTimer = null;
-    const toWrite = pendingSnapshot;
-    pendingSnapshot = null;
-    if (toWrite) persistJSON(SNAPSHOT_KEY, toWrite);
-  }, delayMs);
-}
-
-export function flushMoneySnapshotWrite(): void {
-  if (pendingSnapshotTimer !== null) {
-    clearTimeout(pendingSnapshotTimer);
-    pendingSnapshotTimer = null;
+  const entries = Object.entries(map);
+  if (entries.length <= SNAPSHOT_MAX_KEYS) {
+    persistJSON(SNAPSHOT_KEY, map);
+    return;
   }
-  const toWrite = pendingSnapshot;
-  pendingSnapshot = null;
-  if (toWrite) persistJSON(SNAPSHOT_KEY, toWrite);
-}
-
-export function cancelMoneySnapshotWrite(): void {
-  if (pendingSnapshotTimer !== null) {
-    clearTimeout(pendingSnapshotTimer);
-    pendingSnapshotTimer = null;
-  }
-  pendingSnapshot = null;
+  entries.sort(([, a], [, b]) => b.at - a.at);
+  persistJSON(SNAPSHOT_KEY, Object.fromEntries(entries.slice(0, SNAPSHOT_MAX_KEYS)));
 }
 
 // ── Unseen-sales watermark ───────────────────────────────────────────────

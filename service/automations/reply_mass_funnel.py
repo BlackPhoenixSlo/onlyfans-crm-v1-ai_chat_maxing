@@ -112,15 +112,16 @@ import llm_client                  # call .chat at runtime so tests can patch it
 from attribution import write_outbound_attribution
 from automation_registry import register
 from ._common import (
-    LIVE_PROOF_GUARDRAIL, apply_word_restriction, hold_with_typing,
-    is_substantive_msg, load_voice_blocks,
+    LIVE_PROOF_GUARDRAIL, apply_word_restriction, get_account_ai_config, hold_with_typing,
+    is_substantive_msg, load_hard_skip_ids, load_in_resolution_fan_ids, load_voice_blocks,
     load_strip_emojis, load_typing_indicator,
-    load_typing_wpm, resolve_model, skip_unreachable_fan, strip_emojis,
-    typing_delay_seconds,
+    load_typing_wpm, quarantine_if_undeliverable, resolve_model, skip_unreachable_fan,
+    strip_emojis, typing_delay_seconds,
 )
 from ._wordfilter import (  # compliance word filter
     banned_hit_summary, filter_banned, load_banned_words,
 )
+from ._effect_reservations import is_uncertain_send_error
 from ._funnel_routing import route, step_number_index, strip_html, resolve_next
 from ._funnel_signals import (
     has_fan_paid_ppv, last_funnel_out_at, last_inbound_at, latest_reply,
@@ -128,7 +129,7 @@ from ._funnel_signals import (
 )
 from db.engine import get_session
 from db.models import (
-    AccountAiConfig, FunnelAccountMedia, FunnelResponder, FunnelState,
+    AccountAiConfig, Blacklist, FunnelAccountMedia, FunnelResponder, FunnelState,
     MassMessageFunnel, MassRun, Message,
 )
 from llm_client import LLMCapExceeded
@@ -146,6 +147,7 @@ _DEFAULT_INTERVALS = [2, 4, 10]  # minutes between reply-checks (spec default)
 # flows, set a SHORT cooldown and RELEASE the lease on success. Keep it safely
 # BELOW the smallest step interval (120s) so it never blocks a legit next step.
 _REPLY_COOLDOWN_S = 60
+_UNCERTAIN_MARK = "send_uncertain:"   # last_error prefix; the rest is when it went out
 _FALLBACK_CHECK_MIN = 10         # after the interval list is exhausted, re-poll forever
 _DEFAULT_MAX_CHATS = 40          # per-run send cap (logged when it bites)
 _DEFAULT_PPV_PRICE = 24          # spec default for a paid_ppv step with no price
@@ -205,7 +207,6 @@ def _wait_minutes(intervals: list[int], check_count: int) -> int:
 # ── Model resolution (per-account / per-purpose override, 19 §4) ──────
 
 async def _load_persona(account_id: str) -> str:
-    from ._common import get_account_ai_config
     cfg = await get_account_ai_config(account_id)
     return (cfg.persona if cfg and cfg.persona else "").strip() or (
         "You are a warm, flirty OnlyFans creator chatting with one of your fans."
@@ -625,14 +626,17 @@ async def _send_step(
     texts: list[str], is_ppv: bool,
     *, media: list[int] | None = None, previews: list[int] | None = None,
     typing_wpm: float = 0.0, typing_indicator: bool = False,
-    strip_emoji_on: bool = False,
+    strip_emoji_on: bool = False, wire: dict | None = None,
 ) -> int:
     """Send the step's message(s) and persist each outbound row (tagged
     mass_run_id + funnel_step, emit_live for the WORKER→SSE bridge). Returns the
     count of messages actually sent. PPV: price (from the shared step) + the
     caller-resolved per-account `media`/`previews` on the FIRST (only) message —
     vault ids are per-account, so the run loop resolves them via
-    FunnelAccountMedia before calling here."""
+    FunnelAccountMedia before calling here. `wire["hit"]` turns True once a bubble
+    landed or may have landed, so a raise from here still tells the caller;
+    `wire["at"]` is when the last one left."""
+    wire = wire if wire is not None else {}
     media = list(media or [])
     previews = [m for m in (previews or []) if m in media]
     step_num = step.get("step")
@@ -686,12 +690,23 @@ async def _send_step(
                                typing_delay_seconds(text, typing_wpm),
                                typing_indicator=typing_indicator)
 
-        result = await asyncio.to_thread(client.send_message, fan_id, text, **kwargs)
+        def _post(t=text, kw=kwargs):
+            wire["at"] = datetime.utcnow()
+            return client.send_message(fan_id, t, **kw)
+
+        wire["at"] = None
+        try:
+            result = await asyncio.to_thread(_post)
+        except (Exception, asyncio.CancelledError) as e:
+            if wire["at"] and is_uncertain_send_error(e):
+                wire["hit"] = True
+            raise
         msg_id = result.get("id") if isinstance(result, dict) else None
         if not msg_id:
             log.warning("reply_mass_funnel send returned no id account=%s fan=%s step=%s",
                         account_id, fan_id, step_num)
             continue
+        wire["hit"] = True
         await write_outbound_attribution(
             account_id=account_id,
             fan_id=int(fan_id),
@@ -726,6 +741,45 @@ async def _branch_now(cs, step: dict, facts: dict, num_to_idx: dict[int, int],
     """
     done = route(cs, resolve_next(step, facts, num_to_idx, c), steps, now,
                   wait_min=0, guard=True, max_hops=_MAX_HOPS)
+    await _save_state(cs, now)
+    return done
+
+
+def _uncertain_sent_at(cs) -> datetime | None:
+    """When a step whose outcome is unknown left. It has no message row, so without
+    this the reply it answered would count again for the next step."""
+    err = cs.last_error or ""
+    return (datetime.fromisoformat(err.removeprefix(_UNCERTAIN_MARK))
+            if err.startswith(_UNCERTAIN_MARK) else None)
+
+
+async def _advance_sent(cs, step: dict, facts: dict, num_to_idx: dict[int, int], c: int,
+                        steps: list[dict], now: datetime, *,
+                        uncertain_at: datetime | None = None) -> bool:
+    """Step `c` went out, or may have (`uncertain_at`): move on + schedule the next
+    reply-check. Returns True iff the fan finished.
+
+    The step just sent decides the NEXT step via resolve_next — a keyword in the
+    reply, a purchase, or the `default`. With NO `next` map this is exactly the old
+    current_step + 1 walk."""
+    is_ppv = step.get("type") == "paid_ppv"
+    branch = step.get("next") if isinstance(step.get("next"), dict) else None
+    if uncertain_at is not None:
+        cs.last_error = _UNCERTAIN_MARK + uncertain_at.isoformat()
+    if is_ppv:
+        # Stamp when our own offer went out — the precise baseline for
+        # the #30 "offer taken" halt on any subsequent tick.
+        cs.last_ppv_sent_at = now
+    if is_ppv and branch is None:
+        # A paid_ppv step with no routing stays terminal → hand off to
+        # the chatters (legacy behaviour, unchanged).
+        cs.current_step = c + 1
+        cs.status = "done"
+        done = True
+    else:
+        done = route(cs, resolve_next(step, facts, num_to_idx, c), steps, now,
+                     wait_min=_wait_minutes(_step_intervals(steps, c), 0),
+                     guard=branch is not None, max_hops=_MAX_HOPS)
     await _save_state(cs, now)
     return done
 
@@ -768,6 +822,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     skipped_locked = 0
     skipped_cooldown = 0
     errors = 0
+    uncertain = 0         # send outcome unknown → advanced, never resent
     cap_hit = False
 
     # Include-only audience: one policy read for the whole tick. Applied at BOTH
@@ -777,6 +832,11 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     # targeting and stays exempt (like force_ids).
     import audience_include as _audiences
     _audience_pol = await _audiences.automation_audience(account_id)
+    in_resolution_fans = await load_in_resolution_fan_ids(account_id)
+    hard_skip_fans = await load_hard_skip_ids(account_id)
+    async with get_session() as s:
+        blacklisted_fans = {int(r[0]) for r in (await s.execute(select(Blacklist.fan_id))).all()}
+    blocked_fans = hard_skip_fans | blacklisted_fans
     audience_skipped = 0
 
     async def _audience_allows(fan_id: int) -> bool:
@@ -871,6 +931,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 continue
 
             fan_id = int(cs.fan_id)
+            if fan_id in in_resolution_fans or fan_id in blocked_fans:
+                continue
             # Audience fence at the walk too: a fan who left (or never joined)
             # the folder stops advancing — his state simply waits; an admit
             # resumes it on a later tick.
@@ -898,6 +960,9 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 bought = bool(paid_since is not None and await has_fan_paid_ppv(
                     account_id, fan_id, paid_since))
                 last_out = await last_funnel_out_at(account_id, fan_id, mass_run_id)
+                maybe_out = _uncertain_sent_at(cs)
+                if maybe_out is not None:
+                    last_out = max(last_out or maybe_out, maybe_out)
                 # One query answers both "replied since?" and "with what text?" —
                 # the old pair scanned the identical rows twice per due fan per tick.
                 replied, reply_text = await latest_reply(account_id, fan_id, last_out)
@@ -995,51 +1060,61 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                     log.warning("reply_mass_funnel BLOCKED send account=%s fan=%s step=%s "
                                 "reasons=%s", account_id, fan_id, c, problems)
                     continue
+                wire: dict = {}
+                uncertain_at = None
                 try:
                     n = await _send_step(client, account_id, fan_id, mass_run_id,
                                          step, texts, is_ppv,
                                          media=step_media, previews=step_previews,
                                          typing_wpm=typing_wpm,
                                          typing_indicator=typing_indicator,
-                                         strip_emoji_on=strip_emoji_on)
+                                         strip_emoji_on=strip_emoji_on, wire=wire)
+                except asyncio.CancelledError:
+                    # The job runs again after a restart: a step he may hold must not.
+                    if wire.get("hit"):
+                        await asyncio.shield(_advance_sent(
+                            cs, step, facts, num_to_idx, c, steps, now,
+                            uncertain_at=wire["at"] or now))
+                        sent_ok = True
+                    raise
                 except Exception as e:
                     errors += 1
                     # Permanent (deleted/blocked) → quarantine fleet-wide AND end
                     # THIS funnel state — it stays due forever otherwise, regenerating
                     # the step texts (an LLM call) every tick. Transients stay
                     # pending and retry when next due.
-                    if await skip_unreachable_fan(account_id, fan_id, e, log=log):
+                    gone = await skip_unreachable_fan(account_id, fan_id, e, log=log)
+                    if gone:
                         cs.status = "done"
                         await _save_state(cs, now)
                         completed += 1
-                    log.warning("reply_mass_funnel send failed account=%s fan=%s step=%s",
-                                account_id, fan_id, c, exc_info=True)
-                    continue
+                    log.warning("reply_mass_funnel send failed account=%s fan=%s step=%s "
+                                "maybe_landed=%s", account_id, fan_id, c,
+                                bool(wire.get("hit")), exc_info=True)
+                    if gone or not wire.get("hit"):
+                        continue
+                    # He may already hold this step (a priced one too): advance as sent.
+                    uncertain += 1
+                    uncertain_at = wire["at"] or now
+                    n = 1
                 if n == 0:
+                    # OF took the call and sent nothing (no message id). Left due, it
+                    # would be generated and sent again every tick.
                     errors += 1
+                    cs.last_error = "no_message_id"
+                    if await quarantine_if_undeliverable(client, account_id, fan_id, log=log):
+                        cs.status = "done"
+                        completed += 1
+                    else:
+                        cs.check_count += 1
+                        cs.next_check_at = now + timedelta(minutes=_FALLBACK_CHECK_MIN)
+                    await _save_state(cs, now)
                     continue
 
-                # Advance the state machine + schedule the next reply-check. The
-                # step just sent (index c) decides the NEXT step via resolve_next —
-                # a keyword in the reply, a purchase, or the `default`. With NO
-                # `next` map this is exactly the old current_step + 1 walk.
-                if is_ppv:
-                    # Stamp when our own offer went out — the precise baseline for
-                    # the #30 "offer taken" halt on any subsequent tick.
-                    cs.last_ppv_sent_at = now
-                if is_ppv and branch is None:
-                    # A paid_ppv step with no routing stays terminal → hand off to
-                    # the chatters (legacy behaviour, unchanged).
-                    cs.current_step = c + 1
-                    cs.status = "done"
+                if await asyncio.shield(_advance_sent(
+                        cs, step, facts, num_to_idx, c, steps, now,
+                        uncertain_at=uncertain_at)):
                     completed += 1
-                else:
-                    intervals = _step_intervals(steps, c)  # the step just sent
-                    if route(cs, resolve_next(step, facts, num_to_idx, c), steps, now,
-                              wait_min=_wait_minutes(intervals, 0),
-                              guard=branch is not None, max_hops=_MAX_HOPS):
-                        completed += 1
-                await _save_state(cs, now)
                 advanced += 1
                 sent_ok = True
             finally:
@@ -1054,18 +1129,19 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                         await ax.start_fan_cooldown(
                             account_id, fan_id, cooldown_s=_REPLY_COOLDOWN_S
                         )
-                        await ax.release_fan_lease(account_id, fan_id)
+                        await ax.release_fan_lease(account_id, fan_id, holder=_PURPOSE)
                     except Exception:
                         log.warning("reply_mass_funnel cooldown set failed account=%s fan=%s "
                                     "— keeping lease as fallback guard",
                                     account_id, fan_id, exc_info=True)
                 else:
-                    await ax.release_fan_lease(account_id, fan_id)
+                    await ax.release_fan_lease(account_id, fan_id, holder=_PURPOSE)
 
         if cap_hit or advanced >= max_chats:
             break  # LLM cap or the per-run send cap → stop sweeping further runs
 
     return {
+        "status": "ok" if not errors else "partial" if advanced else "error",
         "runs": len(runs),
         "discovered": discovered,
         "discovery_skipped": discovery_skipped,
@@ -1080,6 +1156,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
         "audience_mode": _audience_pol.mode,
         "audience_skipped": audience_skipped,
         "errors": errors,
+        "uncertain": uncertain,
         "cap_hit": cap_hit,
         "dry_run": dry_run,
         "model": model,

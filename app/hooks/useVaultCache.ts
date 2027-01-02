@@ -140,7 +140,7 @@ export async function savePackTriage(
 
 /** Create a REAL OF vault folder (+ optionally add media). */
 export async function createOfFolder(accountId: string, name: string, mediaIds: FanId[] = []) {
-  return relay.post(
+  return relay.post<{ account_id: string; id: FanId | null; name?: string | null; added: number }>(
     `/admin/vault-ai/of-folders`,
     { account_id: accountId, name, media_ids: mediaIds },
     { accountId },

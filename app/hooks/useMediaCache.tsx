@@ -27,11 +27,13 @@ import {
 } from "react";
 
 import type { VaultMedia } from "@/lib/relay";
+import { boundedSetAdd } from "@/lib/boundedMap";
 import { useVaultMedia } from "@/hooks/useVaultMedia";
 
 /** ~5 pages of 24. Bounds how far we'll page the vault chasing a saved id
  *  before giving up (it then renders as an id chip until re-picked). */
 const MAX_RESOLVE_ITEMS = 120;
+const MAX_REQUESTED_IDS = 500;
 
 interface MediaCacheValue {
   /** Resolved media for an id, or undefined while unresolved. */
@@ -87,7 +89,7 @@ export function MediaCacheProvider({ accountId, children }: {
         if (!Number.isFinite(id)) continue;
         if (prev.has(id) || cacheRef.current.has(id)) continue;
         if (!changed) { next = new Set(prev); changed = true; }
-        next.add(id);
+        boundedSetAdd(next, id, MAX_REQUESTED_IDS);
       }
       return changed ? next : prev;
     });

@@ -56,6 +56,7 @@ import media_cotag                # release-form @mention for non-solo media
 from automation_registry import register
 from ._common import bool_knob
 from automations._pools import has_media_source, pick_media
+from automations._vault_pool import denied_ids
 
 log = logging.getLogger("of-relay.automation.auto_stories")
 
@@ -157,7 +158,8 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
 
     # Sample the pool → ids (shared _pools helper: dedups + non-DRM folder filter
     # + clamps to pool size), then resolve each id → a CDN url stories can use.
-    picked_ids = await asyncio.to_thread(pick_media, pool_spec, client)
+    picked_ids = await asyncio.to_thread(
+        pick_media, pool_spec, client, denied=await denied_ids(account_id))
     resolved: list[tuple[int, str]] = []
     for mid in picked_ids:
         url = await asyncio.to_thread(_photo_url, client, mid)
@@ -185,8 +187,27 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
         log.debug("automation employee lookup failed; attribution NULL", exc_info=True)
 
     posted: list[dict] = []
+    cleanup_failed: list[int] = []
     failed = 0
     now = datetime.utcnow()
+
+    async def _cleanup_job(entry: dict, key: str, targets: list[dict], run_at: datetime) -> None:
+        ok, val = await ax.retry_post_wire(
+            lambda: ax.enqueue_job(
+                account_id, "unsend_messages",
+                payload={"targets": targets},
+                run_at=run_at,
+                created_by_employee_id=employee_id,
+            ),
+            label=f"auto_stories: post-wire cleanup enqueue account={account_id} targets={targets}",
+            logger=log)
+        if ok:
+            entry[f"{key}_job_id"] = val
+            entry[f"{key}_at"] = run_at.isoformat() + "Z"
+        else:
+            entry[f"{key}_failed"] = True
+            cleanup_failed.append(entry["vault_id"])
+
     for mid, url in resolved:
         # Release-form tag. A story is the one send of_client can't auto-tag for
         # itself — OF re-uploads the media, so the body carries a convert claim
@@ -196,6 +217,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
         # and owns the fail-safe; re-deciding it here would just let the two
         # copies drift.
         mention = media_cotag.story_mention(account_id, [mid])
+        ax.mark_run_dispatched()
         try:
             result = await asyncio.to_thread(
                 lambda u=url, mn=mention: client.post_story_from_url(
@@ -234,26 +256,14 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             targets: list[dict] = [{"story_id": int(story_id)}]
             if hide_tgt:
                 targets.append(hide_tgt)
-            entry["delete_job_id"] = await ax.enqueue_job(
-                account_id, "unsend_messages",
-                payload={"targets": targets},
-                run_at=delete_at,
-                created_by_employee_id=employee_id,
-            )
-            entry["delete_at"] = delete_at.isoformat() + "Z"
+            await _cleanup_job(entry, "delete", targets, delete_at)
         elif hide_tgt:
             hide_at = now + timedelta(minutes=_HIDE_DELAY_MINUTES)
-            entry["hide_job_id"] = await ax.enqueue_job(
-                account_id, "unsend_messages",
-                payload={"targets": [hide_tgt]},
-                run_at=hide_at,
-                created_by_employee_id=employee_id,
-            )
-            entry["hide_at"] = hide_at.isoformat() + "Z"
+            await _cleanup_job(entry, "hide", [hide_tgt], hide_at)
         posted.append(entry)
 
     return {
-        "status": "ok" if posted else "error",
+        "status": "error" if not posted else "partial" if cleanup_failed or failed else "ok",
         "folder_id": folder_id,
         "posted": len(posted),
         "failed": failed,

@@ -2,8 +2,8 @@
  * authSnapshot — last confirmed /auth/me principal, mirrored to
  * localStorage so a reload doesn't blank the whole app on a network RTT.
  *
- * AuthGate renders nothing while the principal probes are in flight
- * ([AuthGate.tsx] `if (userLoading || chatterLoading) return null`), and
+ * AuthGate renders nothing until a user resolves or both principal probes
+ * settle ([AuthGate.tsx]), and
  * UserContext's probe is a bare fetch outside react-query — so unlike the
  * chatter principal (persisted under the `chatter` query prefix) it had no
  * warm-boot path at all. Every reload paid a full round-trip of blank

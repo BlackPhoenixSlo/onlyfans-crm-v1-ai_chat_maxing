@@ -29,16 +29,18 @@ from sqlalchemy import func, select
 
 import automation_executor as ax
 from attribution import write_outbound_attribution
-from audiences import contact_guard_excludes
+from audiences import contact_guard_excludes, proactive_exclude_ids
 from automation_registry import register
 from db.engine import get_session
-from db.models import Blacklist, ContentOffer, Fan, FanProfile, Message, Transaction
+from db.models import (
+    ContentOffer, Fan, FanProfile, Message, Transaction,
+)
 from ._common import (
-    hold_with_typing, load_hard_skip_ids, load_typing_indicator, load_typing_wpm,
+    hold_with_typing, load_typing_indicator, load_typing_wpm,
     resolve_fan_name, typing_delay_seconds,
 )
 
-from . import _customs, _voice
+from . import _voice
 from ._common import load_voice_blocks
 
 log = logging.getLogger("of-relay.automation")
@@ -156,6 +158,7 @@ async def _select_cold_buyers(account_id: str, lookback_days: int, cold_hours: i
         buyers = set((await s.execute(
             select(Transaction.fan_id).where(
                 Transaction.account_id == str(account_id),
+                Transaction.fan_id.is_not(None),
                 Transaction.kind.in_(_BUY_KINDS),
                 Transaction.occurred_at > since).distinct())).scalars().all())
         if not buyers:
@@ -198,31 +201,16 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     if not cold:
         return {"sent": 0, "skipped": "no_cold_buyers", "candidates": 0}
 
-    # Exclusions: recently contacted (shared guard), hard-skips, blacklist, paused,
-    # and anyone mid-sale (an open offer — don't interrupt a live pitch).
+    # Exclusions: recently contacted (shared guard), the never-proactive set, and
+    # anyone mid-sale (an open offer — don't interrupt a live pitch).
     excl = await contact_guard_excludes(
         account_id, outbound_hours=guard_hours, inbound_hours=guard_hours)
-    excl |= await load_hard_skip_ids(account_id)
-    # ...and anyone owed a custom he has already paid for. This lane targets COLD
-    # BUYERS — a man who tipped $200 for a voice note and is waiting on it is
-    # exactly the profile this query selects, so without this he is the MOST
-    # likely fan to get a "miss you, come see what's new" from the account that
-    # owes him work. Same fact, same brake as the mid-sale ContentOffer exclusion
-    # below: don't interrupt, and don't re-sell what is already bought.
-    excl |= await _customs.owed_fan_ids(account_id)
+    excl |= await proactive_exclude_ids(account_id)
     async with get_session() as s:
-        # Blacklist is GLOBAL (fan_id only, no account scope) — mirror ai_chatter.
-        excl |= set((await s.execute(select(Blacklist.fan_id))).scalars().all())
         excl |= set((await s.execute(
             select(ContentOffer.fan_id).where(
                 ContentOffer.account_id == str(account_id),
                 ContentOffer.status == "open"))).scalars().all())
-        paused = set((await s.execute(
-            select(Fan.fan_id).where(
-                Fan.account_id == str(account_id),
-                Fan.automation_paused_until.is_not(None),
-                Fan.automation_paused_until > now))).scalars().all())
-    excl |= {int(x) for x in paused}
 
     # Include-only audience — intersect BEFORE the [:max_per_run] slice so the
     # cap spends on fans the fence actually allows.
@@ -270,6 +258,20 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     sent = 0
     errors = 0
     for fid, _f, text in plans:
+        # Re-check live cooldown and fresh messages before acquiring lease: an
+        # earlier fan's typing hold may have let a human pause or convo land.
+        if await ax.fan_on_cooldown(account_id, fid):
+            continue
+        async with get_session() as s:
+            fresh_msg = (await s.execute(
+                select(Message.message_id).where(
+                    Message.account_id == str(account_id),
+                    Message.fan_id == int(fid),
+                    Message.created_at > now,
+                ).limit(1)
+            )).first()
+        if fresh_msg is not None:
+            continue
         if not await ax.acquire_fan_lease(account_id, fid, "reengage_buyers"):
             continue
         try:
@@ -298,7 +300,7 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             log.warning("reengage_buyers send failed account=%s fan=%s",
                         account_id, fid, exc_info=True)
         finally:
-            await ax.release_fan_lease(account_id, fid)
+            await ax.release_fan_lease(account_id, fid, holder="reengage_buyers")
 
     return {"sent": sent, "errors": errors, "candidates": len(cold),
             "picked": len(picks), "tone": tone, **audience_stats}

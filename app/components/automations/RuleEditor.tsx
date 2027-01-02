@@ -17,6 +17,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Button, Card, Input } from "@/components/ui/primitives";
 import { boolKnob } from "@/lib/boolKnob";
+import { parseJsonPreservingUnsafeInts, parseWireFanId, type FanId } from "@/lib/fanId";
 import { cn } from "@/lib/utils";
 import {
   useCreateRule,
@@ -244,18 +245,23 @@ export default function RuleEditor({
         }
         if (kn.min !== undefined && n < kn.min) throw new Error(`${kn.key} must be ≥ ${kn.min}`);
         if (kn.max !== undefined && n > kn.max) throw new Error(`${kn.key} must be ≤ ${kn.max}`);
-        out[kn.key] = n;
+        // Past 2^53 only a Fansly id is legal: send its exact digits.
+        out[kn.key] = Number.isSafeInteger(n) ? n : String(raw).trim();
       } else if (kn.type === "ids") {
         const parts = String(raw).split(/[\s,]+/).filter(Boolean);
-        const ids = parts.map((p) => Number(p));
-        if (ids.some((n) => !Number.isInteger(n))) {
-          throw new Error(`${kn.key} must be a list of whole-number ids`);
+        const ids: FanId[] = [];
+        for (const p of parts) {
+          const parsed = parseWireFanId(p);
+          if (parsed === null) {
+            throw new Error(`${kn.key} must be a list of whole-number ids`);
+          }
+          ids.push(parsed);
         }
         out[kn.key] = ids;
       } else if (kn.type === "json") {
         let parsed: unknown;
         try {
-          parsed = JSON.parse(String(raw));
+          parsed = parseJsonPreservingUnsafeInts(String(raw));
         } catch (e) {
           throw new Error(`${kn.key} is not valid JSON: ${(e as Error).message}`);
         }
@@ -279,7 +285,7 @@ export default function RuleEditor({
       if (!t) return {};
       let parsed: unknown;
       try {
-        parsed = JSON.parse(t);
+        parsed = parseJsonPreservingUnsafeInts(t);
       } catch (e) {
         throw new Error(`Payload is not valid JSON: ${(e as Error).message}`);
       }

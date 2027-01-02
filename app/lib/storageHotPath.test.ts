@@ -1,18 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { createElement, type ReactNode } from "react";
+import { act, renderHook } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
-import { resolveShareToken, resetShareTokenCache } from "./shareToken";
+import { resolveShareToken } from "./shareToken";
 import { readAuthSnapshot, writeAuthSnapshot } from "./authSnapshot";
-import {
-  cancelMoneySnapshotWrite,
-  flushMoneySnapshotWrite,
-  readMoneySnapshot,
-  scheduleMoneySnapshotWrite,
-} from "./moneyRailStorage";
-import { readBlurMode, resetBlurModeCache, setBlurMode } from "@/hooks/useBlurMode";
-import { readCompactMedia, resetCompactMediaCache } from "@/hooks/useCompactMedia";
-import { readFanDrawerDefault, resetFanDrawerDefaultCache } from "@/hooks/useFanDrawerDefault";
+import { resetCachedStorage } from "./cachedStorage";
+import { readBlurMode, setBlurMode, useBlurMode } from "@/hooks/useBlurMode";
+import { readCompactMedia, useCompactMedia } from "@/hooks/useCompactMedia";
+import { readFanDrawerDefault } from "@/hooks/useFanDrawerDefault";
+import { useOwnerUserId } from "@/hooks/useOwnerUserId";
 import { wipeIdentityStorage } from "@/contexts/UserContext";
 
 describe("hot localStorage read caching and write dedup", () => {
@@ -20,16 +17,12 @@ describe("hot localStorage read caching and write dedup", () => {
     vi.useRealTimers();
     window.localStorage.clear();
     window.history.replaceState({}, "", "/");
-    cancelMoneySnapshotWrite();
-    resetShareTokenCache();
-    resetBlurModeCache();
-    resetCompactMediaCache();
-    resetFanDrawerDefaultCache();
+    resetCachedStorage();
   });
 
   afterEach(() => {
     vi.useRealTimers();
-    cancelMoneySnapshotWrite();
+    vi.restoreAllMocks();
   });
 
   it("caches repeated hot reads in memory so renders do not hammer localStorage.getItem", () => {
@@ -74,15 +67,37 @@ describe("hot localStorage read caching and write dedup", () => {
     window.dispatchEvent(new StorageEvent("storage", { key: "chatterly:blur-mode", newValue: "hover" }));
     expect(readBlurMode()).toBe("hover");
 
-    // Identity wipe clears blur key, resets cached value, and notifies listeners
-    let notified = 0;
-    const onChange = () => { notified += 1; };
-    window.addEventListener("chatterly-blur-mode-change", onChange);
-    wipeIdentityStorage();
-    window.removeEventListener("chatterly-blur-mode-change", onChange);
-
-    expect(notified).toBe(1);
+    // Identity wipe clears blur key, resets cached value, and re-renders subscribers
+    const { result } = renderHook(() => useBlurMode());
+    expect(result.current[0]).toBe("hover");
+    act(() => { wipeIdentityStorage(); });
+    expect(result.current[0]).toBe("off");
     expect(readBlurMode()).toBe("off");
+  });
+
+  it("reads storage once per change for many subscribers", () => {
+    const hooks = Array.from({ length: 20 }, () => renderHook(() => useCompactMedia()));
+    const spy = vi.spyOn(Storage.prototype, "getItem");
+    window.localStorage.setItem("chatterly:compact-media", "0");
+    act(() => {
+      window.dispatchEvent(new StorageEvent("storage", { key: "chatterly:compact-media", newValue: "0" }));
+    });
+    expect(hooks.every((h) => h.result.current[0] === false)).toBe(true);
+    expect(spy.mock.calls.filter(([k]) => k === "chatterly:compact-media")).toHaveLength(1);
+  });
+
+  it("retries a share-token write that failed instead of caching it as persisted", () => {
+    window.history.replaceState({}, "", "/inbox?t=tokA");
+    const setSpy = vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(() => {
+      throw new Error("QuotaExceededError");
+    });
+    expect(resolveShareToken()).toBe("tokA");
+    expect(window.localStorage.getItem("chatterly:share_token")).toBeNull();
+    expect(resolveShareToken()).toBe("tokA");
+    expect(window.localStorage.getItem("chatterly:share_token")).toBe("tokA");
+    expect(setSpy.mock.calls.filter(([k]) => k === "chatterly:share_token")).toHaveLength(2);
+    resolveShareToken();
+    expect(setSpy.mock.calls.filter(([k]) => k === "chatterly:share_token")).toHaveLength(2);
   });
 
   it("invalidates compact-media and fan-drawer-default caches on cross-tab storage event even when unmounted", () => {
@@ -119,37 +134,22 @@ describe("hot localStorage read caching and write dedup", () => {
     spy.mockRestore();
   });
 
-  it("coalesces MoneyRail snapshot writes once settled, flushes on unmount, and cancels on identity wipe", () => {
-    vi.useFakeTimers();
+  it("useOwnerUserId writes of-owner only for a /users/me id that is not derived or already cached", () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    qc.setQueryData(["of-me", "100001"], { id: 555 });
+    qc.setQueryData(["of-me", "alias-cached"], { id: 777 });
+    qc.setQueryData(["of-me", "alias-new"], { id: 888 });
+    window.localStorage.setItem("of-owner:alias-cached", "777");
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: qc }, children);
     const spy = vi.spyOn(Storage.prototype, "setItem");
-    const now = Date.now();
+    const ownerWrites = () => spy.mock.calls.filter(([k]) => String(k).startsWith("of-owner:"));
 
-    scheduleMoneySnapshotWrite({ "acc1:tip": { at: now, items: [{ id: 1 }] } }, 250);
-    scheduleMoneySnapshotWrite({ "acc1:tip": { at: now, items: [{ id: 1 }] }, "acc2:tip": { at: now, items: [{ id: 2 }] } }, 250);
-    expect(spy).toHaveBeenCalledTimes(0);
+    expect(renderHook(() => useOwnerUserId("100001"), { wrapper }).result.current.ownerUserId).toBe(100001);
+    expect(renderHook(() => useOwnerUserId("alias-cached"), { wrapper }).result.current.ownerUserId).toBe(777);
+    expect(ownerWrites()).toHaveLength(0);
 
-    vi.advanceTimersByTime(250);
-    expect(spy).toHaveBeenCalledTimes(1);
-    expect(Object.keys(readMoneySnapshot()).sort()).toEqual(["acc1:tip", "acc2:tip"]);
-
-    // Unmount <250ms flushes pending snapshot
-    scheduleMoneySnapshotWrite({ "acc1:tip": { at: now + 1, items: [{ id: 3 }] } }, 250);
-    flushMoneySnapshotWrite();
-    expect(spy).toHaveBeenCalledTimes(2);
-    expect(readMoneySnapshot()["acc1:tip"]?.items[0]?.id).toBe(3);
-
-    // Identity wipe cancels pending write so subsequent unmount flush writes nothing
-    scheduleMoneySnapshotWrite({ "acc1:tip": { at: now + 2, items: [{ id: 4 }] } }, 250);
-    wipeIdentityStorage();
-    flushMoneySnapshotWrite();
-    vi.advanceTimersByTime(500);
-    expect(spy).toHaveBeenCalledTimes(2);
-    expect(readMoneySnapshot()).toEqual({});
-    spy.mockRestore();
-  });
-
-  it("guards ChatSurface against redundant of-owner writes when derived or already cached", () => {
-    const src = readFileSync(resolve(__dirname, "../components/chat/ChatSurface.tsx"), "utf8");
-    expect(src).toContain("if (id == null || derivedOwnerId != null || id === cachedOwnerId) return;");
+    expect(renderHook(() => useOwnerUserId("alias-new"), { wrapper }).result.current.ownerUserId).toBe(888);
+    expect(ownerWrites()).toEqual([["of-owner:alias-new", "888"]]);
   });
 });

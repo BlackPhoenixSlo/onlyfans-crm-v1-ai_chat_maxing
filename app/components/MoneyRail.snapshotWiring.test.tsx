@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, waitFor } from "@testing-library/react";
 
-const { relayGet, accounts } = vi.hoisted(() => ({
+const BOTH = [
+  { id: "1001", nickname: "ava" },
+  { id: "1002", nickname: "the second account" },
+];
+const { relayGet, picked } = vi.hoisted(() => ({
   relayGet: vi.fn(),
-  accounts: [
-    { id: "1001", nickname: "ava" },
-    { id: "1002", nickname: "the second account" },
-  ],
+  picked: { accounts: [] as Array<{ id: string; nickname: string }> },
 }));
 
 vi.mock("next/navigation", () => ({
@@ -22,17 +23,11 @@ vi.mock("@/lib/relay", () => ({
 }));
 
 vi.mock("@/hooks/useAccounts", () => ({
-  useActiveAccounts: () => accounts,
+  useActiveAccounts: () => picked.accounts,
 }));
 
 import { renderWithProviders } from "@/test-utils";
-import {
-  cancelMoneySnapshotWrite,
-  peekPendingMoneySnapshot,
-  readMoneySnapshot,
-  scheduleMoneySnapshotWrite,
-  type NotificationItem,
-} from "@/lib/moneyRailStorage";
+import { readMoneySnapshot, type NotificationItem } from "@/lib/moneyRailStorage";
 import { wipeIdentityStorage } from "@/contexts/UserContext";
 import { MoneyRail } from "./MoneyRail";
 
@@ -49,118 +44,82 @@ function notif(id: number, name: string, amount: string): NotificationItem {
   };
 }
 
+function mockFeeds(opts: { hold1002?: boolean } = {}) {
+  const held: { release1002?: (v: { list: NotificationItem[] }) => void } = {};
+  relayGet.mockImplementation((path: string, o?: { accountId?: string }) => {
+    if (path.startsWith(OF_NOTIFICATIONS)) {
+      const type = new URLSearchParams(path.split("?")[1] ?? "").get("type") ?? "";
+      if (o?.accountId === "1003" && type === "purchases") {
+        return Promise.resolve({ list: [notif(3, "Ann", "10.00")] });
+      }
+      if (o?.accountId === "1001" && type === "purchases") {
+        return Promise.resolve({ list: [notif(1, "Jim", "25.00")] });
+      }
+      if (o?.accountId === "1002" && type === "purchases" && opts.hold1002) {
+        return new Promise((resolve) => { held.release1002 = resolve; });
+      }
+      return Promise.resolve({ list: [] });
+    }
+    return Promise.resolve({ by_msg_id: {} });
+  });
+  return held;
+}
+
 describe("MoneyRail snapshot wiring", () => {
   beforeEach(() => {
     window.localStorage.clear();
-    cancelMoneySnapshotWrite();
     relayGet.mockReset();
+    picked.accounts = BOTH;
   });
 
   afterEach(() => {
     cleanup();
-    cancelMoneySnapshotWrite();
   });
 
-  it("(a) merges rows from two accounts within 250ms and flushes both on unmount", async () => {
-    let release1002!: (v: { list: NotificationItem[] }) => void;
-    relayGet.mockImplementation((path: string, opts?: { accountId?: string }) => {
-      if (path.startsWith(OF_NOTIFICATIONS)) {
-        const type = new URLSearchParams(path.split("?")[1] ?? "").get("type") ?? "";
-        if (opts?.accountId === "1001" && type === "purchases") {
-          return Promise.resolve({ list: [notif(1, "Jim", "25.00")] });
-        }
-        if (opts?.accountId === "1002" && type === "purchases") {
-          return new Promise((resolve) => { release1002 = resolve; });
-        }
-        return Promise.resolve({ list: [] });
-      }
-      return Promise.resolve({ by_msg_id: {} });
-    });
+  it("keeps both accounts and merges against current storage so another tab's rows survive", async () => {
+    const held = mockFeeds({ hold1002: true });
+    renderWithProviders(<MoneyRail />);
+    await waitFor(() => expect(held.release1002).toBeTypeOf("function"));
+    await waitFor(() => expect(readMoneySnapshot()["1001:purchases"]?.items.map((x) => x.id)).toEqual([1]));
 
-    const { unmount } = renderWithProviders(<MoneyRail />);
-    await waitFor(() => expect(release1002).toBeTypeOf("function"));
-    // Let 1001 settle and schedule its pending snapshot (<250ms, not written yet).
-    await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
-    expect(window.localStorage.getItem(SNAPSHOT_KEY)).toBeNull();
-
-    // Also include an unflushed pending entry from an account outside the
-    // current active filter so deleting peekPendingMoneySnapshot() drops it.
-    scheduleMoneySnapshotWrite({
-      ...(peekPendingMoneySnapshot() ?? {}),
+    // Another tab persists a row for an account outside this rail's pick.
+    window.localStorage.setItem(SNAPSHOT_KEY, JSON.stringify({
+      ...readMoneySnapshot(),
       "9999:purchases": { at: Date.now(), items: [notif(9, "Sam", "99.00")] },
-    });
+    }));
 
-    // Now 1002 lands inside the 250ms window; must merge with pending 1001 + 9999.
     await act(async () => {
-      release1002({ list: [notif(2, "Dana", "50.00")] });
+      held.release1002!({ list: [notif(2, "Dana", "50.00")] });
       await new Promise((r) => setTimeout(r, 30));
     });
-    expect(window.localStorage.getItem(SNAPSHOT_KEY)).toBeNull();
-
-    // Unmount <250ms flushes all pending accounts together.
-    unmount();
     const snap = readMoneySnapshot();
     expect(snap["1001:purchases"]?.items.map((x) => x.id)).toEqual([1]);
     expect(snap["1002:purchases"]?.items.map((x) => x.id)).toEqual([2]);
     expect(snap["9999:purchases"]?.items.map((x) => x.id)).toEqual([9]);
   });
 
-  it("(b) coalesces multi-account fan-out into one localStorage write after 250ms without unmount", async () => {
-    let release1002!: (v: { list: NotificationItem[] }) => void;
-    relayGet.mockImplementation((path: string, opts?: { accountId?: string }) => {
-      if (path.startsWith(OF_NOTIFICATIONS)) {
-        const type = new URLSearchParams(path.split("?")[1] ?? "").get("type") ?? "";
-        if (opts?.accountId === "1001" && type === "purchases") {
-          return Promise.resolve({ list: [notif(1, "Jim", "25.00")] });
-        }
-        if (opts?.accountId === "1002" && type === "purchases") {
-          return new Promise((resolve) => { release1002 = resolve; });
-        }
-        return Promise.resolve({ list: [] });
-      }
-      return Promise.resolve({ by_msg_id: {} });
-    });
+  it("after another tab's logout wipe, the next user's fetch writes only that user's rows", async () => {
+    mockFeeds();
+    const { rerender } = renderWithProviders(<MoneyRail />);
+    await waitFor(() => expect(readMoneySnapshot()["1001:purchases"]?.items.map((x) => x.id)).toEqual([1]));
 
-    const spy = vi.spyOn(Storage.prototype, "setItem");
-    renderWithProviders(<MoneyRail />);
-    await waitFor(() => expect(release1002).toBeTypeOf("function"));
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 30));
-      release1002({ list: [notif(2, "Dana", "50.00")] });
-    });
+    // Tab B logs out: storage cleared under this still-mounted rail.
+    window.localStorage.clear();
+    window.dispatchEvent(new StorageEvent("storage", { key: null }));
+    picked.accounts = [{ id: "1003", nickname: "next" }];
+    rerender(<MoneyRail />);
 
-    const snapshotWritesBefore = spy.mock.calls.filter(([k]) => k === SNAPSHOT_KEY).length;
-    expect(snapshotWritesBefore).toBe(0);
-
-    await act(async () => { await new Promise((r) => setTimeout(r, 320)); });
-    const snapshotWritesAfter = spy.mock.calls.filter(([k]) => k === SNAPSHOT_KEY).length;
-    expect(snapshotWritesAfter).toBe(1);
-
-    const snap = readMoneySnapshot();
-    expect(snap["1001:purchases"]?.items.map((x) => x.id)).toEqual([1]);
-    expect(snap["1002:purchases"]?.items.map((x) => x.id)).toEqual([2]);
-    spy.mockRestore();
+    await waitFor(() => expect(readMoneySnapshot()["1003:purchases"]?.items.map((x) => x.id)).toEqual([3]));
+    expect(Object.keys(readMoneySnapshot()).filter((k) => !k.startsWith("1003:"))).toEqual([]);
   });
 
-  it("(c) writes no snapshot when wipeIdentityStorage() runs before unmount", async () => {
-    relayGet.mockImplementation((path: string, opts?: { accountId?: string }) => {
-      if (path.startsWith(OF_NOTIFICATIONS)) {
-        const type = new URLSearchParams(path.split("?")[1] ?? "").get("type") ?? "";
-        if (opts?.accountId === "1001" && type === "purchases") {
-          return Promise.resolve({ list: [notif(1, "Jim", "25.00")] });
-        }
-        return Promise.resolve({ list: [] });
-      }
-      return Promise.resolve({ by_msg_id: {} });
-    });
-
+  it("writes no snapshot rows after wipeIdentityStorage() then unmount", async () => {
+    mockFeeds();
     const { unmount } = renderWithProviders(<MoneyRail />);
     await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
-    expect(window.localStorage.getItem(SNAPSHOT_KEY)).toBeNull();
 
     wipeIdentityStorage();
     unmount();
-    await act(async () => { await new Promise((r) => setTimeout(r, 320)); });
     expect(window.localStorage.getItem(SNAPSHOT_KEY)).toBeNull();
     expect(readMoneySnapshot()).toEqual({});
   });

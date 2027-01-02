@@ -31,6 +31,7 @@ import {
 // Set by each test BEFORE the dynamic import; read by the doMock factories.
 let mockSettings: NotifSettings;
 let mockAccountId: string | null;
+let mockServerNow: () => number = () => Date.now();
 type Handler = (env: unknown, rawType?: string) => void;
 // eventType -> handlers registered via eventBus.on in this isolated module graph.
 let handlers: Map<string, Set<Handler>>;
@@ -57,6 +58,7 @@ async function loadComponent(): Promise<() => ReactElement> {
 
   vi.doMock("@/lib/events", () => ({
     eventBus: {
+      serverNow: () => mockServerNow(),
       on(type: string, fn: Handler) {
         let set = handlers.get(type);
         if (!set) {
@@ -69,8 +71,8 @@ async function loadComponent(): Promise<() => ReactElement> {
     },
   }));
 
-  // Keep useDeferredMount unmocked (or false) so tests catch any regression
-  // that gates SSE subscription behind a deferred timer.
+  // Pinned false: a regression that gates SSE subscription behind a deferred
+  // mount would leave every event below unhandled.
   vi.doMock("@/hooks/useDeferredMount", () => ({
     useDeferredMount: () => false,
   }));
@@ -237,6 +239,19 @@ describe("NotificationToaster — inbound api2_chat_message bubble", () => {
     // And nothing leaked into history for the in-scope account.
     const hist = readNotifHistory();
     expect(hist["104"]).toBeUndefined();
+  });
+
+  it("all-model scope before the account roster resolves still toasts an inbound DM", async () => {
+    mockAccountId = null;
+    const Comp = await loadComponent();
+    const { container } = renderToaster(Comp);
+
+    fire("api2_chat_message", {
+      __account_id: "108",
+      api2_chat_message: { id: 1081, text: "early bird", fromUser: { id: 781, name: "Early" } },
+    });
+
+    expect(findToastByText(container, "early bird")).not.toBeNull();
   });
 
   it("case 6: empty text + mediaCount>0 → toast text contains 'Sent you media'", async () => {
@@ -620,5 +635,130 @@ describe("NotificationToaster — purchase_notified PPV unlock", () => {
     const stub = qc.getQueryData<Record<string, unknown>>(["of-user", "407", 78]);
     expect(isSlimOFUser(stub)).toBe(true);
     expect(stub?._slim).toBe(true);
+  });
+
+  it("inbound DM without an avatar keeps a slim entry's avatar/displayName/notice", async () => {
+    mockAccountId = "409";
+    mockSettings = settingsWith({ toastMessage: true, bubbleMessage: false });
+    const Comp = await loadComponent();
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    qc.setQueryData(["of-user", "409", 79], {
+      id: 79, name: "Fan", username: "fan79", avatar: "https://x/a.jpg",
+      displayName: "Nick", notice: "note", _slim: true,
+    });
+    render(<QueryClientProvider client={qc}><Comp /></QueryClientProvider>);
+
+    fire("api2_chat_message", {
+      __account_id: "409",
+      api2_chat_message: { id: 9101, text: "yo", fromUser: { id: 79, name: "Fan" }, createdAt: "2026-08-25T10:00:00Z" },
+    });
+
+    const cached = qc.getQueryData<Record<string, unknown>>(["of-user", "409", 79]);
+    expect(cached?.avatar).toBe("https://x/a.jpg");
+    expect(cached?.displayName).toBe("Nick");
+    expect(cached?.notice).toBe("note");
+    expect(cached?.username).toBe("fan79");
+    expect(cached?._slim).toBe(true);
+  });
+
+  it("skips toast/ping for a replayed DM older than 2 minutes while still mirroring history", async () => {
+    mockAccountId = "410";
+    mockSettings = settingsWith({ toastMessage: true, bubbleMessage: false });
+    mockServerNow = () => Date.now();
+    const Comp = await loadComponent();
+    const { container } = renderToaster(Comp);
+    const oldTs = new Date(Date.now() - 5 * 60_000).toISOString();
+
+    fire("api2_chat_message", {
+      __account_id: "410",
+      api2_chat_message: { id: 9201, text: "old after sleep", fromUser: { id: 80, name: "Fan" }, createdAt: oldTs },
+    });
+
+    expect(findToastByText(container, "old after sleep")).toBeNull();
+    expect(readNotifHistory()["410"]?.some((e) => e.id === "m9201")).toBe(true);
+  });
+
+  it("never applies the 2-min cutoff to purchase_notified (10-min-old sale still toasts)", async () => {
+    mockAccountId = "411";
+    mockSettings = {
+      ...settingsWith({ toastMessage: true, bubbleMessage: false }),
+      toast: { ...DEFAULT_NOTIF_SETTINGS.toast, purchases: true },
+    };
+    mockServerNow = () => Date.now();
+    const Comp = await loadComponent();
+    const { container } = renderToaster(Comp);
+    const tenMinAgo = new Date(Date.now() - 10 * 60_000).toISOString();
+
+    fire("purchase_notified", {
+      __account_id: "411",
+      purchase_notified: {
+        notif_id: "purch-old-1",
+        fan_id: 81,
+        amount_cents: 2500,
+        created_at: tenMinAgo,
+        name: "BigBuyer",
+      },
+    });
+
+    expect(findToastByText(container, "Unlocked your PPV — $25.00")).not.toBeNull();
+    expect(readNotifHistory()["411"]?.some((e) => e.id === "purch-old-1")).toBe(true);
+  });
+
+  it("a PC clock 5 minutes fast does not silence fresh DMs when serverNow is skew-corrected", async () => {
+    mockAccountId = "412";
+    mockSettings = settingsWith({ toastMessage: true, bubbleMessage: false });
+    const realServerMs = Date.now() - 5 * 60_000;
+    mockServerNow = () => realServerMs;
+    const Comp = await loadComponent();
+    const { container } = renderToaster(Comp);
+
+    // Fresh DM relative to server time (even though 5 min behind skewed Date.now())
+    fire("api2_chat_message", {
+      __account_id: "412",
+      api2_chat_message: {
+        id: 9202,
+        text: "fresh on skewed pc",
+        fromUser: { id: 82, name: "SkewFan" },
+        createdAt: new Date(realServerMs - 1_000).toISOString(),
+      },
+    });
+    // Truly stale DM (5 min behind server time)
+    fire("api2_chat_message", {
+      __account_id: "412",
+      api2_chat_message: {
+        id: 9203,
+        text: "stale on skewed pc",
+        fromUser: { id: 82, name: "SkewFan" },
+        createdAt: new Date(realServerMs - 5 * 60_000).toISOString(),
+      },
+    });
+
+    expect(findToastByText(container, "fresh on skewed pc")).not.toBeNull();
+    expect(findToastByText(container, "stale on skewed pc")).toBeNull();
+    expect(readNotifHistory()["412"]?.some((e) => e.id === "m9203")).toBe(true);
+    mockServerNow = () => Date.now();
+  });
+
+  it("clears visible toasts immediately on wipeIdentityStorage so user A toasts do not linger for user B", async () => {
+    mockAccountId = "413";
+    mockSettings = settingsWith({ toastMessage: true, bubbleMessage: false });
+    const Comp = await loadComponent();
+    const { wipeIdentityStorage } = await import("@/contexts/UserContext");
+    const { container } = renderToaster(Comp);
+
+    fire("api2_chat_message", {
+      __account_id: "413",
+      api2_chat_message: {
+        id: 9204,
+        text: "secret user A toast",
+        fromUser: { id: 83, name: "FanA" },
+        createdAt: new Date(Date.now() - 1_000).toISOString(),
+      },
+    });
+    expect(findToastByText(container, "secret user A toast")).not.toBeNull();
+
+    act(() => { wipeIdentityStorage(); });
+    expect(findToastByText(container, "secret user A toast")).toBeNull();
+    expect(container.querySelector("div.bg-panel")).toBeNull();
   });
 });

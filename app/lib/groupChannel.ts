@@ -47,6 +47,8 @@ export const GROUP_CHANNEL_NAME = "chatterly-group";
 export const GROUP_WINDOW_NAME = "chatterly-group-tab";
 export const GROUP_HEARTBEAT_MS = 2000;
 export const GROUP_HEARTBEAT_TTL_MS = 6000;
+const GROUP_STALE_PRUNE_MS = GROUP_HEARTBEAT_TTL_MS * 5;
+const MAX_GROUP_TAB_KEYS = 16;
 /** Per-tab registry key prefix. Each /group tab writes
  *  `chatterly:group-tab:<tabId>` with its current state. */
 export const GROUP_TAB_KEY_PREFIX = "chatterly:group-tab:";
@@ -96,13 +98,17 @@ export const GROUP_REPLACE_EVENT = "chatterly:group-replace";
 export function readAllLiveGroupTabs(): GroupTabRegistry[] {
   if (typeof window === "undefined") return [];
   const out: GroupTabRegistry[] = [];
+  const staleKeys: string[] = [];
   try {
     const now = Date.now();
     for (let i = 0; i < window.localStorage.length; i++) {
       const key = window.localStorage.key(i);
       if (!key || !key.startsWith(GROUP_TAB_KEY_PREFIX)) continue;
       const raw = window.localStorage.getItem(key);
-      if (!raw) continue;
+      if (!raw) {
+        staleKeys.push(key);
+        continue;
+      }
       try {
         const parsed = JSON.parse(raw) as Partial<GroupTabRegistry>;
         if (
@@ -110,9 +116,13 @@ export function readAllLiveGroupTabs(): GroupTabRegistry[] {
           typeof parsed.heartbeat !== "number" ||
           !Array.isArray(parsed.slots)
         ) {
+          staleKeys.push(key);
           continue;
         }
-        if (now - parsed.heartbeat > GROUP_HEARTBEAT_TTL_MS) continue;
+        if (now - parsed.heartbeat > GROUP_HEARTBEAT_TTL_MS) {
+          if (now - parsed.heartbeat > GROUP_STALE_PRUNE_MS) staleKeys.push(key);
+          continue;
+        }
         const slots = parsed.slots.filter((s): s is GroupSlot =>
           !!s && typeof s === "object" &&
           typeof (s as GroupSlot).accountId === "string" &&
@@ -127,7 +137,12 @@ export function readAllLiveGroupTabs(): GroupTabRegistry[] {
           ? parsed.createdAt
           : parsed.heartbeat;
         out.push({ tabId: parsed.tabId, createdAt, heartbeat: parsed.heartbeat, slots });
-      } catch { /* skip malformed entry */ }
+      } catch {
+        staleKeys.push(key);
+      }
+    }
+    for (const k of staleKeys) {
+      try { window.localStorage.removeItem(k); } catch { /* ignore */ }
     }
   } catch { /* localStorage unavailable */ }
   return out;
@@ -136,8 +151,33 @@ export function readAllLiveGroupTabs(): GroupTabRegistry[] {
 export function writeGroupTabRegistry(tabId: string, createdAt: number, slots: GroupSlot[]): void {
   if (typeof window === "undefined") return;
   try {
-    const r: GroupTabRegistry = { tabId, createdAt, heartbeat: Date.now(), slots };
-    window.localStorage.setItem(GROUP_TAB_KEY_PREFIX + tabId, JSON.stringify(r));
+    const now = Date.now();
+    const r: GroupTabRegistry = { tabId, createdAt, heartbeat: now, slots };
+    const ownKey = GROUP_TAB_KEY_PREFIX + tabId;
+    window.localStorage.setItem(ownKey, JSON.stringify(r));
+    // Prune dead or excess group-tab keys so crashed tabs cannot accumulate.
+    const entries: Array<{ key: string; heartbeat: number }> = [];
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const k = window.localStorage.key(i);
+      if (!k || !k.startsWith(GROUP_TAB_KEY_PREFIX) || k === ownKey) continue;
+      let hb = 0;
+      try {
+        const parsed = JSON.parse(window.localStorage.getItem(k) || "{}") as { heartbeat?: number };
+        hb = typeof parsed.heartbeat === "number" ? parsed.heartbeat : 0;
+      } catch { hb = 0; }
+      if (now - hb > GROUP_STALE_PRUNE_MS) {
+        try { window.localStorage.removeItem(k); } catch { /* ignore */ }
+      } else {
+        entries.push({ key: k, heartbeat: hb });
+      }
+    }
+    if (entries.length >= MAX_GROUP_TAB_KEYS) {
+      entries.sort((a, b) => a.heartbeat - b.heartbeat);
+      const dropCount = entries.length - (MAX_GROUP_TAB_KEYS - 1);
+      for (let i = 0; i < dropCount; i++) {
+        try { window.localStorage.removeItem(entries[i].key); } catch { /* ignore */ }
+      }
+    }
   } catch { /* quota / private mode */ }
 }
 
@@ -175,10 +215,10 @@ function ensureSourceChannel(): BroadcastChannel | null {
         return;
       }
       if (msg.type === "claim") {
-        // Bind the held window ref to its tabId once the spawned tab
-        // identifies itself. Only the source tab whose spawnToken matches
-        // accepts the claim — multiple source tabs can be claiming
-        // different spawns at once.
+        if (groupRef?.win.closed) {
+          groupRef = null;
+          return;
+        }
         if (groupRef && groupRef.spawnToken && groupRef.spawnToken === msg.spawnToken) {
           groupRef.tabId = msg.tabId;
         }
@@ -204,13 +244,10 @@ export type OpenGroupResult =
   | { kind: "self" };       // caller was already inside /group
 
 function tryFocusGroupTab(tabId: string): void {
-  // Same-BCG Window ref is the reliable focus path, but only safe when
-  // we KNOW the ref belongs to the requested target tab. Otherwise we'd
-  // focus the wrong group tab. Falls back to broadcast `focus` — the
-  // target tab calls window.focus() on itself (may be denied by browser
-  // policy when not driven by a recent user gesture; in that case the
-  // user alt-tabs manually).
-  if (groupRef && !groupRef.win.closed && groupRef.tabId === tabId) {
+  if (groupRef?.win.closed) {
+    groupRef = null;
+  }
+  if (groupRef && groupRef.tabId === tabId) {
     try { groupRef.win.focus(); } catch { /* policy denial */ }
   }
   broadcast({ type: "focus", tabId });
@@ -349,7 +386,7 @@ export async function openGroupTab(accountId: string, fanId: FanId): Promise<Ope
 
   // 1. Already in some live tab? Focus that specific one.
   const owner = live.find((t) =>
-    t.slots.some((s) => s.accountId === accountId && s.fanId === fanId),
+    t.slots.some((s) => s.accountId === accountId && sameUserId(s.fanId, fanId)),
   );
   if (owner) {
     tryFocusGroupTab(owner.tabId);

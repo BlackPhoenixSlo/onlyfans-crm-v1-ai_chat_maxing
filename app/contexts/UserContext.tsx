@@ -18,19 +18,30 @@
  */
 
 import {
+  Fragment,
   createContext,
   useCallback,
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
+import {
+  adoptStoredEpoch,
+  bumpPersistEpoch,
+  currentPrincipal,
+  leaveStoredEpoch,
+  ownsStoredIdentity,
+  storedIdentityGuard,
+  storedIdentityMovedTo,
+  tagPersistEpoch,
+} from "@/lib/rqPersistSync";
 import { clearAuthSnapshot, readAuthSnapshot, writeAuthSnapshot } from "@/lib/authSnapshot";
 import { CHUNK_RELOAD_COUNT_KEY, CHUNK_RELOAD_GUARD_KEY } from "@/lib/chunkReload";
-import { cancelMoneySnapshotWrite } from "@/lib/moneyRailStorage";
-import { resetBlurModeCache } from "@/hooks/useBlurMode";
+import { resetCachedStorage } from "@/lib/cachedStorage";
 
 // localStorage / sessionStorage keys to PRESERVE across identity switches.
 // Anything else under the `chatterly:` or `chatterly-` prefix is wiped on
@@ -76,6 +87,11 @@ export interface AuthedUserDTO {
 interface UserContextValue {
   user: AuthedUserDTO | null;
   loading: boolean;
+  /** The server confirmed that no owner is signed in, so a chatter may be the
+   *  principal. Not just `!user`: that is also true while /auth/me is failing. */
+  signedOut: boolean;
+  /** Commit a confirmed /chatter/me answer (null = no chatter either). */
+  confirmChatter: (chatterId: string | null) => void;
   /** Sign in with a known username/password. Throws RelayError on 4xx. */
   login: (username: string, password: string) => Promise<AuthedUserDTO>;
   /** Register a new friend. Throws on conflict / validation error. */
@@ -87,11 +103,14 @@ interface UserContextValue {
   /** Founder-only: clear the impersonate cookie + caches and re-fetch
    *  the founder's own /auth/me. */
   stopImpersonating: () => Promise<void>;
-  /** Local-only identity flip: clears caches + sets user=null without
-   *  hitting /auth/logout. Used by the chatter-login flow when
-   *  transitioning principals on the same browser without two round-
-   *  trips (logout, then chatter-login). */
-  clearUserLocally: () => void;
+}
+
+interface AuthProbe {
+  seq: number;
+  /** A newer answer or a login in this window was applied meanwhile. */
+  superseded: () => boolean;
+  /** Superseded, or another window switched login meanwhile. */
+  isStale: () => boolean;
 }
 
 const UserContext = createContext<UserContextValue | null>(null);
@@ -118,11 +137,13 @@ async function postJSON<T>(path: string, body: unknown): Promise<T> {
 
 /** Wipe every chatterly storage key not on the preserve allowlist.
  *  Shared between UserContext + ChatterContext so both principals get the
- *  same aggressive wipe on identity switch. */
-export function wipeIdentityStorage(): void {
-  cancelMoneySnapshotWrite();
+ *  same aggressive wipe on identity switch. With a server-confirmed
+ *  `principal` (null = signed out) that another window already moved shared
+ *  storage to, only this window's own state is dropped. */
+export function wipeIdentityStorage(principal?: string | null): void {
+  const joining = principal !== undefined && storedIdentityMovedTo(principal);
   for (const storage of [
-    typeof window !== "undefined" ? window.localStorage : null,
+    typeof window !== "undefined" && !joining ? window.localStorage : null,
     typeof window !== "undefined" ? window.sessionStorage : null,
   ]) {
     if (!storage) continue;
@@ -131,17 +152,41 @@ export function wipeIdentityStorage(): void {
       for (let i = 0; i < storage.length; i++) {
         const k = storage.key(i);
         if (!k) continue;
-        if (!k.startsWith("chatterly:") && !k.startsWith("chatterly-")) continue;
+        if (
+          !k.startsWith("chatterly:") &&
+          !k.startsWith("chatterly-") &&
+          !k.startsWith("of-owner:") &&
+          k !== "vault.accountId"
+        ) continue;
         if (IDENTITY_PRESERVE_KEYS.has(k)) continue;
         victims.push(k);
       }
       for (const k of victims) storage.removeItem(k);
     } catch { /* safari private / quota — best effort */ }
   }
-  resetBlurModeCache(true);
+  resetCachedStorage();
+  if (joining) leaveStoredEpoch();
+  else bumpPersistEpoch();
+  if (joining && principal !== null) adoptStoredEpoch();
+  try {
+    if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {
+      const ctrl = navigator.serviceWorker.controller;
+      if (ctrl) {
+        ctrl.postMessage({ type: "clear-cache" });
+      } else {
+        navigator.serviceWorker.getRegistration().then((reg) => {
+          const sw = reg?.active;
+          if (sw) sw.postMessage({ type: "clear-cache" });
+        }).catch(() => { /* ignore */ });
+      }
+    }
+  } catch { /* ignore */ }
 }
 
-function wipeIdentityCaches(queryClient: ReturnType<typeof useQueryClient>) {
+function wipeIdentityCaches(
+  queryClient: ReturnType<typeof useQueryClient>,
+  principal?: string | null,
+) {
   // Cancel in-flight queries first so their `onSuccess` doesn't race the
   // clear and re-seed cache with previous-identity data after we've
   // wiped. cancelQueries returns a promise; we don't await — synchronous
@@ -156,35 +201,38 @@ function wipeIdentityCaches(queryClient: ReturnType<typeof useQueryClient>) {
   // `chatterly:` / `chatterly-` namespace that isn't a preserved UI
   // preference dies here — vault picker state, scope selection,
   // notification history, persisted RQ cache, etc.
-  wipeIdentityStorage();
-  // Defeat the throttled-by-250ms persister: explicitly remove the RQ
-  // snapshot AGAIN after a brief delay so any in-flight write triggered
-  // by clear() doesn't re-stamp stale data we just removed. The
-  // persister always serializes from current cache state, so by this
-  // point either it wrote an empty snapshot (fine) or hasn't fired yet
-  // (we win the race).
-  try {
-    setTimeout(() => {
-      try { window.localStorage.removeItem("chatterly-rq-cache"); } catch { /* ignore */ }
-    }, 350);
-  } catch { /* ignore */ }
-  // Fire-and-forget message to the image SW. It deletes the whole
-  // chatterly-img-v3 Cache Storage bucket. SW is prod-only and may not
-  // be registered (dev / insecure origin / first paint before register
-  // resolves) — silently no-op in those cases.
-  try {
-    if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {
-      navigator.serviceWorker.getRegistration().then((reg) => {
-        const sw = reg?.active;
-        if (sw) sw.postMessage({ type: "clear-cache" });
-      }).catch(() => { /* ignore */ });
-    }
-  } catch { /* ignore */ }
+  wipeIdentityStorage(principal);
+}
+
+function principalSignature(u: AuthedUserDTO | null): string | null {
+  if (!u || !u.user_id) return null;
+  return `${u.user_id}:${u.impersonating?.real_user_id ?? ""}`;
+}
+
+export function chatterPrincipal(chatterId: string): string {
+  return `chatter:${chatterId}`;
 }
 
 export function UserProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<AuthedUserDTO | null>(null);
   const [loading, setLoading] = useState(true);
+  const [signedOut, setSignedOut] = useState(false);
+  const [epoch, setEpoch] = useState(0);
+  // undefined = no confirmed answer yet; null = confirmed signed out.
+  const principalRef = useRef<string | null | undefined>(undefined);
+  // Every /auth/me probe and identity switch takes a number; an answer older
+  // than the last one applied, or from before another window switched login,
+  // describes a login that is already gone.
+  const authSeqRef = useRef({ issued: 0, applied: 0 });
+  const beginProbe = useCallback((): AuthProbe => {
+    const seq = ++authSeqRef.current.issued;
+    const sameStoredLogin = storedIdentityGuard();
+    return {
+      seq,
+      superseded: () => seq < authSeqRef.current.applied,
+      isStale: () => seq < authSeqRef.current.applied || !sameStoredLogin(),
+    };
+  }, []);
   const queryClient = useQueryClient();
 
   /** Commit a SERVER-CONFIRMED principal and keep the warm-boot snapshot
@@ -192,9 +240,89 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
    *  result goes through here so the two can't drift; synthesized stubs
    *  must not (see startImpersonating). */
   const applyAuthedUser = useCallback((next: AuthedUserDTO | null) => {
+    principalRef.current = principalSignature(next);
     setUser(next);
+    setSignedOut(next === null);
     writeAuthSnapshot(next);
+    if (principalRef.current !== null) tagPersistEpoch(principalRef.current);
   }, []);
+
+  /** Drop everything of the old login; probes already in flight no longer count. */
+  const wipeForSwitch = useCallback(() => {
+    authSeqRef.current.applied = ++authSeqRef.current.issued;
+    wipeIdentityCaches(queryClient);
+  }, [queryClient]);
+
+  /** Bring memory and shared storage in line with a confirmed principal.
+   *  `prev` is what this window held; undefined = never confirmed. */
+  const settlePrincipal = useCallback((prev: string | null | undefined, next: string | null) => {
+    const changed = prev !== undefined && prev !== next;
+    const moved = next !== null && storedIdentityMovedTo(next);
+    if (changed || (moved && prev === undefined)) {
+      wipeIdentityCaches(queryClient, next);
+      setEpoch((e) => e + 1);
+    } else if (moved) {
+      // Same login, restarted elsewhere (signed in again, impersonated and back).
+      // Drafts and unsent bubbles stay; the rest may have been read under the
+      // other cookie, so read it again.
+      adoptStoredEpoch();
+      void queryClient.invalidateQueries();
+    }
+  }, [queryClient]);
+
+  const commitProbedUser = useCallback(
+    (seq: number, next: AuthedUserDTO | null) => {
+      authSeqRef.current.applied = seq;
+      // First answer without a boot snapshot: the stored tag names whose rows this window restored.
+      const prev = principalRef.current === undefined && next !== null
+        ? currentPrincipal() : principalRef.current;
+      settlePrincipal(prev, principalSignature(next));
+      applyAuthedUser(next);
+      // A chatter switch in another window always moves the stored epoch.
+      if (next === null && !ownsStoredIdentity()) {
+        void queryClient.invalidateQueries({ queryKey: ["chatter", "self"], exact: true });
+      }
+    },
+    [applyAuthedUser, queryClient, settlePrincipal],
+  );
+
+  /** Ask the server who is signed in and commit the answer. An answer another
+   *  window's login overtook is dropped and asked once more. */
+  const probeAuthedUser = useCallback(
+    async (isCancelled: () => boolean, onNoAnswer?: () => void) => {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const probe = beginProbe();
+        let next: AuthedUserDTO | null | undefined;
+        try {
+          const r = await fetch("/auth/me", {
+            credentials: "same-origin",
+            headers: { Accept: "application/json" },
+          });
+          // /auth/me returns 200 null when signed out; only 401 also means that,
+          // a 5xx is no answer.
+          if (r.ok) {
+            const body = (await r.json()) as AuthedUserDTO | null;
+            next = body && body.user_id ? body : null;
+          } else if (r.status === 401) {
+            next = null;
+          }
+        } catch { /* network hiccup: no answer */ }
+        if (isCancelled() || probe.superseded()) return;
+        if (probe.isStale()) continue;
+        if (next === undefined) onNoAnswer?.();
+        else commitProbedUser(probe.seq, next);
+        return;
+      }
+    },
+    [beginProbe, commitProbedUser],
+  );
+
+  const confirmChatter = useCallback((chatterId: string | null) => {
+    if (principalRef.current !== null) return;
+    const next = chatterId === null ? null : chatterPrincipal(chatterId);
+    settlePrincipal(currentPrincipal(), next);
+    if (next !== null) tagPersistEpoch(next);
+  }, [settlePrincipal]);
 
   useEffect(() => {
     let cancelled = false;
@@ -210,38 +338,17 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
     // hydration instead of a network round-trip.
     const snapshot = readAuthSnapshot();
     if (snapshot) {
+      principalRef.current = principalSignature(snapshot);
       setUser(snapshot);
       setLoading(false);
     }
-    (async () => {
-      try {
-        const r = await fetch("/auth/me", {
-          credentials: "same-origin",
-          headers: { Accept: "application/json" },
-        });
-        if (cancelled) return;
-        if (!r.ok) { applyAuthedUser(null); return; }
-        const body = (await r.json()) as AuthedUserDTO | null;
-        const live = body && body.user_id ? body : null;
-        // The snapshot painted someone else (cookie swapped in another
-        // tab, session expired into a different principal). Components
-        // have already mounted and read that identity's persisted caches
-        // — wipe before flipping, exactly as a login would.
-        if (snapshot && live && live.user_id !== snapshot.user_id) {
-          wipeIdentityCaches(queryClient);
-        }
-        applyAuthedUser(live);
-      } catch {
-        // Unchanged from the pre-snapshot behaviour: a boot-time probe
-        // failure resolves to signed-out. The snapshot must not turn a
-        // network hiccup into a session that outlives its cookie.
-        if (!cancelled) applyAuthedUser(null);
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    })();
+    // No answer on boot: drop the optimistic session but keep saved caches,
+    // principalRef and snapshot.
+    void probeAuthedUser(() => cancelled, () => setUser(null)).finally(() => {
+      if (!cancelled) setLoading(false);
+    });
     return () => { cancelled = true; };
-  }, [applyAuthedUser, queryClient]);
+  }, [probeAuthedUser]);
 
   // Re-validate /auth/me when the tab regains focus / becomes visible so a
   // stale impersonation overlay (e.g. another tab stopped impersonating, or
@@ -251,24 +358,14 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
   // user focus/visibility events. The initial load stays owned by the mount
   // effect above.
   useEffect(() => {
+    let cancelled = false;
     let inFlight = false;
     const revalidate = async () => {
       if (inFlight) return;
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       inFlight = true;
-      try {
-        const r = await fetch("/auth/me", {
-          credentials: "same-origin",
-          headers: { Accept: "application/json" },
-        });
-        if (!r.ok) { applyAuthedUser(null); return; }
-        const body = (await r.json()) as AuthedUserDTO | null;
-        applyAuthedUser(body && body.user_id ? body : null);
-      } catch {
-        /* transient network hiccup — keep the current user, retry next focus */
-      } finally {
-        inFlight = false;
-      }
+      // No answer keeps the current user; the next focus retries.
+      try { await probeAuthedUser(() => cancelled); } finally { inFlight = false; }
     };
     const onVisibility = () => {
       if (typeof document !== "undefined" && document.visibilityState === "visible") {
@@ -278,41 +375,32 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
     window.addEventListener("focus", revalidate);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
+      cancelled = true;
       window.removeEventListener("focus", revalidate);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [applyAuthedUser]);
+  }, [probeAuthedUser]);
 
   const login = useCallback(async (username: string, password: string) => {
     const dto = await postJSON<AuthedUserDTO>("/auth/login", { username, password });
     // Wipe any cache from the previous identity BEFORE flipping the user
     // state — otherwise the in-flight render reads the previous user's
     // data through the next paint.
-    wipeIdentityCaches(queryClient);
+    wipeForSwitch();
     applyAuthedUser(dto);
     return dto;
-  }, [queryClient, applyAuthedUser]);
-
-  /** Raw cache wipe + setUser(null). Used by the chatter-login flow when
-   *  it needs to flip identities without going through the network logout
-   *  (the chatter is about to sign in via /chatter/login on the next call
-   *  — we just want the local User state cleared so AuthGate doesn't keep
-   *  rendering as the owner). */
-  const clearUserLocally = useCallback(() => {
-    wipeIdentityCaches(queryClient);
-    applyAuthedUser(null);
-  }, [queryClient, applyAuthedUser]);
+  }, [wipeForSwitch, applyAuthedUser]);
 
   const register = useCallback(async (username: string, password: string) => {
     const dto = await postJSON<AuthedUserDTO>("/auth/register", { username, password });
-    wipeIdentityCaches(queryClient);
+    wipeForSwitch();
     applyAuthedUser(dto);
     return dto;
-  }, [queryClient, applyAuthedUser]);
+  }, [wipeForSwitch, applyAuthedUser]);
 
   const logout = useCallback(async () => {
     try { await postJSON<unknown>("/auth/logout", {}); } catch { /* best effort */ }
-    wipeIdentityCaches(queryClient);
+    wipeForSwitch();
     applyAuthedUser(null);
     // Hard navigate so AuthGate evaluates from scratch. /auth/logout
     // now clears the chatter cookie defensively too, so a chatter ghost
@@ -323,7 +411,7 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
     if (typeof window !== "undefined") {
       window.location.replace("/");
     }
-  }, [queryClient, applyAuthedUser]);
+  }, [wipeForSwitch, applyAuthedUser]);
 
   const startImpersonating = useCallback(
     async (userId: string, adminPassword: string) => {
@@ -335,30 +423,25 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
         "/admin/impersonate",
         { user_id: userId, admin_password: adminPassword },
       );
-      wipeIdentityCaches(queryClient);
+      wipeForSwitch();
       // Re-fetch /auth/me so `user.impersonating` flips on for the banner
       // without waiting for the next reload.
-      const r = await fetch("/auth/me", {
-        credentials: "same-origin",
-        headers: { Accept: "application/json" },
-      });
-      if (r.ok) {
-        const body = (await r.json()) as AuthedUserDTO | null;
-        applyAuthedUser(body && body.user_id ? body : null);
-      } else {
+      await probeAuthedUser(() => false, () => {
         // /auth/me hiccup is benign — UI will resync on next route change.
         // Fall back to a synthesized stub so the banner still renders.
         // NOT via applyAuthedUser: this identity was never confirmed by
         // the server, and a snapshot of it would paint an overlay that
         // may already be gone on the next boot.
         clearAuthSnapshot();
-        setUser({
+        const stub = {
           user_id: dto.impersonating.user_id,
           username: dto.impersonating.username,
-        });
-      }
+        };
+        principalRef.current = principalSignature(stub);
+        setUser(stub);
+      });
     },
-    [queryClient, applyAuthedUser],
+    [wipeForSwitch, probeAuthedUser],
   );
 
   const stopImpersonating = useCallback(async () => {
@@ -369,26 +452,21 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
         headers: { Accept: "application/json" },
       });
     } catch { /* best-effort */ }
-    wipeIdentityCaches(queryClient);
+    wipeForSwitch();
     // Re-fetch /auth/me so the founder's real identity is back in `user`.
-    try {
-      const r = await fetch("/auth/me", {
-        credentials: "same-origin",
-        headers: { Accept: "application/json" },
-      });
-      if (r.ok) {
-        const body = (await r.json()) as AuthedUserDTO | null;
-        applyAuthedUser(body && body.user_id ? body : null);
-      }
-    } catch { /* swallow */ }
-  }, [queryClient, applyAuthedUser]);
+    await probeAuthedUser(() => false);
+  }, [wipeForSwitch, probeAuthedUser]);
 
   const value = useMemo<UserContextValue>(
-    () => ({ user, loading, login, register, logout, startImpersonating, stopImpersonating, clearUserLocally }),
-    [user, loading, login, register, logout, startImpersonating, stopImpersonating, clearUserLocally],
+    () => ({ user, loading, signedOut, confirmChatter, login, register, logout, startImpersonating, stopImpersonating }),
+    [user, loading, signedOut, confirmChatter, login, register, logout, startImpersonating, stopImpersonating],
   );
 
-  return <UserContext.Provider value={value}>{children}</UserContext.Provider>;
+  return (
+    <UserContext.Provider value={value}>
+      <Fragment key={epoch}>{children}</Fragment>
+    </UserContext.Provider>
+  );
 }
 
 export function useUser(): UserContextValue {

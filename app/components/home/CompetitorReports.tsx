@@ -23,7 +23,8 @@ import { relay, type RelayContext } from "@/lib/relay";
 const BG_CTX: RelayContext = { priority: "background" };
 const NET_RATIO = 0.8;
 
-interface RevRow { day: string | null; kind: string | null; total_cents: number; count: number }
+interface RevKindChild { kind: string | null; total_cents: number; count: number }
+interface RevRow { day: string | null; kind: string | null; total_cents: number; count: number; by_kind?: RevKindChild[] }
 interface RevResp { rows: RevRow[] }
 
 type Period = "day" | "week" | "month";
@@ -189,24 +190,14 @@ export default function CompetitorReports() {
     return Array.from(selectedIds!);
   }, [isAll, selectedIds]);
 
-  /* one revenue query per effective id; "__all__" sends no account_id */
-  const revByDayQueries = useQueries({
+  /* one revenue query per effective id using by_kind=true (1 SQL scan returns
+   * both daily series and per-kind breakdown; "__all__" shares the query key
+   * with TotalRevenueChart so Home fires 1 call instead of 3). */
+  const revQueries = useQueries({
     queries: effectiveIds.map((id) => ({
-      queryKey: ["competitor", "revenue-day", id, fromIso, toIso] as const,
+      queryKey: ["stats", "revenue-day-kind", id, fromIso, toIso] as const,
       queryFn: () => {
-        const qs = new URLSearchParams({ group_by: "day", from: fromIso, to: toIso });
-        if (id !== "__all__") qs.set("account_id", id);
-        return relay.get<RevResp>(`/admin/stats/revenue?${qs.toString()}`, BG_CTX);
-      },
-      staleTime: 60_000,
-      placeholderData: keepPreviousData,
-    })),
-  });
-  const revByKindQueries = useQueries({
-    queries: effectiveIds.map((id) => ({
-      queryKey: ["competitor", "revenue-kind", id, fromIso, toIso] as const,
-      queryFn: () => {
-        const qs = new URLSearchParams({ group_by: "kind", from: fromIso, to: toIso });
+        const qs = new URLSearchParams({ group_by: "day", by_kind: "true", from: fromIso, to: toIso });
         if (id !== "__all__") qs.set("account_id", id);
         return relay.get<RevResp>(`/admin/stats/revenue?${qs.toString()}`, BG_CTX);
       },
@@ -218,24 +209,30 @@ export default function CompetitorReports() {
   /* aggregate day rows → map<isoDay, cents> */
   const dailyGross = useMemo(() => {
     const m = new Map<string, number>();
-    for (const q of revByDayQueries) {
+    for (const q of revQueries) {
       for (const r of q.data?.rows ?? []) {
         if (!r.day) continue;
         m.set(r.day, (m.get(r.day) ?? 0) + r.total_cents);
       }
     }
     return dayDates.map((d) => Math.round((m.get(isoDay(d)) ?? 0) * ratio));
-  }, [revByDayQueries, dayDates, ratio]);
+  }, [revQueries, dayDates, ratio]);
 
-  /* aggregate kind rows → buckets */
+  /* aggregate nested by_kind rows → buckets */
   const buckets = useMemo(() => {
     const out = { subscriptions: 0, tips: 0, posts: 0, messages: 0, streams: 0, referrals: 0, other: 0 };
-    for (const q of revByKindQueries) {
-      for (const r of q.data?.rows ?? []) out[bucketOf(r.kind)] += r.total_cents;
+    for (const q of revQueries) {
+      for (const r of q.data?.rows ?? []) {
+        if (r.by_kind) {
+          for (const child of r.by_kind) out[bucketOf(child.kind)] += child.total_cents;
+        } else if (r.kind) {
+          out[bucketOf(r.kind)] += r.total_cents;
+        }
+      }
     }
     for (const k of Object.keys(out) as (keyof typeof out)[]) out[k] = Math.round(out[k] * ratio);
     return out;
-  }, [revByKindQueries, ratio]);
+  }, [revQueries, ratio]);
 
   const totalCents = useMemo(
     () => Object.values(buckets).reduce((a, b) => a + b, 0),

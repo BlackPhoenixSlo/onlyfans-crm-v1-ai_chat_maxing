@@ -71,10 +71,7 @@ interface RuleView {
    *  is copy that names a rule the server will not create. */
   catalogued: boolean;
   /** "This account's rules have not arrived" — every write is held until it
-   *  clears. `isPlaceholderData` is the load-bearing half: the rules query keeps
-   *  the PREVIOUS account's rows on screen while the new one loads, so a switch
-   *  clicked in that window would have flipped a rule belonging to the account
-   *  the operator just left. See the predicate for why neither a failed poll nor
+   *  clears. See the predicate for why neither a failed poll nor
    *  the kind catalog belongs in here. */
   settling: boolean;
 }
@@ -122,7 +119,7 @@ function useRuleView(accountId: string | null, kind: string): RuleView {
   // refetched, so folding it in held the switch against rules that HAD been
   // read. It feeds only the label and the new-rule cadence, both of which have
   // their own fallback.
-  const settling = rulesQ.data === undefined || rulesQ.isPlaceholderData;
+  const settling = rulesQ.data === undefined;
 
   return {
     rules, rule, settling,
@@ -149,9 +146,8 @@ function useAutomationSwitch(
   // the AI Chatter tab's Save makes — so the two switches on this tab cannot
   // drift, and parking two rules can no longer half-fail between two requests.
   //
-  // Still gated on `settling`: the rules query keeps the PREVIOUS account's rows
-  // on screen while the new one loads, and a click in that window would switch
-  // the account the operator just left.
+  // Still gated on `settling`: before the rows arrive the box shows "off" for a
+  // rule that may be running.
   const toggle = (next: boolean) => {
     if (!accountId || view.settling) return;
     switchM.mutate({ kind, enable: next });

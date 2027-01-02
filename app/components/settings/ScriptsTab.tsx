@@ -35,6 +35,7 @@ import {
 } from "@/components/settings/sellerShared";
 import ReengageBuyersTab from "@/components/settings/ReengageBuyersTab";
 import MakeRightTab from "@/components/settings/MakeRightTab";
+import { useScriptChatterConfig } from "@/hooks/useScriptChatter";
 import type { AiChatterConfig } from "@/hooks/useCatalog";
 import StickySaveBar, {
   SaveRow, type SaveControl,
@@ -99,6 +100,7 @@ const SPEND_RULES = [
 
 export default function ScriptsTab({ accountId }: { accountId: string | null }) {
   const cfgQ = useAiChatterConfig(accountId);
+  const scCfgQ = useScriptChatterConfig(accountId);
   const { cfg, set, tz, saveCfg, saveCfgM, configLoaded } = useSellerConfig(accountId);
 
   /** THE config save control, built once and rendered twice — in flow at the
@@ -323,9 +325,20 @@ export default function ScriptsTab({ accountId }: { accountId: string | null }) 
 
   const openOffers = (sessionsQ.data?.offers ?? []).filter((o) => o.status === "open");
 
+  const replyOwner = scCfgQ.data?.reply_owner;
+
   return (
     <MediaCacheProvider accountId={accountId}>
     <div className="space-y-4">
+      {(replyOwner === "script" || replyOwner === "split") && (
+        <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-fg">
+          <b>{replyOwner === "script" ? "Script Chatter owns this account" : "Split A/B active"}</b>{" "}
+          (<code>reply_owner={replyOwner}</code>).{" "}
+          {replyOwner === "script"
+            ? "AI Chatter is parked while Script Chatter replies to fans. Your settings below remain saved for clean rollback."
+            : "Script Chatter handles pilot/treatment fans while AI Chatter handles control fans."}
+        </div>
+      )}
       <Card className="p-4 space-y-3">
         <div className="flex items-center gap-2">
           <Bot size={16} />

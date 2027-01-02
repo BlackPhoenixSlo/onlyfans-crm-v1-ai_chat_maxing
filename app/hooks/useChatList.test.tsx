@@ -12,6 +12,7 @@
  *   • the Refresh button still re-walks every loaded page (it is the user's
  *     only recovery path after missed SSE events),
  *   • a row promoted into the fresh head page renders ONCE, from the head,
+ *     and the rows it pushed off an unfiltered head stay loaded,
  *   • page COUNT stays the cursor — `fetchNextPage` offsets never drift,
  *   • unified scope re-reads offset 0 per account (not "the first N of the
  *     merged list", which is not a stable per-account cursor),
@@ -61,6 +62,7 @@ vi.mock("@/lib/events", () => ({
       set.add(fn);
       return () => set.delete(fn);
     },
+    onResumeAfterDrop: () => () => {},
   },
 }));
 vi.mock("@/hooks/useServerScheduledSends", () => ({
@@ -76,7 +78,8 @@ vi.mock("@/hooks/useAllModelsInclude", () => ({
   }),
 }));
 
-import { useChatList } from "@/hooks/useChatList";
+import { triggerChatHeadCatchUp, useChatList } from "@/hooks/useChatList";
+import { wipeIdentityStorage } from "@/contexts/UserContext";
 import { useInboxRealtime } from "@/hooks/useInboxRealtime";
 import { isSlimOFUser, useOFUser } from "@/hooks/useOFUser";
 import { relay, type OFChatItem } from "@/lib/relay";
@@ -272,13 +275,13 @@ describe("useChatList periodic refresh", () => {
     // ...and the stale deep copy is left in place, so nothing below it shifts.
     // Leaving it there is deliberate: page COUNT is the `fetchNextPage` cursor,
     // so punching a hole in page 2 would make the next fetch skip a server row.
-    expect(ids).toEqual([6, 10, 8, 7]);
+    // Fan 9, pushed off the head, sits at an offset nobody asks for again: it stays.
+    expect(ids).toEqual([6, 10, 9, 8, 7]);
   });
 
-  it("recovers a row the fresh head page displaced, on manual refresh", async () => {
-    // The documented cost of a head-only poll: fan 9 was the tail of page 0, a
-    // promotion pushes it to server offset 2 — an offset the STALE page 1
-    // predates — so it drops out of the flattened list until a full re-walk.
+  it("keeps a row the fresh head page displaced, and a manual refresh agrees", async () => {
+    // Fan 9 was the tail of page 0; a promotion pushes it to server offset 2, an
+    // offset the STALE page 1 predates.
     const h = await renderThreePages();
     let promoted = false;
     serve = (_aid, offset) => {
@@ -298,12 +301,10 @@ describe("useChatList periodic refresh", () => {
 
     await settle(POLL_MS);
     await until("head spliced", () => h.result.current.data[0]?.withUser.id === 6);
-    expect(h.result.current.data.map((c) => c.withUser.id)).not.toContain(9);
+    expect(h.result.current.data.map((c) => c.withUser.id)).toEqual([6, 10, 9, 8, 7]);
 
-    // Refresh re-walks every page — which is exactly why it stays a full
-    // refetch. This is the user's recovery path, not a nice-to-have.
     await act(async () => { await h.result.current.refresh(); });
-    await until("fan 9 back", () => h.result.current.data.some((c) => c.withUser.id === 9));
+    await settle();
     expect(h.result.current.data.map((c) => c.withUser.id)).toEqual([6, 10, 9, 8, 7]);
   });
 
@@ -350,12 +351,61 @@ describe("useChatList periodic refresh", () => {
     expect(calls.map((c) => c.accountId).sort()).toEqual(["acct-a", "acct-b", "acct-c"]);
   });
 
-  it("carries the active filter on the poll", async () => {
-    await renderThreePages({ filter: "unread" });
+  it("keeps a failed account's rows on a unified head refresh, and all rows when every account fails", async () => {
+    mockScope = { kind: "all" };
+    mockAccounts = [{ id: "acct-a" }, { id: "acct-b" }];
+    serve = (aid) => ({ list: [row(aid.charCodeAt(5) * 10 + 1, "2026-08-25T10:00:00Z")], hasMore: false });
+    const h = renderHook(() => useChatList(), { wrapper });
+    await until("2 accounts", () => h.result.current.data.length === 2);
+
+    serve = (aid) => {
+      if (aid === "acct-b") throw new Error("acct-b down");
+      return { list: [row(971, "2026-08-25T11:00:00Z")], hasMore: false };
+    };
+    await settle(POLL_MS);
+    await until("a refreshed", () => h.result.current.data[0]?.lastMessage?.createdAt === "2026-08-25T11:00:00Z");
+    expect(h.result.current.data.map((c) => c.withUser.id).sort()).toEqual([971, 981]);
+
+    serve = () => { throw new Error("relay down"); };
+    relayGet.mockClear();
+    await settle(POLL_MS);
+    await until("polled", () => chatCalls().length === 2);
+    await settle();
+    expect(h.result.current.data.length).toBe(2);
+    expect(h.result.current.isSuccess).toBe(true);
+  });
+
+  it("discards an older head response that lands after a newer one", async () => {
+    let releaseSlow: (v: { list: OFChatItem[]; hasMore: boolean }) => void = () => {};
+    serve = () => ({ list: [row(10, "2026-08-25T10:00:00Z")], hasMore: false });
+    const h = renderHook(() => useChatList(), { wrapper });
+    await until("page 0", () => h.result.current.data.length === 1);
+
+    let n = 0;
+    serve = (() => {
+      n += 1;
+      if (n === 1) return new Promise((r) => { releaseSlow = r; });
+      return { list: [row(12, "2026-08-25T12:00:00Z")], hasMore: false };
+    }) as unknown as typeof serve;
+    await settle(POLL_MS);
+    expect(n).toBe(1);
+    await act(async () => { triggerChatHeadCatchUp(); });
+    await until("newer head", () => h.result.current.data[0]?.withUser.id === 12);
+
+    await act(async () => { releaseSlow({ list: [row(11, "2026-08-25T11:00:00Z")], hasMore: false }); });
+    await settle();
+    expect(h.result.current.data.map((c) => c.withUser.id)).toEqual([12]);
+  });
+
+  it("carries the active filter on the poll, and drops a row that left the filter", async () => {
+    const h = await renderThreePages({ filter: "unread" });
+    serve = () => ({ list: [row(10, "2026-08-25T10:00:00Z")], hasMore: true });
 
     await settle(POLL_MS);
 
     expect(chatCalls()).toEqual([expect.objectContaining({ offset: 0, filter: "unread" })]);
+    await until("fan 9 left the filter", () => h.result.current.data.length === 4);
+    expect(h.result.current.data.map((c) => c.withUser.id)).toEqual([10, 8, 7, 6]);
   });
 
   it("polls a single-page list the same way — one head read, no spinner", async () => {
@@ -368,6 +418,7 @@ describe("useChatList periodic refresh", () => {
     serve = () => ({ list: [row(11, "2026-08-25T11:00:00Z")], hasMore: false });
     await settle(POLL_MS);
     await until("head spliced", () => h.result.current.data[0]?.withUser.id === 11);
+    expect(h.result.current.data.map((c) => c.withUser.id)).toEqual([11]);
     poll.stop();
 
     expect(chatCalls().map((c) => c.offset)).toEqual([0]);
@@ -464,6 +515,36 @@ describe("useChatList head poll x useInboxRealtime", () => {
     relayGet.mockClear();
     await act(async () => { await h.result.current.loadMore(); });
     expect(chatCalls().map((c) => c.offset)).toEqual([75]);
+  });
+
+  it("keeps all 75 loaded chats when 26 deep ones are promoted and the head is caught up", async () => {
+    const at = (minute: number) => new Date(Date.UTC(2026, 7, 25, 0, minute)).toISOString();
+    const minuteOf = new Map(Array.from({ length: 75 }, (_, i) => [i + 1, i + 1])); // fan 75 is the newest
+    serve = (_aid, offset) => {
+      const fans = [...minuteOf].sort((a, b) => b[1] - a[1]).slice(offset, offset + 25);
+      return { list: fans.map(([fan, minute]) => row(fan, at(minute))), hasMore: offset + 25 < 75 };
+    };
+    const h = renderHook(() => useChatList({}), { wrapper });
+    renderHook(() => useInboxRealtime(), { wrapper });
+    await until("page 0", () => h.result.current.data.length === 25);
+    await act(async () => { await h.result.current.loadMore(); });
+    await act(async () => { await h.result.current.loadMore(); });
+    await until("75 chats", () => h.result.current.data.length === 75);
+
+    for (let fan = 1; fan <= 26; fan++) {
+      minuteOf.set(fan, 100 + fan);
+      fireInbound(fan, `new ${fan}`, at(100 + fan));
+    }
+    await settle();
+    expect(h.result.current.data).toHaveLength(75);
+    relayGet.mockClear();
+    await act(async () => { triggerChatHeadCatchUp(); });
+    await until("head read", () => chatCalls().length === 1);
+    await settle(10);
+
+    const ids = h.result.current.data.map((c) => Number(c.withUser.id));
+    expect(new Set(ids).size).toBe(75);
+    expect(ids.slice(0, 26)).toEqual(Array.from({ length: 26 }, (_, i) => 26 - i));
   });
 
   it("OF-list stub (pass-2 with displayName/notice) and local stub (pass-1) still upgrade via useOFUser on open", async () => {
@@ -575,5 +656,32 @@ describe("useChatList head poll x useInboxRealtime", () => {
     renderHook(() => useOFUser("acct-a", 11), { wrapper });
     await settle(10);
     expect(relayGet).not.toHaveBeenCalled();
+  });
+});
+
+describe("useChatList: profile lookups across an identity switch", () => {
+  it.each([
+    ["the chat list", "/api/of/v2/chats"],
+    ["the local names", "/admin/fans/"],
+    ["the OF profiles", "/api/of/v2/users/list"],
+  ])("writes no fan profile when %s answers after the wipe", async (_name, held) => {
+    serve = () => ({ list: [row(10, "2026-08-25T10:00:00Z")], hasMore: false });
+    let answer!: () => void;
+    relayGet.mockImplementation(async (path: string) => {
+      if (path.startsWith(held)) await new Promise<void>((r) => { answer = r; });
+      if (path.startsWith("/api/of/v2/users/list")) return { 10: { id: 10, name: "Old", username: "old" } };
+      if (path.startsWith("/admin/fans/")) {
+        return { fans: held === "/api/of/v2/users/list" ? {} : { 10: { id: 10, name: "Old", username: "old" } } };
+      }
+      return serve("acct-a", 0);
+    });
+    const { unmount } = renderHook(() => useChatList({}), { wrapper });
+    await until("held request", () => !!answer);
+    unmount();
+    client.clear();
+    wipeIdentityStorage();
+    answer();
+    await settle(50);
+    expect(client.getQueryCache().findAll({ queryKey: ["of-user"] })).toHaveLength(0);
   });
 });

@@ -38,10 +38,11 @@ from audience_include import (
     AUDIENCE_INCLUDE_KIND, AudienceHalt, _crawl_list_ids_blocking,
     established_fan_ids, norm_audience_mode,
 )
-from audiences import _page_all_checked, broadcast_lock
+from audiences import broadcast_lock
 from automation_registry import register
 from db.engine import get_session
 from db.models import AccountAiConfig, AudienceEnrollment, List as ListModel, ListMember
+import subscriber_roster
 
 log = logging.getLogger("of-relay.automation.audience_sync")
 
@@ -82,20 +83,24 @@ async def _include_row(account_id: str, list_id: int) -> ListModel | None:
     return row
 
 
-def _scan_roster_blocking(client) -> tuple[set[int], bool]:
-    """(active subscriber fan ids, hit_backstop). Complete-or-truncated, never
-    silently partial — the diff below must not judge fans off a short read."""
-    rows, truncated = _page_all_checked(
-        lambda off: client.subscribers(type="active", limit=_ROSTER_PAGE, offset=off))
-    ids = set()
+def _scan_roster_blocking(client, *, platform: str = "onlyfans") -> tuple[set[int], bool]:
+    """(active subscriber fan ids, incomplete). Shares roster completeness and
+    int64 bounds with subscriber_roster so unconfirmed empty scans never build
+    a false baseline."""
+    rows, incomplete, confirmed_empty = subscriber_roster._crawl_blocking(client)
+    if incomplete:
+        return set(), True
+    ids: set[int] = set()
     for u in rows:
-        uid = u.get("id")
-        if uid is not None:
-            try:
-                ids.add(int(uid))
-            except (TypeError, ValueError):
-                continue
-    return ids, truncated
+        fid = subscriber_roster.valid_fan_id(u.get("id"))
+        if fid is None or fid in ids:
+            return set(), True
+        ids.add(fid)
+    if not ids and not (
+        subscriber_roster.confirms_empty_active_roster(platform) and confirmed_empty
+    ):
+        return set(), True
+    return ids, False
 
 
 async def _ledger_rows(account_id: str) -> dict[int, AudienceEnrollment]:
@@ -142,6 +147,19 @@ async def fast_path_enroll(account_id: str, fan_id, *, client) -> bool:
     row = await _include_row(account_id, list_id)
     if row is None or not row.of_list_id:
         return False
+    import of_list_ownership as _ownership
+    async with get_session() as s:
+        conflict = await _ownership.of_list_ownership_conflict(
+            s,
+            str(account_id),
+            int(row.of_list_id),
+            caller_kind=AUDIENCE_INCLUDE_KIND,
+            exclude_list_row_id=int(row.id),
+        )
+    if conflict is not None:
+        log.error("audience fast-path refused account=%s list=%s (%s)",
+                  account_id, row.of_list_id, conflict)
+        return False
     meta = _meta(row)
     if not meta.get("baseline_ready"):
         return False
@@ -185,6 +203,19 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     if not row.of_list_id:
         return {"status": "error", "reason": "include_list_unlinked"}
     of_list_id = int(row.of_list_id)
+    import of_list_ownership as _ownership
+    async with get_session() as s:
+        conflict = await _ownership.of_list_ownership_conflict(
+            s,
+            str(account_id),
+            of_list_id,
+            caller_kind=AUDIENCE_INCLUDE_KIND,
+            exclude_list_row_id=int(row.id),
+        )
+    if conflict is not None:
+        log.error("audience_sync refused account=%s list=%s (%s)",
+                  account_id, of_list_id, conflict)
+        return {"status": "error", "reason": "include_list_ownership_conflict"}
     meta = _meta(row)
     now = datetime.utcnow()
     stats: dict = {"mode": mode, "auto_add": auto_add, "list_id": int(row.id)}
@@ -197,7 +228,10 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     baseline_ready = bool(meta.get("baseline_ready"))
     ledger = await _ledger_rows(account_id)
     if auto_add:
-        roster, truncated = await asyncio.to_thread(_scan_roster_blocking, client)
+        plat = subscriber_roster.account_platform(account_id)
+        roster, truncated = await asyncio.to_thread(
+            _scan_roster_blocking, client, platform=plat,
+        )
         stats["roster_seen"] = len(roster)
         if truncated:
             # An incomplete roster must QUEUE, never admit — and it breaks the

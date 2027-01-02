@@ -20,13 +20,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import random
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import String, and_, case, cast, func, or_, select
 
 from db.engine import get_session
 from db.models import AccountAiConfig, Message, ScheduledJob
@@ -40,7 +41,7 @@ from .pacing import PICBACK_CEIL_S
 
 log = logging.getLogger("of-relay.automation.instant_hours")
 
-KINDS = frozenset({"ai_chatter", "welcome_chatter_for_info"})
+KINDS = frozenset({"ai_chatter", "welcome_chatter_for_info", "script_chatter"})
 
 # Three blocks with real gaps between them, at the hours fans write most.
 DEFAULT_BLOCKS = [["10:00", "13:00"], ["17:00", "18:00"], ["22:00", "00:00"]]
@@ -348,6 +349,10 @@ def is_instant_run(payload) -> bool:
     return isinstance(payload, dict) and payload.get("instant") is True
 
 
+_MAX_INT64 = (1 << 63) - 1
+_MAX_SAFE_JS_INT = (1 << 53) - 1
+
+
 def instant_fan(payload) -> int | None:
     """The one fan a well-formed instant job answers, else None. The lane is
     picked by a LIKE on the JSON, so every reader of an instant row asks this
@@ -355,35 +360,147 @@ def instant_fan(payload) -> int | None:
     if not is_instant_run(payload):
         return None
     ids = payload.get("only_fan_ids")
-    if not isinstance(ids, list) or len(ids) != 1 or isinstance(ids[0], bool):
+    if not isinstance(ids, list) or len(ids) != 1:
         return None
-    try:
-        return int(ids[0])
-    except (TypeError, ValueError):
+    raw = ids[0]
+    if isinstance(raw, bool):
         return None
+    if isinstance(raw, int):
+        return raw if 0 <= raw <= _MAX_INT64 else None
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            return None
+        if raw < 0 or raw > _MAX_SAFE_JS_INT:
+            return None
+        return int(raw)
+    if isinstance(raw, str):
+        if not raw or len(raw) > 20 or not raw.isascii() or not raw.isdigit():
+            return None
+        v = int(raw)
+        return v if 0 <= v <= _MAX_INT64 else None
+    return None
 
 
 def fan_of_row(payload_json: str | None) -> int | None:
+    if not isinstance(payload_json, str):
+        return None
     try:
         return instant_fan(json.loads(payload_json or "{}"))
-    except ValueError:
+    except (TypeError, ValueError, OverflowError, RecursionError):
         return None
+
+
+def _parse_job_ts(val, *, as_epoch: bool = False) -> datetime | None:
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        if val.tzinfo is not None:
+            try:
+                return val.astimezone(timezone.utc).replace(tzinfo=None)
+            except (OverflowError, OSError, ValueError):
+                return None
+        return val
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        f = float(val)
+        if not math.isfinite(f):
+            return None
+        try:
+            return datetime.fromtimestamp(f, tz=timezone.utc).replace(tzinfo=None)
+        except (OverflowError, OSError, ValueError):
+            return None
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        if not as_epoch:
+            iso_s = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+            try:
+                dt = datetime.fromisoformat(iso_s)
+                if dt.tzinfo is not None:
+                    return dt.astimezone(timezone.utc).replace(tzinfo=None)
+                return dt
+            except (ValueError, OverflowError, OSError):
+                pass
+        try:
+            f = float(s)
+        except ValueError:
+            return None
+        if not math.isfinite(f):
+            return None
+        try:
+            return datetime.fromtimestamp(f, tz=timezone.utc).replace(tzinfo=None)
+        except (OverflowError, OSError, ValueError):
+            return None
+    return None
 
 
 async def jobs_by_fan(account_id: str, kind: str, statuses: tuple[str, ...],
                       since: timedelta) -> dict[int, datetime]:
     """Fan -> when his newest instant job in one of these states was queued."""
     async with get_session() as s:
-        rows = (await s.execute(
-            select(ScheduledJob.payload_json, ScheduledJob.created_at).where(
-                ScheduledJob.account_id == str(account_id),
-                ScheduledJob.kind.in_(kind_family(kind)),
-                ScheduledJob.status.in_(statuses),
-                ScheduledJob.run_at >= datetime.utcnow() - since,
-                ScheduledJob.payload_json.like(INSTANT_LIKE),
-            ).order_by(ScheduledJob.created_at)
-        )).all()
-    return {f: at for pj, at in rows if (f := fan_of_row(pj)) is not None}
+        bind = s.get_bind()
+        is_sq = bind is not None and bind.dialect.name == "sqlite"
+        if is_sq:
+            rows = (await s.execute(
+                select(
+                    func.hex(ScheduledJob.payload_json),
+                    func.typeof(ScheduledJob.payload_json),
+                    func.hex(ScheduledJob.created_at),
+                    func.typeof(ScheduledJob.created_at),
+                ).where(
+                    ScheduledJob.account_id == str(account_id),
+                    ScheduledJob.kind.in_(kind_family(kind)),
+                    ScheduledJob.status.in_(statuses),
+                    ScheduledJob.run_at >= datetime.utcnow() - since,
+                    func.instr(ScheduledJob.payload_json, INSTANT_LIKE.strip("%")) > 0,
+                ).order_by(ScheduledJob.created_at)
+            )).all()
+        else:
+            rows = (await s.execute(
+                select(ScheduledJob.payload_json, ScheduledJob.created_at).where(
+                    ScheduledJob.account_id == str(account_id),
+                    ScheduledJob.kind.in_(kind_family(kind)),
+                    ScheduledJob.status.in_(statuses),
+                    ScheduledJob.run_at >= datetime.utcnow() - since,
+                    ScheduledJob.payload_json.like(INSTANT_LIKE),
+                ).order_by(ScheduledJob.created_at)
+            )).all()
+    out: dict[int, datetime] = {}
+    if is_sq:
+        for pj_hex, pj_type, hex_at, col_type in rows:
+            if pj_type != "text" or not isinstance(pj_hex, str):
+                continue
+            try:
+                pj = bytes.fromhex(pj_hex).decode("utf-8")
+            except (ValueError, UnicodeDecodeError):
+                continue
+            f = fan_of_row(pj)
+            if f is None:
+                continue
+            dt: datetime | None = None
+            if col_type != "null" and hex_at:
+                try:
+                    raw_str = bytes.fromhex(hex_at).decode("utf-8")
+                except (ValueError, UnicodeDecodeError):
+                    raw_str = None
+                if raw_str is not None:
+                    dt = _parse_job_ts(
+                        raw_str, as_epoch=(col_type in ("integer", "real")),
+                    )
+            dt = dt or datetime.min
+            prev = out.get(f)
+            if prev is None or dt >= prev:
+                out[f] = dt
+    else:
+        for pj, raw_at in rows:
+            f = fan_of_row(pj)
+            if f is None:
+                continue
+            dt = raw_at or datetime.min
+            prev = out.get(f)
+            if prev is None or dt >= prev:
+                out[f] = dt
+    return out
 
 
 async def tried(account_id: str, kind: str) -> dict[int, datetime]:
@@ -405,12 +522,9 @@ async def hand_off(account_id: str, kind: str, fan_ids: list[int],
     busy = await jobs_by_fan(account_id, kind, ("pending", "running"), timedelta(days=1))
     fresh = [int(f) for f in fan_ids if int(f) not in busy][:limit]
     for f in fresh:
-        # The webhook's picture floor: his queued picture lands before any words.
-        pic = await wd.imminent_pending_job(account_id, "image_reply", f,
-                                            within_s=PICBACK_CEIL_S)
         await ax.enqueue_job(account_id, kind, payload={
             **payload, "only_fan_ids": [f], "instant": True},
-            run_at=pic[0] if pic is not None else None)
+            run_at=await wd.picture_floor(account_id, f))
     if fresh:
         ax.wake_supervisor()
     return len(fresh)

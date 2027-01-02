@@ -9,23 +9,14 @@
  * localStorage so it survives in-app navigation that drops the query string.
  */
 
-const SHARE_TOKEN_KEY = "chatterly:share_token";
-let cachedToken: string | null | undefined;
-let storageListenerBound = false;
+import { cachedStorageKey } from "./cachedStorage";
 
-function ensureStorageListener(): void {
-  if (storageListenerBound || typeof window === "undefined") return;
-  storageListenerBound = true;
-  window.addEventListener("storage", (e) => {
-    if (e.key === null || e.key === SHARE_TOKEN_KEY) {
-      cachedToken = undefined;
-    }
-  });
-}
-
-export function resetShareTokenCache(): void {
-  cachedToken = undefined;
-}
+const stored = cachedStorageKey<string | null>(
+  "chatterly:share_token",
+  (raw) => raw,
+  (token) => token,
+  null,
+);
 
 /**
  * Read the share token from the URL or from a previously-stored localStorage
@@ -34,28 +25,14 @@ export function resetShareTokenCache(): void {
  */
 export function resolveShareToken(): string | null {
   if (typeof window === "undefined") return null;
-  ensureStorageListener();
   const search = window.location.search;
   if (search.includes("t=")) {
     const fromUrl = new URLSearchParams(search).get("t");
     if (fromUrl) {
-      if (cachedToken !== fromUrl) {
-        cachedToken = fromUrl;
-        try {
-          window.localStorage.setItem(SHARE_TOKEN_KEY, fromUrl);
-        } catch {
-          /* ignore quota / safari private */
-        }
-      }
+      // A failed write drops the cache, so the next call retries it.
+      if (stored.read() !== fromUrl) stored.write(fromUrl);
       return fromUrl;
     }
   }
-  if (cachedToken !== undefined) return cachedToken;
-  try {
-    cachedToken = window.localStorage.getItem(SHARE_TOKEN_KEY);
-    return cachedToken;
-  } catch {
-    cachedToken = null;
-    return null;
-  }
+  return stored.read();
 }

@@ -76,4 +76,27 @@ describe("useAccounts principal isolation", () => {
     await waitFor(() => expect(result.current.data?.accounts?.[0]?.id).toBe("acct-b"));
     expect(relayGet).toHaveBeenCalledTimes(2);
   });
+
+  it("propagates platform from /chatter/me/accounts into AccountMeta for chatter sessions", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce({
+      ok: true,
+      json: async () => [
+        { account_id: "of-1", nickname: "OF Model", color: null, platform: "onlyfans", owner_id: "u1", owner_username: "owner" },
+        { account_id: "fan-1", nickname: "Fansly Model", color: null, platform: "fansly", owner_id: "u1", owner_username: "owner" },
+      ],
+    } as Response);
+    try {
+      mockChatter = { chatter_id: "c1", username: "chatter1" };
+      const { result } = renderHook(() => useAccounts(), { wrapper });
+      await waitFor(() => expect(result.current.data?.accounts?.length).toBe(2));
+      expect(result.current.data?.accounts).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: "of-1", platform: "onlyfans" }),
+          expect.objectContaining({ id: "fan-1", platform: "fansly" }),
+        ]),
+      );
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });

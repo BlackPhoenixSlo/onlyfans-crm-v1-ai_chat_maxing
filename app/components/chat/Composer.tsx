@@ -20,32 +20,36 @@
  * drop it. Their ids ride along on send as `mediaFiles`.
  */
 
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 
-import { Button } from "@/components/ui/primitives";
 import { cn } from "@/lib/utils";
+import { removeBoundedStorageItem, setBoundedStorageItem } from "@/lib/boundedStorage";
 import { sanitizePriceInput } from "@/lib/priceInput";
 import { isPhoneViewport } from "@/lib/isPhone";
 import { type VaultMedia } from "@/lib/relay";
-import { proxyImage } from "@/lib/mediaUrl";
+import { canBeFreePreview, freePreviewIds, proxyImage } from "@/lib/mediaUrl";
+import { boundedMapSet } from "@/lib/boundedMap";
 import { type FanId } from "@/lib/fanId";
+import { isOnlyFansAccount } from "@/lib/ownerId";
 import { useFanVaultHistory } from "@/hooks/useFanVaultHistory";
 import { useReorder } from "@/hooks/useReorder";
 import { useSavedReplies } from "@/hooks/useSavedReplies";
 
 import dynamic from "next/dynamic";
 
-import { EmojiPickerButton, EmojiQuickRow, insertAtCursor } from "./EmojiBar";
-import { LinesPicker } from "./LinesPicker";
+import { EmojiQuickRow } from "./EmojiBar";
 import { useFanLines, type FanLine } from "@/hooks/useFanLines";
-import { GifPickerButton, GifPickerStrip, type PickedGif } from "./GifPicker";
+import { GifPickerStrip, type PickedGif } from "./GifPicker";
 import {
-  TemplatePicker,
   templateMediaToVault,
   fromLocal as savedReplyToPicked,
   type PickedTemplate,
 } from "./TemplatePicker";
-import { TagCreatorsPicker, TaggedCreatorChips, type TaggedCreatorChoice } from "./TagCreatorsPicker";
+import { TaggedCreatorChips, type TaggedCreatorChoice } from "./TagCreatorsPicker";
+import { ComposerTextInput, type ComposerTextInputHandle } from "./ComposerTextInput";
+import { ComposerScheduleRow, isFutureSchedule, toLocalInput } from "./ComposerScheduleRow";
+import { ComposerStaticPickers } from "./ComposerStaticPickers";
 
 // VaultPicker is heavy (hover-scrub state, fan-vault-history, wall-media,
 // per-fan MRU localStorage). The composer mounts on every chat surface,
@@ -67,7 +71,7 @@ export interface SendArgs {
   /** Vault media ids that should be sent UNLOCKED (free previews) when
    *  `price > 0`. Order doesn't matter to OF — the locked/unlocked split
    *  is per-media-id, not by position. Omit / `[]` ⇒ everything locked. */
-  previews?: number[];
+  previews?: FanId[];
   /** ISO 8601 send-at timestamp. When set, the relay queues via the
    *  /messages/scheduled endpoint instead of sending immediately. */
   scheduledAt?: string;
@@ -116,13 +120,15 @@ export interface ComposerProps {
   composerApiRef?: React.MutableRefObject<ComposerApi | null>;
 }
 
-export function Composer({
+const MemoEmojiQuickRow = memo(EmojiQuickRow);
+const OF_MIN_PPV_PRICE = 3;
+
+export const Composer = memo(function Composer({
   accountId, fanId = null, onSend, disabled, inflight = 0, placeholder,
   canSend: chatCanSend = true, cannotSendReason,
   quoted, onClearQuoted,
   composerApiRef,
 }: ComposerProps) {
-  const [text, setText] = useState("");
   const [priceOpen, setPriceOpen] = useState(false);
   const [price, setPrice] = useState<string>("");
   // Default OFF per DA ruling on asks #6 + #17: lock-text is opt-in. The
@@ -142,21 +148,20 @@ export function Composer({
     setPreviewCount(updater);
   };
   const [scheduleOpen, setScheduleOpen] = useState(false);
-  const [scheduleAt, setScheduleAt] = useState<string>("");
+  // Survives closing the row so close/reopen keeps the picked time.
+  const [scheduleAt, setScheduleAt] = useState("");
   const [taggedCreators, setTaggedCreators] = useState<TaggedCreatorChoice[]>([]);
   // Picked GIFs. OF accepts ONE GIF per send (top-level `giphyId`, sibling
   // of `mediaFiles`). When the user picks multiple, the submit handler
   // fans them out as separate sends — verified live 2026-05-23.
   const [pickedGifs, setPickedGifs] = useState<PickedGif[]>([]);
   const [gifPickerOpen, setGifPickerOpen] = useState(false);
-  const [quickMenuOpen, setQuickMenuOpen] = useState(false);
-  const quickMenuRef = useRef<HTMLDivElement | null>(null);
   /** Transient confirmation after a quick-send / scheduler fires. Lets the
    *  user know the message is queued locally — the textarea clears, so
    *  without this the action looks like nothing happened. */
   const [sendToast, setSendToast] = useState<string | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const textInputRef = useRef<ComposerTextInputHandle | null>(null);
   // Per-fan vault history — drives the green "BOUGHT" badge so the chatter
   // can see at a glance which attached tiles the fan already paid for (and
   // can avoid charging again). Only meaningful for single-fan composers
@@ -205,20 +210,16 @@ export function Composer({
   const showDivider =
     showPpv && effectivePreviewCount > 0 && effectivePreviewCount < attached.length;
   const hasGifs = pickedGifs.length > 0;
-  const canSend =
-    !disabled &&
-    chatCanSend &&
-    (text.trim().length > 0 || hasAttachments || hasGifs) &&
-    (!priceOpen || numericPrice == null || numericPrice >= 0);
+  const priceValid = !priceOpen || numericPrice == null || numericPrice >= 0;
   // Surface OF's block reason at the top of the composer when sending is
   // disallowed. Saves the user from typing a message that will 400.
   const blocked = !chatCanSend;
 
-  function showToast(msg: string) {
+  const showToast = useCallback((msg: string) => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     setSendToast(msg);
     toastTimerRef.current = setTimeout(() => setSendToast(null), 6000);
-  }
+  }, []);
 
   // Clear any pending toast/migration-banner timer on unmount so it can't
   // fire setSendToast after the composer is gone (chat switches remount it).
@@ -226,91 +227,125 @@ export function Composer({
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
   }, []);
 
-  async function submit(opts?: { delayMinutes?: number }) {
-    const body = text.trim();
+  // Held from submit until the commit of the draft reset (a second Enter before
+  // that render would resend the same attachments/GIFs/price). The reset always
+  // re-renders: it sets fresh [] arrays, which never bail out as equal state.
+  const submitLockRef = useRef(false);
+  useEffect(() => { submitLockRef.current = false; });
+  const draftEmptyRef = useRef(true);
+  draftEmptyRef.current = !hasAttachments && !hasGifs && !price && taggedCreators.length === 0 && !scheduleAt;
+  const qc = useQueryClient();
+
+  const submitImpl = async (rawText: string, opts?: { delayMinutes?: number }) => {
+    const body = rawText.trim();
     if (!body && !hasAttachments && !hasGifs) return;
+    if (submitLockRef.current) return;
     const args: SendArgs = { text: body };
-    // Paid path: a typed price > 0 is the sole signal. (The previous
-    // "Send as paid" toggle was redundant — if a price is set, the message
-    // is PPV; clear the price to send free.)
+    // Paid path: a typed price > 0 is the sole signal; clear price to send free.
     if (numericPrice != null && numericPrice > 0) {
+      // OF rejects priced messages under $3 (service/automations/ppv_send.py).
+      if (numericPrice < OF_MIN_PPV_PRICE && accountId && isOnlyFansAccount(qc, accountId)) {
+        showToast(`⚠ OnlyFans minimum PPV price is $${OF_MIN_PPV_PRICE}`);
+        return;
+      }
       args.price = numericPrice;
       args.lockedText = lockText;
       if (effectivePreviewCount > 0) {
-        args.previews = attached
-          .slice(0, effectivePreviewCount)
-          .filter(canBeFreePreview)
-          .map((m) => m.id);
+        args.previews = freePreviewIds(attached, effectivePreviewCount);
       }
     }
     if (hasAttachments) args.attached = attached;
     if (taggedCreators.length > 0) {
       args.taggedUsers = taggedCreators.map((c) => c.id);
     }
-    // OF accepts ONE GIF per send (verified live 2026-05-23). When the
-    // user picked multiple, ride the first one on this send and fan out
-    // the rest as standalone GIF-only sends below.
+    // OF accepts ONE GIF per send (verified live 2026-05-23). Ride the first
+    // on this send and fan out trailing GIFs as standalone GIF-only sends.
     const firstGif = pickedGifs[0];
     const trailingGifs = pickedGifs.slice(1);
     if (firstGif) args.giphyId = firstGif.id;
-    // Quick-send delay (1/3/5/7/10/15) takes priority over the explicit
-    // scheduler row — they're alternate UIs for the same idea.
+    // Quick-send delay takes priority over the explicit scheduler row.
     if (opts?.delayMinutes && opts.delayMinutes > 0) {
       args.scheduledAt = new Date(Date.now() + opts.delayMinutes * 60_000).toISOString();
     } else if (scheduleOpen && scheduleAt) {
-      // datetime-local has no tz suffix. Treat the value as local-time and
-      // let the Date constructor attach the user's tz when serializing.
-      const d = new Date(scheduleAt);
-      if (!Number.isNaN(d.getTime()) && d.getTime() > Date.now()) {
-        args.scheduledAt = d.toISOString();
+      if (!isFutureSchedule(scheduleAt)) {
+        showToast("⚠ Scheduled time has passed — pick a new time or clear it");
+        return;
       }
+      // datetime-local has no tz suffix; Date attaches local tz when serializing.
+      args.scheduledAt = new Date(scheduleAt).toISOString();
     }
-    // Decide which kind of "queued" toast to show. setSendToast also
-    // happens for immediate sends so it's a quiet "sent" confirmation —
-    // but only when scheduled, where the textarea clears with no bubble
-    // to indicate progress (the scheduled ghost bubble shows it instead).
-    // BOTH branches are server-side now: ≤15 min goes on our executor queue,
-    // longer on OF's — either way it survives reload + every chatter sees it.
-    // The scheduled toast is deferred until the enqueue actually SUCCEEDS (see
-    // below). It used to fire here, before the await — so a refused schedule
-    // (a Fansly PPV/media send the relay 400s) cleared the composer and
-    // announced "Scheduled ✓" for a message that no longer existed anywhere.
-    // A snapshot lets us hand the operator their message back if that happens.
-    const restore = {
-      text, price, priceOpen, attached, previewCount,
-      previewTouched: previewCountTouchedRef.current,
-      scheduleOpen, scheduleAt, taggedCreators, pickedGifs,
-    };
-    setText("");
-    setPrice("");
-    setPriceOpen(false);
-    setAttached([]);
-    setPreviewCount(0);
+    // The relay refuses a GIF on a long OnlyFans schedule, and trailing GIFs
+    // would go out immediately.
+    if (args.scheduledAt && hasGifs) {
+      showToast("⚠ GIFs can't be scheduled — remove them or send now");
+      return;
+    }
+    // Neither schedule route carries reply_to_message_id: the quote would vanish.
+    if (args.scheduledAt && quoted) {
+      showToast("⚠ A quoted reply can't be scheduled — remove the quote or send now");
+      return;
+    }
+    const needsStateReset =
+      price !== "" ||
+      priceOpen ||
+      attached.length > 0 ||
+      previewCount !== 0 ||
+      scheduleOpen ||
+      scheduleAt !== "" ||
+      taggedCreators.length > 0 ||
+      pickedGifs.length > 0 ||
+      gifPickerOpen;
+    // Only arm submitLockRef when React state actually has to flush; on plain-
+    // text sends textInputRef.setText("") already clears synchronously so a
+    // second Enter bails out without forcing a full Composer re-render.
+    if (needsStateReset) {
+      submitLockRef.current = true;
+    }
+    // Defer the scheduled toast until enqueue succeeds; this render's closure
+    // is the snapshot that hands the draft back if the relay refuses (e.g. 400).
+    const restorePreviewTouched = previewCountTouchedRef.current;
+    // Taken now, not after the await: a pick made mid-send belongs to the next message.
+    const armedSlot = armedLineRef.current;
+    const picked = lastPickedRef.current;
+    const submitNo = ++submitCount;
+    armedLineRef.current = null;
+    lastPickedRef.current = null;
+    textInputRef.current?.setText("");
+    if (price !== "") setPrice("");
+    if (priceOpen) setPriceOpen(false);
+    if (attached.length > 0) setAttached([]);
+    if (previewCount !== 0) setPreviewCount(0);
     previewCountTouchedRef.current = false;
-    setScheduleOpen(false);
-    setScheduleAt("");
-    setTaggedCreators([]);
-    setPickedGifs([]);
-    setGifPickerOpen(false);
-    setQuickMenuOpen(false);
+    if (scheduleOpen) setScheduleOpen(false);
+    if (scheduleAt !== "") setScheduleAt("");
+    if (taggedCreators.length > 0) setTaggedCreators([]);
+    if (pickedGifs.length > 0) setPickedGifs([]);
+    if (gifPickerOpen) setGifPickerOpen(false);
     try {
       await onSend(args);
     } catch (err) {
-      // Only the scheduled paths reject up to here; an immediate send carries
-      // its own failure on the red bubble (with a retry), so it must not be
-      // double-reported or have its text pushed back into the composer.
+      // Only scheduled paths reject up to here; immediate sends carry their own
+      // failure/retry on the red bubble and must not push text back here.
       if (!args.scheduledAt) throw err;
-      setText(restore.text);
-      setPrice(restore.price);
-      setPriceOpen(restore.priceOpen);
-      setAttached(restore.attached);
-      setPreviewCount(restore.previewCount);
-      previewCountTouchedRef.current = restore.previewTouched;
-      setScheduleOpen(restore.scheduleOpen);
-      setScheduleAt(restore.scheduleAt);
-      setTaggedCreators(restore.taggedCreators);
-      setPickedGifs(restore.pickedGifs);
       const why = err instanceof Error && err.message ? err.message : "unknown error";
+      if (textInputRef.current?.getText() || !draftEmptyRef.current) {
+        showToast(`⚠ Not scheduled — ${why} (new draft kept)`);
+        return;
+      }
+      textInputRef.current?.setText(rawText);
+      armedLineRef.current = armedSlot;
+      lastPickedRef.current = picked;
+      setPrice(price);
+      setPriceOpen(priceOpen);
+      setAttached(attached);
+      setPreviewCount(previewCount);
+      previewCountTouchedRef.current = restorePreviewTouched;
+      // Restore the effective time (a quick delay never touched scheduleAt) so a
+      // retry stays scheduled instead of sending now.
+      setScheduleOpen(true);
+      setScheduleAt(opts?.delayMinutes ? toLocalInput(new Date(args.scheduledAt)) : scheduleAt);
+      setTaggedCreators(taggedCreators);
+      setPickedGifs(pickedGifs);
       showToast(`⚠ Not scheduled — ${why}`);
       return;
     }
@@ -323,59 +358,31 @@ export function Composer({
         showToast(`⏱ Queued on OF for ${new Date(args.scheduledAt).toLocaleString()}`);
       }
     }
-    // A "Lines" pick that actually went out (non-empty text) is consumed so the
-    // same question/tease is never offered again for this fan.
-    const armedSlot = armedLineRef.current;
-    armedLineRef.current = null;
     if (armedSlot && (args.text || "").trim()) {
       void consumeLine(armedSlot);
     }
-    // Fan out additional GIFs as standalone sends. Each carries only its
-    // own giphyId — no text, no attachments — to mirror OF web behavior.
     for (const g of trailingGifs) {
       await onSend({ text: "", giphyId: g.id });
     }
-    // Advance the script cursor if the just-sent message rode a template
-    // with script_id + script_step set. Picked template is captured in
-    // onPickTemplate above; cleared here so an unrelated next send won't
-    // re-advance from this same template.
-    const picked = lastPickedRef.current;
-    lastPickedRef.current = null;
-    if (picked?.scriptId && typeof picked.scriptStep === "number") {
+    const chatKey = `${accountId}:${fanId}`;
+    if (
+      picked?.scriptId && typeof picked.scriptStep === "number" &&
+      submitNo > (cursorSubmitByChat.get(chatKey) ?? 0)
+    ) {
+      boundedMapSet(cursorSubmitByChat, chatKey, submitNo, MAX_SCRIPT_CURSORS);
       setScriptCursor({ scriptId: picked.scriptId, step: picked.scriptStep });
     }
     if (!isPhoneViewport()) {
-      setTimeout(() => textareaRef.current?.focus(), 0);
+      setTimeout(() => textInputRef.current?.focus(), 0);
     }
-  }
-
-  // Close the quick-send dropdown on outside click — same pattern as the
-  // per-chat scheduled popover. Without this it sits there after picking.
-  useEffect(() => {
-    if (!quickMenuOpen) return;
-    const onDown = (e: MouseEvent) => {
-      if (quickMenuRef.current && !quickMenuRef.current.contains(e.target as Node)) {
-        setQuickMenuOpen(false);
-      }
-    };
-    window.addEventListener("pointerdown", onDown);
-    return () => window.removeEventListener("pointerdown", onDown);
-  }, [quickMenuOpen]);
-
-  // Autofocus the textarea on mount on desktop only. On phones/touch devices,
-  // opening a chat must not pop open the virtual keyboard uninvited.
-  // ChatSurface mounts after its lazy chunk resolves, so the user may already
-  // be typing elsewhere (e.g. inbox search); stealing focus then would route
-  // their keystrokes + Enter into a send to this fan.
-  useEffect(() => {
-    if (isPhoneViewport()) return;
-    if (isEditableElement(document.activeElement)) return;
-    textareaRef.current?.focus();
-  }, []);
-
-  // No auto-seed: 0 previews is a legitimate choice on PPV (sends
-  // everything locked). The ± stepper lets the user opt into a leading
-  // free teaser when they want one.
+  };
+  // Stable identity keeps the memo'd text input from re-rendering on keystrokes.
+  const submitImplRef = useRef(submitImpl);
+  submitImplRef.current = submitImpl;
+  const submit = useCallback(
+    (rawText: string, opts?: { delayMinutes?: number }) => submitImplRef.current(rawText, opts),
+    [],
+  );
 
   // One-time migration banner: the lockedText default flipped from true →
   // false (asks #6 + #17). Returning users who had muscle memory for the
@@ -391,21 +398,13 @@ export function Composer({
     localStorage.setItem(key, "1");
   }, []);
 
-  function onKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      if (canSend) submit();
-    }
-  }
+  const onEmoji = useCallback((em: string) => {
+    textInputRef.current?.insertAtCursor(em);
+  }, []);
 
-  function onEmoji(em: string) {
-    const ta = textareaRef.current;
-    if (!ta) {
-      setText((t) => t + em);
-      return;
-    }
-    insertAtCursor(ta, text, em, setText);
-  }
+  const onToggleGif = useCallback(() => {
+    setGifPickerOpen((v) => !v);
+  }, []);
 
   function onPicked(picked: VaultMedia[]) {
     // Replace selection wholesale — the picker pre-selects from
@@ -430,42 +429,28 @@ export function Composer({
     setAttached((prev) => prev.filter((m) => m.id !== id));
   }
 
-  function onPickLine(l: FanLine) {
+  const onPickLine = useCallback((l: FanLine) => {
     // Insert the line at the cursor (chatter can tweak), and arm its slot so a
     // subsequent successful send consumes it from the DB.
-    const ta = textareaRef.current;
-    if (ta) insertAtCursor(ta, text, l.text, setText);
-    else setText((t) => (t ? `${t} ${l.text}` : l.text));
+    textInputRef.current?.insertAtCursor(l.text);
     armedLineRef.current = l.slot;
-  }
+  }, []);
 
-  function onPickTemplate(t: PickedTemplate) {
-    // Capture the picked template so a subsequent successful send can
-    // advance the script cursor. Cleared by submit() so a non-template
-    // send won't accidentally re-advance.
+  const onPickTemplate = useCallback((t: PickedTemplate) => {
     lastPickedRef.current = t;
-    // Template = snapshot. Replace text + attachments + preview-count
-    // wholesale so the FREE-first ordering baked in at save time
-    // survives. Merging would push the template's free tiles behind
-    // whatever was already attached and break the count-based preview
-    // model (leading N tiles = free).
-    setText(t.text);
+    // Template = snapshot: replace text + attachments + preview-count wholesale
+    // so FREE-first ordering baked in at save time survives.
+    textInputRef.current?.setText(t.text);
     setAttached(templateMediaToVault(t));
-    // Reset price wholesale — a free template (price 0) must clear any
-    // price the user already typed, or a "free" template would silently
-    // go out as a stale PPV (numericPrice > 0 is the sole paid signal).
+    // Reset price wholesale — a free template (price 0) must clear any typed
+    // price so it cannot silently go out as a stale PPV.
     setPrice(t.price > 0 ? String(t.price) : "");
     setLockText(t.price > 0 ? t.lockedText : false);
     setPriceOpen(t.price > 0);
-    // Always lock previewCount to the template's count — 0 is a valid
-    // "everything PPV-locked" state that must overwrite any prior value.
+    // Lock previewCount to the template's count (0 = everything PPV-locked).
     previewCountTouchedRef.current = true;
     setPreviewCount(t.previews.length);
     if (t.taggedUsers.length > 0) {
-      // The picker resolves names lazily; we only have ids in the
-      // template. Seed placeholder chips so the user can see the tag
-      // count immediately — opening the @ popover will replace them
-      // with the live data on next render.
       setTaggedCreators((prev) => {
         const have = new Set(prev.map((c) => c.id));
         const additions: TaggedCreatorChoice[] = t.taggedUsers
@@ -474,9 +459,6 @@ export function Composer({
         return [...prev, ...additions];
       });
     }
-    // GIF state is part of the snapshot too: seed the template's GIF when
-    // it carries one, otherwise CLEAR any previously-picked GIF so a stale
-    // pick doesn't ride along on a non-GIF template's send.
     if (t.gifId) {
       const url = t.gifUrl ?? "";
       setPickedGifs([{ id: t.gifId, thumbUrl: url, fullUrl: url, title: t.title }]);
@@ -484,28 +466,17 @@ export function Composer({
       setPickedGifs([]);
     }
     if (!isPhoneViewport()) {
-      setTimeout(() => textareaRef.current?.focus(), 0);
+      setTimeout(() => textInputRef.current?.focus(), 0);
     }
-  }
+  }, []);
 
-  // Publish the imperative API to the parent's ref while we're mounted.
-  // Stored via a stable inner ref so `onPickTemplate`'s identity churn
-  // (it captures every render's closures) doesn't keep re-firing the
-  // outer effect; we just update the function inside the box each render.
-  const composerApiBoxRef = useRef<ComposerApi>({
-    applyTemplate: () => { /* set on first render */ },
-  });
-  composerApiBoxRef.current.applyTemplate = onPickTemplate;
-  useEffect(() => {
-    if (!composerApiRef) return;
-    composerApiRef.current = composerApiBoxRef.current;
-    return () => { composerApiRef.current = null; };
-  }, [composerApiRef]);
+  useImperativeHandle(composerApiRef, () => ({ applyTemplate: onPickTemplate }), [onPickTemplate]);
 
   return (
     <>
       <div
         data-composer-area
+        style={{ contain: "style" }}
         // shrink-0: never let the flex parent compress the composer when
         //   the keyboard or a tall preview tray pushes the page.
         // pb safe-area: keeps the row above iOS Safari's home-indicator bar.
@@ -534,7 +505,7 @@ export function Composer({
           </div>
         )}
         <div className="flex items-center justify-between">
-          <EmojiQuickRow onInsert={onEmoji} disabled={disabled || blocked} />
+          <MemoEmojiQuickRow onInsert={onEmoji} disabled={disabled || blocked} />
           {inflight > 0 ? (
             <span className="text-[10px] text-fg-dim">{inflight} sending…</span>
           ) : (
@@ -545,46 +516,7 @@ export function Composer({
         </div>
 
         {scheduleOpen && (
-          <div className="flex items-center gap-2 bg-bg/60 border border-border rounded-lg px-2.5 py-1.5 flex-wrap">
-            <span className="text-xs text-fg-dim">Send at</span>
-            <input
-              type="datetime-local"
-              value={scheduleAt}
-              onChange={(e) => setScheduleAt(e.target.value)}
-              min={localNowForInput()}
-              className="bg-transparent border-0 px-1 py-0.5 text-base md:text-sm focus:outline-none"
-            />
-            <div className="flex items-center gap-1">
-              {[5, 10, 15, 30, 60].map((mins) => (
-                <button
-                  key={mins}
-                  type="button"
-                  onClick={() => setScheduleAt(localFutureForInput(mins))}
-                  className="text-[10px] px-1.5 py-0.5 rounded border border-border text-fg-dim hover:text-fg hover:bg-bg-elev-1"
-                  title={`Send in ${mins} minutes`}
-                >
-                  +{mins}m
-                </button>
-              ))}
-              {scheduleAt && (
-                <button
-                  type="button"
-                  onClick={() => setScheduleAt("")}
-                  className="text-[10px] px-1.5 py-0.5 rounded text-fg-dim hover:text-fg"
-                  title="Clear"
-                >
-                  ✕
-                </button>
-              )}
-            </div>
-            <span className="ml-auto text-[10px] text-fg-dim">
-              {scheduleAt
-                ? new Date(scheduleAt) > new Date()
-                  ? `${describeSchedule(scheduleAt)}`
-                  : "Pick a future time"
-                : "Pick a date/time or use a preset"}
-            </span>
-          </div>
+          <ComposerScheduleRow value={scheduleAt} onChange={setScheduleAt} />
         )}
 
         {priceOpen && showPpv && (
@@ -936,95 +868,30 @@ export function Composer({
           >
             🕐
           </button>
-          <EmojiPickerButton onInsert={onEmoji} disabled={disabled} />
-          {/* Desk-only toolbar controls. `md:contents` keeps each control a
-           *  direct flex child of the toolbar row at >=768px, so the desktop
-           *  layout (order + gap-1.5) is untouched. One wrapper per control —
-           *  they are not contiguous. */}
-          <div className="hidden md:contents">
-            <GifPickerButton
-              open={gifPickerOpen}
-              onToggle={() => setGifPickerOpen((v) => !v)}
-              disabled={disabled}
-            />
-          </div>
-          <TemplatePicker accountId={accountId} onPick={onPickTemplate} />
-          <LinesPicker accountId={accountId} fanId={fanId} onPick={onPickLine} />
-          <div className="hidden md:contents">
-            <TagCreatorsPicker
-              accountId={accountId}
-              selected={taggedCreators}
-              onChange={setTaggedCreators}
-              disabled={disabled}
-            />
-          </div>
+          <ComposerStaticPickers
+            accountId={accountId}
+            fanId={fanId}
+            disabled={disabled}
+            gifPickerOpen={gifPickerOpen}
+            taggedCreators={taggedCreators}
+            onEmoji={onEmoji}
+            onToggleGif={onToggleGif}
+            onPickTemplate={onPickTemplate}
+            onPickLine={onPickLine}
+            onChangeTagged={setTaggedCreators}
+          />
         </div>
 
-        <div className="flex items-end gap-2">
-          <textarea
-            ref={textareaRef}
-            value={text}
-            onChange={(e) => setText(e.target.value)}
-            onKeyDown={onKeyDown}
-            rows={2}
-            disabled={disabled}
-            placeholder={placeholder ?? "Type a message…"}
-            // text-base on mobile prevents iOS Safari from auto-zooming
-            // when a sub-16px input is focused (defensive — viewport meta
-            // also has `userScalable: false`, but the font-size rule is
-            // the canonical fix and survives any future viewport-meta
-            // experiment).
-            className="flex-1 bg-bg border border-border rounded-lg px-3 py-2 text-base md:text-sm placeholder:text-muted focus:outline-none focus:border-accent resize-y min-h-[44px] max-h-48"
-          />
-          <div className="flex flex-col gap-1.5">
-            <div className="relative flex items-stretch" ref={quickMenuRef}>
-              <Button
-                size="sm"
-                onClick={() => submit()}
-                disabled={!canSend}
-                className="md:rounded-r-none"
-              >
-                {scheduleOpen && scheduleAt && new Date(scheduleAt) > new Date()
-                  ? "Schedule"
-                  : "Send"}
-              </Button>
-              <button
-                type="button"
-                onClick={() => setQuickMenuOpen((v) => !v)}
-                disabled={!canSend}
-                title="Send in N minutes"
-                className={cn(
-                  "hidden md:block px-1.5 rounded-r-md border-l border-accent/30 bg-accent text-bg text-xs",
-                  "hover:opacity-90",
-                  !canSend && "opacity-40 cursor-not-allowed",
-                )}
-              >
-                ▾
-              </button>
-              {quickMenuOpen && (
-                <div className="absolute right-0 bottom-full mb-1 w-44 bg-panel border border-border rounded-md shadow-lg z-20 overflow-hidden">
-                  <div className="px-2 py-1.5 text-[10px] text-fg-dim border-b border-border">
-                    Schedule send
-                  </div>
-                  {[1, 3, 5, 7, 10, 15].map((m) => (
-                    <button
-                      key={m}
-                      type="button"
-                      onClick={() => submit({ delayMinutes: m })}
-                      disabled={!canSend}
-                      className="w-full text-left text-xs px-2.5 py-1.5 hover:bg-bg-elev-1 flex items-center justify-between"
-                    >
-                      <span>+{m} min</span>
-                      <span className="text-[10px] text-fg-dim">
-                        {new Date(Date.now() + m * 60_000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
+        <ComposerTextInput
+          placeholder={placeholder}
+          disabled={disabled}
+          blocked={blocked}
+          hasNonTextPayload={hasAttachments || hasGifs}
+          priceValid={priceValid}
+          scheduleArmed={scheduleOpen && scheduleAt !== ""}
+          onSubmit={submit}
+          ref={textInputRef}
+        />
       </div>
 
       {/* Render-gated dynamic import: the picker chunk only fetches when
@@ -1042,54 +909,8 @@ export function Composer({
       )}
     </>
   );
-}
+});
 
-function isEditableElement(el: Element | null): boolean {
-  return !!el?.matches("input, textarea, select, [contenteditable=''], [contenteditable='true']");
-}
-
-/** datetime-local needs `YYYY-MM-DDTHH:MM` in local time (no Z). Build
- *  the current local-time as that shape so we can use it as the `min`
- *  attr — keeps the picker from offering past times. */
-function localNowForInput(): string {
-  return toLocalInput(new Date());
-}
-
-/** Same shape, offset N minutes into the future. Used by the quick-preset
- *  buttons (+5m, +10m, …) so picking a preset feels like a normal input
- *  fill — the input itself shows the resolved time. */
-function localFutureForInput(minutes: number): string {
-  return toLocalInput(new Date(Date.now() + minutes * 60_000));
-}
-
-function toLocalInput(d: Date): string {
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
-/** Describe the schedule in plain English. Both ranges are server-side now and
- *  survive reload; short delays (≤ 15 min) ride our executor queue, longer ones
- *  OF's native queue. */
-function describeSchedule(value: string): string {
-  const d = new Date(value);
-  const deltaMs = d.getTime() - Date.now();
-  if (deltaMs <= 15 * 60 * 1000) {
-    const mins = Math.max(1, Math.round(deltaMs / 60_000));
-    return `Sending in ${mins} min (scheduled)`;
-  }
-  return `Queued for ${d.toLocaleString()}`;
-}
-
-
-/** Whether an attached tile can ride in the numeric `previews` array (the
- *  free-teaser split). A freshly-uploaded item still transcoding carries a
- *  `_claim` instead of a real vault id, so it CAN be sent as media but
- *  CANNOT be referenced by id in `previews` — OF would lock it. Keeping the
- *  send-time filter and the FREE-badge render in one predicate stops the UI
- *  from promising a free teaser the wire layer silently drops. */
-function canBeFreePreview(m: VaultMedia): boolean {
-  return !m._claim && Number.isFinite(m.id) && m.id > 0;
-}
 
 /** Accept "5", "5.00", "5,50". Returns null on garbage so submit stays
  *  free of guard-clauses on every read. */
@@ -1110,12 +931,19 @@ interface ScriptCursor {
  *  next-step suggestion survives reloads. Sticky — only cleared when the
  *  user explicitly dismisses the bubble (✕) or when no successor template
  *  exists (handled in render). */
+const SCRIPT_CURSOR_PREFIX = "chatterly:scriptCursor:";
+const MAX_SCRIPT_CURSORS = 2000;
+// Sends can settle out of order; only a later submit may move a chat's cursor.
+// Module-scoped because the composer remounts on every chat switch.
+let submitCount = 0;
+const cursorSubmitByChat = new Map<string, number>();
+
 function useScriptCursor(
   accountId: string | null,
   fanId: FanId | null,
 ): [ScriptCursor | null, (next: ScriptCursor | null) => void] {
   const storageKey = useMemo(
-    () => (accountId && fanId != null ? `chatterly:scriptCursor:${accountId}:${fanId}` : null),
+    () => (accountId && fanId != null ? `${SCRIPT_CURSOR_PREFIX}${accountId}:${fanId}` : null),
     [accountId, fanId],
   );
   const [cursor, setCursor] = useState<ScriptCursor | null>(null);
@@ -1144,11 +972,10 @@ function useScriptCursor(
     (next: ScriptCursor | null) => {
       setCursor(next);
       if (!storageKey || typeof window === "undefined") return;
-      try {
-        if (next) window.localStorage.setItem(storageKey, JSON.stringify(next));
-        else window.localStorage.removeItem(storageKey);
-      } catch {
-        /* quota / private mode — UI still works for the current session */
+      if (next) {
+        setBoundedStorageItem(SCRIPT_CURSOR_PREFIX, storageKey, JSON.stringify(next), MAX_SCRIPT_CURSORS);
+      } else {
+        removeBoundedStorageItem(SCRIPT_CURSOR_PREFIX, storageKey);
       }
     },
     [storageKey],

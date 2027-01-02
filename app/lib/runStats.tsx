@@ -153,6 +153,13 @@ export function runStatsChunks(stats?: Record<string, unknown> | null): StatChun
   // Ahead of the money-gate chunk: a run we could not READ is a worse fact than
   // a run we read without a price check, and the gate chunk keeps its `err` tone
   // so neither is skimmed past.
+  const smartListRefused =
+    typeof stats.smart_list_refused === "string" && stats.smart_list_refused.trim()
+      ? stats.smart_list_refused.trim()
+      : null;
+  if (smartListRefused) {
+    out.push({ text: `Smart List refused (${smartListRefused})`, tone: "err" });
+  }
   const errors = n("errors");
   if (errors) out.push({ text: `${errors} failed`, tone: "err" });
   // A DRY RUN's headline is what it would actually do, not how big the pool

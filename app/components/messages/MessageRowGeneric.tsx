@@ -48,6 +48,7 @@ const AUTOMATION_LABELS: Record<string, string> = {
   // stats. Anything else she says is ai_chatter.
   ai_chatter: "AI Chatter",
   ai_upseller: "AI Upseller",
+  script_chatter: "Script Chatter",
 };
 
 export function automationLabel(kind?: string | null): string | null {
@@ -161,7 +162,7 @@ export default function MessageRowGeneric({ row }: Props) {
  * recipient count, the automation + funnel that ran it, and the broadcast body.
  * Not a chat link (there's no single fan); it's an at-a-glance audit row.
  */
-function MassSummaryRow({ row }: Props) {
+export function MassSummaryRow({ row }: Props) {
   const previewBody = stripHtml(row.body);
   const isPriced = row.price_cents > 0;
   const label = automationLabel(row.automation_kind) ?? "Mass message";

@@ -79,6 +79,76 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
         return {"status": "skipped", "reason": f"audience:{why}", "fan_id": fan_id}
     purpose = "manual" if str(payload.get("send_purpose") or "") == "manual" else "gated"
 
+    cur_job_id = ax._current_job_id.get()
+    cur_job_identity = ax._current_job_identity.get()
+    if cur_job_id is not None and cur_job_identity is None:
+        cur_job_identity = ax._JobIdentity(id=cur_job_id, account_id=account_id, kind=_KIND)
+
+    async def _persist_sent(res) -> int | None:
+        mid = res.get("id") if isinstance(res, dict) else None
+        if not mid:
+            return None
+        # _to_cents lives in event_transcoder alongside _parse_iso; import here
+        # so this plugin's module import stays cheap.
+        from event_transcoder import _to_cents
+
+        await write_outbound_attribution(
+            account_id=account_id,
+            fan_id=int(fan_id),
+            message_id=int(mid),
+            sent_by_employee_id=employee_id,   # the chatter who scheduled it
+            body=str(res.get("text") or text),
+            price_cents=_to_cents(price),
+            created_at=ax._parse_iso(res.get("createdAt")) or datetime.utcnow(),
+            automation_kind=None,              # human send, just deferred — not an automation
+            emit_live=True,                    # surface live to every open chat (no optimistic row exists)
+        )
+        # Match a manual 1:1 send: rest the fan so automations yield after a
+        # human (deferred) touch. Best-effort — a cooldown miss never fails the send.
+        try:
+            await ax.start_fan_cooldown(account_id, int(fan_id))
+        except Exception:
+            log.warning("scheduled_send cooldown set failed account=%s fan=%s",
+                        account_id, fan_id, exc_info=True)
+        return int(mid)
+
+    async def _after_cancel_send(res, exc):
+        if exc is not None:
+            import account_health as _ah
+            dead_reason = _ah.is_session_dead_error(exc)
+            # Only requeue when the worker PROVABLY did not deliver the DM:
+            # explicit pre-dispatch/backoff abort (`_PreDispatchAbort` /
+            # `OFShutdownAbort`), pre-dispatch prep error (`_of_pre_dispatch`,
+            # e.g. OF warmup or Fansly `/account/media` before `/message`),
+            # or explicit OF/Fansly 4xx rejection. Generic `CancelledError`
+            # and ambiguous 5xx/timeouts on `/message` stay `error`.
+            can_requeue = cur_job_id is not None and ax._is_provably_unsent_error(exc)
+            if dead_reason:
+                # Persist dead-session health and requeue atomically in ONE
+                # transaction so loop teardown can never commit `session_dead`
+                # while leaving the job `error`, and a SQLite lock timeout
+                # failing health persistence rolls back BOTH instead of
+                # requeuing into an unpaused dead session on restart.
+                try:
+                    async with ax.get_session() as s:
+                        await _ah._mark_dead_in_tx(s, account_id, dead_reason)
+                        if can_requeue:
+                            await ax._requeue_cancelled_job(
+                                cur_job_id, session=s, identity=cur_job_identity,
+                            )
+                except Exception:
+                    log.warning(
+                        "scheduled_send cancel dead-session bookkeeping failed account=%s job=%s",
+                        account_id, cur_job_id, exc_info=True,
+                    )
+                return
+            if can_requeue:
+                await ax._requeue_cancelled_job(cur_job_id, identity=cur_job_identity)
+            return
+        mid = await _persist_sent(res)
+        if mid and cur_job_id is not None:
+            await ax._mark_job(cur_job_id, "done", None, identity=cur_job_identity)
+
     client = await asyncio.to_thread(ax._make_client, account_id)
     result = await ax.of_write_paced(
         account_id,
@@ -103,32 +173,27 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
             auto_tag=(purpose != "manual"),
         ),
         send_purpose=purpose,
+        on_cancel_complete=_after_cancel_send,
     )
 
-    msg_id = result.get("id") if isinstance(result, dict) else None
-    if msg_id:
-        # _to_cents lives in event_transcoder alongside _parse_iso; import here
-        # so this plugin's module import stays cheap.
-        from event_transcoder import _to_cents
+    persist_task = asyncio.create_task(_persist_sent(result))
+    try:
+        msg_id = await asyncio.shield(persist_task)
+    except asyncio.CancelledError:
+        async def _finish_persist_after_cancel():
+            try:
+                mid = await persist_task
+                if mid and cur_job_id is not None:
+                    await ax._mark_job(cur_job_id, "done", None, identity=cur_job_identity)
+            except Exception:
+                log.warning(
+                    "scheduled_send cancel persist failed account=%s fan=%s",
+                    account_id, fan_id, exc_info=True,
+                )
 
-        await write_outbound_attribution(
-            account_id=account_id,
-            fan_id=int(fan_id),
-            message_id=int(msg_id),
-            sent_by_employee_id=employee_id,   # the chatter who scheduled it
-            body=str(result.get("text") or text),
-            price_cents=_to_cents(price),
-            created_at=ax._parse_iso(result.get("createdAt")) or datetime.utcnow(),
-            automation_kind=None,              # human send, just deferred — not an automation
-            emit_live=True,                    # surface live to every open chat (no optimistic row exists)
-        )
-        # Match a manual 1:1 send: rest the fan so automations yield after a
-        # human (deferred) touch. Best-effort — a cooldown miss never fails the send.
-        try:
-            await ax.start_fan_cooldown(account_id, int(fan_id))
-        except Exception:
-            log.warning("scheduled_send cooldown set failed account=%s fan=%s",
-                        account_id, fan_id, exc_info=True)
-
+        cleanup = asyncio.create_task(_finish_persist_after_cancel())
+        ax._pending_paced_cleanups.add(cleanup)
+        cleanup.add_done_callback(ax._pending_paced_cleanups.discard)
+        raise
     log.info("scheduled_send ok account=%s fan=%s msg=%s", account_id, fan_id, msg_id)
     return {"status": "ok" if msg_id else "sent_no_id", "fan_id": fan_id, "message_id": msg_id}

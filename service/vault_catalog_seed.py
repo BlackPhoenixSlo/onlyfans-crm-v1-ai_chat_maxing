@@ -41,6 +41,7 @@ from typing import Any, Iterable
 
 from sqlalchemy import delete, select
 
+import skin_words
 import vault_ai_brief
 import vault_scripts
 from db.engine import get_session
@@ -70,6 +71,52 @@ _MENU_ECHO_MIN_ACTS = 8
 _GARMENT_RE = re.compile(
     r"\b(bodysuit|lingerie|bra|panties|underwear|thong|dress|skirt|bikini|"
     r"tank ?top|shirt|stockings|fishnets?)\b", re.I)
+# Skin a free preview may not show: everything `sale_line` reads as shown, and more.
+# "nude heels" is a colour; a match whose `no` group is set ("not nude", "no nipples
+# visible") says it is absent, but "not only topless" does not, and "no bra" is skin.
+_BARE_PARTS = (r"(?:" + skin_words.PARTS
+               + r"|chest|boobs?|tits?|vagina|genitals?|labia)")
+# Any garment, wider than `_GARMENT_RE` (which also picks catalog rungs, so it stays).
+_WORN = (r"(?:" + _GARMENT_RE.pattern + r"|\b(?:(?:sun|mini|maxi|night)?dress(?:es)?|(?:night)?gowns?"
+         r"|(?:mini)?skirts?|(?:t-?|sweat|under)?shirts?|tees?|blouses?|sweaters?|jumpers?|pullovers?"
+         r"|cardigans?|hoodies?|jackets?|blazers?|coats?|vests?|tunics?|jerseys?|turtlenecks?|camisoles?|camis?"
+         r"|(?<!on )(?<!from )(?<!at )tops?(?! (?:of|to|down|view|angle|half|sheet)\b)"
+         r"|jeans|pants|trousers|slacks|(?:sweat|yoga ?)pants|joggers|shorts|leggings|tights|pantyhose"
+         r"|bras?|bralettes?|thongs?|g-?strings?|briefs|boxers|bikinis?|monokinis?|one-piece"
+         r"|(?:swim|body|jump|cat|pant|track)?(?<!birthday )suits?|bodystockings?|leotards?|rompers?|playsuits?"
+         r"|overalls|dungarees|onesies?|pyjamas|pajamas|pjs|nightie|negligees?|babydolls?|chemises?"
+         r"|teddy(?! bear)|corsets?|bustiers?|(?:bath)?robes?|kimonos?|sarongs?|uniforms?|costumes?|outfits?"
+         r"|(?:swim|sleep|night|lounge|active|sports)wear)\b)")
+_WORN_RE = re.compile(_WORN + r"|\b(?:fully|casually) (?:dressed|clothed)\b"
+                      r"|\b(?:in|wearing) (?:\w+ ){0,2}cloth(?:es|ing)\b", re.I)
+_LACKS = r"(?:\bno|\bwithout(?: an?y?)?|(?:\bnot|n't) wearing(?: an?y?)?) "
+_LACKS_GARMENT_RE = re.compile(_LACKS + r"(?:\w+ )?" + _WORN, re.I)
+# Leaves her chest bare when it is all she has on.
+_NOT_A_TOP = (r"(?:heels|shoes|boots|sandals|socks|stockings|fishnets|thigh[ -]highs|tights|pantyhose|garters?"
+              r"|panties|underwear|thongs?|g-?strings?|briefs|jeans|shorts|skirts?|leggings|pants)\b")
+# Listed in `clothing_items`, and still no clothing.
+_ACCESSORY_RE = re.compile(
+    r"^\W*(?:none|nothing|no|n/?a|null|unknown)\b|\b(?:" + _NOT_A_TOP
+    + r"|(?:jewel\w*|necklaces?|chokers?|earrings?|bracelets?|rings?|(?:sun)?glasses|hats?|caps?|belts?"
+    r"|towels?|sheets?|blankets?)\b)", re.I)
+_NUDE_RE = re.compile(
+    r"\b(?P<no>(?:not|no|non|never|without)[ -]+(?:(?!only|merely|simply)\w+ly )?)?"
+    r"(?:(?:" + skin_words.UNDRESSED + r"|braless|nudity|nudes|bare[ -]?(?:breasted|chested|bottomed)"
+    r"|shirtless|nude(?![ -](?:colou?r\w*|tones?|toned|shades?|lip\w*|nails?|polish|make-?up"
+    r"|heels|shoes|pumps|boots|sandals"
+    r"|(?:(?:lace|satin|silk|mesh|sheer|opaque|nylon|fishnet|seamless|ribbed) )?" + _WORN + r")))\b"
+    r"|(?:" + skin_words.SHOWN + r") (?:" + _BARE_PARTS + "|" + skin_words.BODY + r")\b"
+    r"|(?:expos|bar|flash|reveal|show)(?:es?|s|ed|ing)? (?:(?:her|his|my|the|both|one) ){0,2}"
+    + _BARE_PARTS + r"\b"
+    r"|" + _BARE_PARTS + r" (?:(?:is|are) )?(?:\w+ly )?(?:" + skin_words.SHOWN + r"|showing|out)\b)"
+    r"|" + skin_words.NOTHING_ON
+    + "|" + _LACKS + r"(?:" + skin_words.BRA + "|" + skin_words.UNDER + r"|(?:cloth(?:es|ing)|shirts?|tops?)\b)"
+    r"|\bwearing (?:\w+ly )?nothing\b|(?:\bnot|n't) wearing anything\b|\bbirthday suit\b"
+    r"|\b(?:nothing|anything) (?:but|except|besides|other than|apart from|aside from|else)\b"
+    r"|\b(?:only|just) (?:(?:wearing|in|with) )?(?:(?:a )?pair of )?"
+    r"(?:(?!(?:and|with|in|on|of|by|over|under|above|below|behind|enough)\b)\w+[ -]){0,3}?" + _NOT_A_TOP
+    + r"(?! (?:and|with) (?:\w+ ){0,3}(?:bra|bralette|shirt|t-shirt|tee|top|hoodie|sweater|blouse|jacket)\b)",
+    re.I)
 _TOY_RE = re.compile(r"\b(dildo|vibrator|toy|wand|plug)\b", re.I)
 
 # ── Previews ────────────────────────────────────────────────────────
@@ -120,26 +167,29 @@ def _garment_tokens(row: dict[str, Any]) -> tuple[set[str], set[str]]:
 # explicit fully-nude still: the product itself, for nothing. The tease has to
 # leave something unspent.
 _PREVIEW_MAX_TIER = "suggestive"
-_PREVIEW_BANNED_CLOTHING = ("fully_nude", "pulled_aside", "pulled_down")
+_PREVIEW_BANNED_CLOTHING = ("fully_nude", "pulled_aside", "pulled_down", "partially_off")
 
 
-def preview_ok(row: dict[str, Any]) -> bool:
-    """May this piece be unlocked for free?"""
-    s = row["sell"]
+def preview_fields_ok(
+    fields: dict[str, Any],
+    *,
+    sell: dict[str, Any] | None = None,
+    text: str | None = None,
+) -> bool:
+    s = sell if sell is not None else vault_ai_brief.sellability(fields)
     if s["stands_alone"]:
         return False               # a piece that can close a sale IS the sale
     ceiling = vault_ai_brief.EXPLICITNESS_LADDER.index(_PREVIEW_MAX_TIER)
     if s["rung"] is None or s["rung"] > ceiling:
         return False               # explicit / hardcore / untiered → never free
-    if str(row["fields"].get("clothing_state") or "").lower() in _PREVIEW_BANNED_CLOTHING:
+    if str(fields.get("clothing_state") or "").lower() in _PREVIEW_BANNED_CLOTHING:
         return False               # nothing left to promise
     # …and the same question asked of the FLAGS, which are the evidence the enum
     # is only a summary of. Two independent holes closed here:
     #
-    #   `partially_off` was never in the banned list, and by the derivation table
+    #   `partially_off` used to miss the banned list, and by the derivation table
     #   in `vault_ai_fix` it means BOTH regions exposed with something still on —
-    #   the single most revealing state we name, passing a gate that bans the
-    #   milder `pulled_aside`.
+    #   the single most revealing state we name, more revealing than `pulled_aside`.
     #
     #   And the enum is guessed. Measured 2026-08-05 against an operator's own
     #   labels on 10 explicit stills, all three vision models called
@@ -151,11 +201,26 @@ def preview_ok(row: dict[str, Any]) -> bool:
     # `is_bare` reads unknown as False, so this only ever ADDS refusals to a gate
     # the enum already passed; an unflagged item is still governed by the rung
     # ceiling and the named-garment test below, exactly as before.
-    if any(vault_ai_brief.is_bare(row["fields"], r) for r in vault_ai_brief.VIS_REGIONS):
+    if any(vault_ai_brief.is_bare(fields, r) for r in vault_ai_brief.VIS_REGIONS):
         return False               # a bare region is the product, not the tease
-    if _GARMENT_RE.search(row["text"]) is None and not row["fields"].get("clothing_items"):
-        return False               # no garment named anywhere → can't call it dressed
-    return True
+    prose = text if text is not None else str(fields.get("description") or "")
+    tags = fields.get("tags")
+    words = "; ".join([prose, *map(str, tags if isinstance(tags, list) else [])])
+    if any(not m["no"] for m in _NUDE_RE.finditer(re.sub(r"[\s_]+", " ", words))):
+        return False               # described as nude, whatever the enum says
+    items = fields.get("clothing_items")
+    if any(_WORN_RE.search(i) or not _ACCESSORY_RE.search(i)
+           for i in map(str, items if isinstance(items, list) else []) if i.strip()):
+        return True
+    # "dressed" covers clothed stills in garments `_GARMENT_RE` does not list.
+    dressed = str(fields.get("clothing_state") or "").lower() == "dressed"
+    named = (_WORN_RE if dressed else _GARMENT_RE).search(_LACKS_GARMENT_RE.sub(" ", prose))
+    return named is not None       # no garment named anywhere → can't call it dressed
+
+
+def preview_ok(row: dict[str, Any]) -> bool:
+    """May this piece be unlocked for free?"""
+    return preview_fields_ok(row["fields"], sell=row["sell"], text=row["text"])
 
 
 def _tameness(row: dict[str, Any]) -> tuple:

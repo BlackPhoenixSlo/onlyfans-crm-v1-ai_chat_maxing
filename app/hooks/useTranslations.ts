@@ -17,6 +17,7 @@
 
 import { useEffect, useState } from "react";
 
+import { boundedMapSet } from "@/lib/boundedMap";
 import { relay } from "@/lib/relay";
 
 export interface BubbleTranslation {
@@ -27,6 +28,7 @@ export interface BubbleTranslation {
 }
 
 const CHUNK = 40;
+const MAX_TRANSLATION_CACHE = 10_000;
 
 const cache = new Map<string, BubbleTranslation | null>();
 const inFlight = new Set<string>();
@@ -93,10 +95,10 @@ export function useTranslations(
             "/admin/translate",
             { texts: chunk, target: "en" },
           );
-          chunk.forEach((t, j) => cache.set(t, resp.results?.[j] ?? null));
+          chunk.forEach((t, j) => boundedMapSet(cache, t, resp.results?.[j] ?? null, MAX_TRANSLATION_CACHE));
           setStatus(-1, false);
         } catch {
-          chunk.forEach((t) => cache.set(t, null));
+          chunk.forEach((t) => boundedMapSet(cache, t, null, MAX_TRANSLATION_CACHE));
           setStatus(-1, true);
         } finally {
           chunk.forEach((t) => inFlight.delete(t));

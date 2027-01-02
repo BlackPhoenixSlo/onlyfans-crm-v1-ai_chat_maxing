@@ -90,4 +90,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 # `docker restart` (same /tmp) doesn't leave Xvfb refusing display :99.
 ENV DISPLAY=:99
 ENTRYPOINT ["tini", "--"]
-CMD ["sh", "-c", "rm -f /tmp/.X99-lock; Xvfb :99 -screen 0 1440x900x24 -nolisten tcp & exec uvicorn service.server:app --host 0.0.0.0 --port 8787"]
+CMD ["sh", "-c", "rm -f /tmp/.X99-lock; Xvfb :99 -screen 0 1440x900x24 -nolisten tcp & exec uvicorn service.server:app --host 0.0.0.0 --port 8787 --timeout-graceful-shutdown 35"]

@@ -29,6 +29,7 @@ import account_page
 import audiences
 import ppv_captions
 from auth import assert_account_owned
+from chatters import assert_whole_vault_access
 from db.engine import get_session
 from db.models import AccountAiConfig, AutomationRule, CatalogItem, Message
 from automations.upsell import derive_band, media_key
@@ -405,6 +406,7 @@ async def _content_band_max_cents(account_id: str, stored: dict) -> int:
         catalog = (await s.execute(
             select(CatalogItem.media_ids, CatalogItem.price_cents)
             .where(CatalogItem.account_id == account_id,
+                   CatalogItem.script_id.is_(None),
                    CatalogItem.enabled.is_(True)))).all()
 
     asks_by_key: dict[str, list[int]] = {}
@@ -468,6 +470,7 @@ async def suggest_ppvs_from_vault(
     import vault_ppv_sets
 
     assert_account_owned(account_id)
+    await assert_whole_vault_access(account_id)
     kw = {"min_set": min_set} if min_set > 0 else {}
     plan = await vault_ppv_sets.propose_week(account_id, **kw)
     rows = vault_ppv_sets.to_config_ppvs(plan)
@@ -540,6 +543,7 @@ async def caption_box_set(body: _CaptionBoxSetBody = Body(...)) -> dict[str, Any
     account's voice lane, delegate.
     """
     assert_account_owned(body.account_id)
+    await assert_whole_vault_access(body.account_id)
     media_ids = _int_list(body.media_ids, _MAX_MEDIA)
     if not media_ids:
         raise HTTPException(422, "media_ids is required")
@@ -595,6 +599,7 @@ class _ConfigBody(BaseModel):
 @router.put("/admin/ppv-library-config")
 async def put_ppv_library_config(body: _ConfigBody = Body(...)) -> dict[str, Any]:
     assert_account_owned(body.account_id)
+    await assert_whole_vault_access(body.account_id)
     clean = _validate(body.config)
     now = datetime.utcnow()
     payload = json.dumps(clean)

@@ -58,6 +58,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { usePathname } from "next/navigation";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
+import { boundedMapSet } from "@/lib/boundedMap";
+import { ownsStoredIdentity } from "@/lib/rqPersistSync";
 
 import { chatTabName, openChatTab } from "@/lib/chatPopout";
 import { useActiveAccounts } from "@/hooks/useAccounts";
@@ -82,21 +84,21 @@ import {
   SEEN_KEY,
   SMALL_ROW_CHOICES,
   SNAPSHOT_MAX_ITEMS,
+  SNAPSHOT_REFRESH_MIN_MS,
   parseSurfaces,
   railVisibleOn,
   readDock,
   readMoneySnapshot,
   readSeenTs,
   resolveRailAccounts,
+  sameSnapshotItems,
   slimNotif,
   snapshotKeyOf,
   surfaceOf,
   unseenCountOf,
   SURFACE_VALUES,
-  flushMoneySnapshotWrite,
-  peekPendingMoneySnapshot,
-  scheduleMoneySnapshotWrite,
   writeDock,
+  writeMoneySnapshot,
   writeSeenTs,
   type DockState,
   type NotificationItem,
@@ -572,26 +574,33 @@ function MoneyRailPanel({
   const dataSig = listQueries.map((q) => q.dataUpdatedAt).join(",");
 
   // Mirror every real fetch into the snapshot for the NEXT page load.
-  // Debounced in moneyRailStorage so multi-account startup fan-out coalesces
-  // into one write, flushes on unmount, and cancels cleanly on identity wipe.
+  // Read-merge-write so accounts outside the current pick keep their rows.
   useEffect(() => {
     if (!mounted) return;
-    const base = peekPendingMoneySnapshot() ?? readMoneySnapshot();
-    const map: SnapshotMap = { ...base };
-    let dirty = false;
-    listQueries.forEach((q, i) => {
-      const def = queryDefs[i];
-      if (!def || !q.data || q.isPlaceholderData || !q.dataUpdatedAt) return;
-      const key = snapshotKeyOf(def.aid, def.type);
-      if (map[key]?.at === q.dataUpdatedAt) return;
-      map[key] = { at: q.dataUpdatedAt, items: q.data.slice(0, SNAPSHOT_MAX_ITEMS).map(slimNotif) };
-      dirty = true;
-    });
-    if (dirty) scheduleMoneySnapshotWrite(map);
+    const mirror = () => {
+      if (document.visibilityState === "hidden" || !ownsStoredIdentity()) return;
+      const map: SnapshotMap = readMoneySnapshot();
+      let dirty = false;
+      listQueries.forEach((q, i) => {
+        const def = queryDefs[i];
+        if (!def || !q.data || q.isPlaceholderData || !q.dataUpdatedAt) return;
+        const key = snapshotKeyOf(def.aid, def.type);
+        const prev = map[key];
+        if (prev && prev.at >= q.dataUpdatedAt) return;
+        const items = q.data.slice(0, SNAPSHOT_MAX_ITEMS).map(slimNotif);
+        if (prev && q.dataUpdatedAt - prev.at < SNAPSHOT_REFRESH_MIN_MS && sameSnapshotItems(prev.items, items)) {
+          return;
+        }
+        map[key] = { at: q.dataUpdatedAt, items };
+        dirty = true;
+      });
+      if (dirty) writeMoneySnapshot(map);
+    };
+    mirror();
+    document.addEventListener("visibilitychange", mirror);
+    return () => document.removeEventListener("visibilitychange", mirror);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mounted, dataSig]);
-
-  useEffect(() => () => flushMoneySnapshotWrite(), []);
 
   // Accounts still on placeholder rows — their fetch hasn't landed yet, so
   // their rows render dimmed until it does. Not memoised: trivially cheap,
@@ -786,7 +795,7 @@ function MoneyRailPanel({
       if (!st?.stale) continue;
       const last = refreshedAtRef.current.get(key) ?? 0;
       if (now - last < DETAIL_REFRESH_MIN_GAP_MS) continue;
-      refreshedAtRef.current.set(key, now);
+      boundedMapSet(refreshedAtRef.current, key, now, 200);
       void qc.invalidateQueries({ queryKey: ["chat-detail", aid, fanId] });
       // The attribution row for a just-sent message is written when OF echoes
       // it, so it lands a beat after the optimistic patch. Refetch it too, or

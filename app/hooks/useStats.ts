@@ -21,6 +21,7 @@ import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tansta
 
 import { relay, type RelayContext } from "@/lib/relay";
 import { type FanId } from "@/lib/fanId";
+import { ofMeQueryOptions } from "./useAccountAvatar";
 
 const CACHE = {
   staleTime: 30_000,
@@ -354,52 +355,12 @@ export function useIngestResume() {
   });
 }
 
-// ── /admin/ingest/transactions/orphan-tips + /attribute ──────────────
-
-export interface OrphanTipRow {
-  id: number;
-  account_id: string;
-  fan_id: FanId | null;
-  kind: string;
-  amount_cents: number;
-  occurred_at: string | null;
-  description: string | null;
-  /** Null = true orphan. Non-null = previously assigned via the
-   *  /attribute endpoint; only present when include_assigned=true. */
-  attributed_employee_id: number | null;
-  /** display_name pulled from the employees table server-side. Lets the
-   *  UI show the right label even when the assigned chatter isn't in
-   *  the current owner's roster (e.g. transferred / scope-out). */
-  attributed_employee_name: string | null;
-}
-export interface OrphanTipsResp {
-  rows: OrphanTipRow[];
-}
+// ── /admin/ingest/transactions/:id/attribute ─────────────────────────
 
 export interface OrphanTipsOpts {
   from: string | null;
   to: string | null;
   includeAssigned: boolean;
-}
-
-export function useOrphanTips(opts: OrphanTipsOpts) {
-  const { from, to, includeAssigned } = opts;
-  return useQuery<OrphanTipsResp>({
-    queryKey: ["stats", "orphan-tips", from, to, includeAssigned] as const,
-    queryFn: () => {
-      const qs = new URLSearchParams({ limit: "200" });
-      if (from) qs.set("from", from);
-      if (to) qs.set("to", to);
-      if (includeAssigned) qs.set("include_assigned", "true");
-      return relay.get<OrphanTipsResp>(
-        `/admin/ingest/transactions/orphan-tips?${qs.toString()}`,
-        BG_CTX,
-      );
-    },
-    staleTime: 30_000,
-    refetchOnWindowFocus: true,
-    placeholderData: keepPreviousData,
-  });
 }
 
 export function useAttributeTip() {
@@ -412,7 +373,6 @@ export function useAttributeTip() {
         BG_CTX,
       ),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["stats", "orphan-tips"] });
       qc.invalidateQueries({ queryKey: ["stats"] });
     },
   });
@@ -468,39 +428,10 @@ export function useSalesNeedingAttribution(opts: OrphanTipsOpts) {
 // ── Per-account OF profile (avatar + display name) ──────────────────
 //
 // /api/of/v2/users/me proxies to OF; takes X-Account-Id for scope.
-// Cached aggressively because identity rarely changes — one OF call
-// per account per ~30min. Failures swallowed so a broken session on
-// one account doesn't blank out every model card on /stats.
-
-export interface OfProfile {
-  id?: number;
-  username?: string | null;
-  name?: string | null;
-  avatar?: string | null;
-  avatarThumbs?: { c50?: string | null; c144?: string | null } | null;
-  /** OF's own truth: the model's monthly subscription price in cents,
-   *  or null if subscriptions aren't enabled. 0 ≡ free page. */
-  subscribePrice?: number | null;
-  /** Convenience flag mirroring OF's profile view. True when subscribe
-   *  is free (subscribePrice == 0). */
-  isFree?: boolean | null;
-}
+// Shares ofMeQueryOptions with the avatar/owner-id readers.
 
 export function useAccountProfile(accountId: string | null | undefined) {
-  return useQuery<OfProfile | null>({
-    queryKey: ["of-me", accountId] as const,
-    enabled: !!accountId,
-    queryFn: () =>
-      relay.get<OfProfile>(
-        "/api/of/v2/users/me",
-        { accountId: accountId!, priority: "background" },
-      ),
-    staleTime: 30 * 60_000,
-    gcTime: 24 * 60 * 60_000,
-    refetchOnWindowFocus: false,
-    retry: 1,
-    placeholderData: keepPreviousData,
-  });
+  return useQuery({ ...ofMeQueryOptions(accountId), placeholderData: keepPreviousData });
 }
 
 // ── Live OF fan counts (the REAL numbers, not our thin DB roster) ─────

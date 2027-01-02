@@ -152,9 +152,13 @@ function ModelTransferCard({ me, usersQ, users, destOptions }: CardProps) {
 
       {usersQ.isLoading || myAccountsQ.isLoading ? (
         <div className="text-sm text-fg-dim">Loading…</div>
-      ) : usersQ.error ? (
+      ) : usersQ.error && users.length === 0 ? (
         <div className="text-sm text-err">
           {(usersQ.error as Error).message || "failed to load users"}
+        </div>
+      ) : myAccountsQ.error && myAccounts.length === 0 ? (
+        <div className="text-sm text-err">
+          {(myAccountsQ.error as Error).message || "failed to load your models"}
         </div>
       ) : destOptions.length === 0 ? (
         <div className="text-sm text-fg-dim">
@@ -281,9 +285,13 @@ function EmployeeTransferCard({ me, usersQ, users, destOptions }: CardProps) {
 
       {usersQ.isLoading || myEmployeesQ.isLoading ? (
         <div className="text-sm text-fg-dim">Loading…</div>
-      ) : usersQ.error ? (
+      ) : usersQ.error && users.length === 0 ? (
         <div className="text-sm text-err">
           {(usersQ.error as Error).message || "failed to load users"}
+        </div>
+      ) : myEmployeesQ.error && myEmployees.length === 0 ? (
+        <div className="text-sm text-err">
+          {(myEmployeesQ.error as Error).message || "failed to load your employees"}
         </div>
       ) : destOptions.length === 0 ? (
         <div className="text-sm text-fg-dim">

@@ -66,7 +66,9 @@ from sqlalchemy import and_, func, or_, select, update
 import automation_executor as ax  # shared _make_client seam (tests patch ax._make_client)
 from automation_registry import register
 from db.engine import get_session
-from db.models import Action, MassBroadcastCache, MassRun, Message, Post
+from db.models import (
+    Action, ContentOffer, MassBroadcastCache, MassRun, Message, Post, ScheduledJob, Transaction,
+)
 from messages import (  # the mirror-write half
     _queue_body_and_stamp, mark_mass_runs_unsent, mark_queue_copies_unsent,
     mark_unsent,
@@ -89,6 +91,10 @@ _DEFAULT_MASS_TEXT_HOURS = 8
 _MIN_MASS_PRICE_HOURS = 24
 # Safety ceiling so a misconfigured sweep can't unsend an entire account.
 _MAX_SWEEP = 200
+# Script-bot PPV auto-unsend: the fan was busy or OF did not show the message.
+_AUTO_UNSEND_SOURCES = ("script_chatter_auto_unsend", "script_chatter_auto_unsend_recovered")
+_AUTO_UNSEND_MAX_RETRIES = 5
+_AUTO_UNSEND_RETRY_S = 120
 
 # Mass sweep reads `mass_broadcast_cache`, which is otherwise only refreshed when a
 # human opens the Mass-messages tab — so on an account whose blasts come from
@@ -164,11 +170,14 @@ def _norm_targets(raw: object) -> list[dict]:
                     ),
                 })
             elif t.get("message_id") is not None and t.get("fan_id") is not None:
-                out.append({
+                entry = {
                     "kind": "chat",
                     "message_id": int(t["message_id"]),
                     "fan_id": int(t["fan_id"]),
-                })
+                }
+                if t.get("require_unpaid"):
+                    entry["require_unpaid"] = True
+                out.append(entry)
             else:
                 log.warning("unsend_target_unroutable target=%r", t)
         except (TypeError, ValueError):
@@ -226,6 +235,11 @@ async def _sweep_targets(account_id: str, policy: dict) -> list[dict]:
                     Message.account_id == str(account_id),
                     Message.direction == "out",
                     Message.is_unsent.is_(False),
+                    Message.is_paid.is_not(True),
+                    or_(
+                        Message.automation_kind.is_(None),
+                        Message.automation_kind != "script_chatter_bonus",
+                    ),
                     Message.mass_run_id.is_(None),  # mass blasts → _sweep_mass_targets
                     Message.created_at >= window_floor,
                     or_(text_clause, media_clause),
@@ -585,14 +599,209 @@ async def _write_action(account_id: str, target: dict, flipped: int) -> None:
         ))
 
 
+async def _live_message_unopened(client, fan_id: int, msg_id: int) -> str:
+    """Verify live OF message status: returns 'unopened' | 'opened' | 'unknown'.
+
+    Fails closed ('unknown') on missing/malformed `list`, target not found after
+    bounded paging, or any provider error so a purchased PPV is never unsent on
+    a truncated/stale read.
+    """
+    before_id: int | None = None
+    for page in range(5):
+        try:
+            if before_id is None:
+                live_data = await asyncio.to_thread(client.get_messages, fan_id, limit=20)
+            else:
+                live_data = await asyncio.to_thread(
+                    client.get_messages, fan_id, limit=20, before_id=before_id
+                )
+        except TypeError:
+            # Test fakes may not accept before_id kwarg on page > 0; stop paging and fail closed.
+            return "unknown"
+        except Exception:
+            return "unknown"
+        if not isinstance(live_data, dict) or not isinstance(live_data.get("list"), list):
+            return "unknown"
+        items = live_data["list"]
+        if not items:
+            return "unknown"
+        oldest: int | None = None
+        for lm in items:
+            if not isinstance(lm, dict):
+                continue
+            raw_id = lm.get("id")
+            if raw_id is not None:
+                try:
+                    iid = int(raw_id)
+                    if oldest is None or iid < oldest:
+                        oldest = iid
+                except (TypeError, ValueError):
+                    pass
+            if str(raw_id) == str(msg_id):
+                if lm.get("isOpened") is True or lm.get("isPaid") is True:
+                    return "opened"
+                # Require affirmative `isOpened is False` evidence; a stripped
+                # payload like `{"id": 123}` or `{"id": 123, "isOpened": None}`
+                # fails closed as `unknown`.
+                if lm.get("isOpened") is False and lm.get("isPaid") is not True:
+                    return "unopened"
+                return "unknown"
+        if not live_data.get("hasMore") or oldest is None or oldest == before_id:
+            return "unknown"
+        before_id = oldest
+    return "unknown"
+
+
+async def _paid_proof_in_session(s, msg: Message) -> str | None:
+    """Why our own rows say he paid for `msg`: the paid flag, a payment linked to it, a
+    settled offer, or a same-price payment not linked to any message yet. None = unpaid."""
+    import _ppv_reconcile
+
+    if msg.is_paid is True:
+        return "paid"
+    paid_tx = select(Transaction.id).where(
+        Transaction.account_id == msg.account_id,
+        Transaction.fan_id == msg.fan_id,
+        Transaction.status.in_(_ppv_reconcile.PPV_REVENUE_STATUSES),
+    ).limit(1)
+    if (await s.execute(paid_tx.where(Transaction.message_id == msg.message_id))).first() is not None:
+        return "tx"
+    if (await s.execute(
+        select(ContentOffer.id).where(
+            ContentOffer.account_id == msg.account_id,
+            ContentOffer.fan_id == msg.fan_id,
+            ContentOffer.offer_message_id == msg.message_id,
+            ContentOffer.status.in_(("unlocked", "delivered")),
+        ).limit(1)
+    )).first() is not None:
+        return "offer"
+    price_c = int(msg.price_cents or 0)
+    if price_c > 0 and msg.created_at is not None:
+        tol = _ppv_reconcile.ppv_amount_tol(price_c)
+        if (await s.execute(paid_tx.where(
+            Transaction.kind == "ppv_message",
+            Transaction.message_id.is_(None),
+            Transaction.occurred_at >= msg.created_at,
+            Transaction.amount_cents >= price_c - tol,
+            Transaction.amount_cents <= price_c + tol,
+        ))).first() is not None:
+            return "unlinked_tx"
+    return None
+
+
+async def _unsend_chat_target(
+    account_id: str, client, target: dict, *, require_unpaid: bool,
+    held_lease_token: str | None = None,
+) -> tuple[str, int]:
+    """Execute one per-chat unsend. Returns (outcome, rows_flipped) where outcome
+    is 'unsent' | 'refused' | 'unknown' | 'busy' | 'failed' | 'uncertain'
+    ('unknown': OF did not say whether he opened it).
+
+    When `require_unpaid=True`, takes a token-owned fan lease (unless the caller
+    already holds one and passes its non-empty `held_lease_token`) and verifies
+    the target is an existing outbound non-bonus message with no local paid flag,
+    no linked or unlinked same-price ledger purchase (`PPV_REVENUE_STATUSES`),
+    no unlocked/delivered ContentOffer, and affirmative live OF `isOpened is False`
+    evidence via `client.get_messages` — failing closed if `get_messages` is
+    absent or returns 'opened'/'unknown' — and requires affirmative provider
+    confirmation before marking unsent.
+    """
+    fan_id = int(target["fan_id"])
+    msg_id = int(target["message_id"])
+    lease_tok: str | None = None
+    if require_unpaid:
+        if held_lease_token is not None:
+            if not await ax.lease_token_matches(account_id, fan_id, held_lease_token):
+                return "busy", 0
+        else:
+            lease_tok = await ax.acquire_fan_lease_token(account_id, fan_id, "unsend_messages")
+            if lease_tok is None:
+                return "busy", 0
+    try:
+        if require_unpaid:
+            async with get_session() as s:
+                msg_row = await s.get(Message, (str(account_id), fan_id, msg_id))
+                if msg_row is None or msg_row.direction != "out":
+                    log.info("unsend_refused_missing account=%s fan=%s msg=%s",
+                             account_id, fan_id, msg_id)
+                    return "refused", 0
+                proof = (
+                    "bonus" if msg_row.automation_kind == "script_chatter_bonus"
+                    else await _paid_proof_in_session(s, msg_row)
+                )
+                if proof is not None:
+                    log.info("unsend_refused_%s account=%s fan=%s msg=%s",
+                             proof, account_id, fan_id, msg_id)
+                    return "refused", 0
+
+            # Live OF check is mandatory when require_unpaid=True: proceed ONLY on explicit 'unopened'.
+            if not hasattr(client, "get_messages"):
+                log.info("unsend_refused_no_live_check account=%s fan=%s msg=%s",
+                         account_id, fan_id, msg_id)
+                return "refused", 0
+            live_state = await _live_message_unopened(client, fan_id, msg_id)
+            if live_state != "unopened":
+                log.info("unsend_refused_live_%s account=%s fan=%s msg=%s",
+                         live_state, account_id, fan_id, msg_id)
+                return ("unknown" if live_state == "unknown" else "refused"), 0
+
+        try:
+            provider_res = await asyncio.to_thread(client.unsend_message, msg_id, fan_id)
+        except Exception as exc:
+            if not require_unpaid:
+                raise
+            from automations import _effect_reservations as _er_u
+            if _er_u.is_uncertain_send_error(exc):
+                log.warning("unsend_provider_uncertain account=%s target=%r err=%s",
+                            account_id, target, exc)
+                return "uncertain", 0
+            log.warning("unsend_provider_error account=%s target=%r err=%s",
+                        account_id, target, exc)
+            return "failed", 0
+        if require_unpaid:
+            confirmed = (
+                provider_res is True
+                or (isinstance(provider_res, dict) and provider_res.get("success") is True)
+            )
+            if not confirmed:
+                log.warning("unsend_provider_unconfirmed account=%s target=%r res=%r",
+                            account_id, target, provider_res)
+                return "failed", 0
+        elif provider_res is False or (
+            isinstance(provider_res, dict) and provider_res.get("success") is False
+        ):
+            log.warning("unsend_provider_rejected account=%s target=%r res=%r",
+                        account_id, target, provider_res)
+            return "failed", 0
+
+        flipped = await mark_unsent(account_id, msg_id, fan_id=fan_id, reason=UNSENT_REASON)
+        return "unsent", flipped
+    finally:
+        if lease_tok is not None:
+            await asyncio.shield(
+                ax.release_fan_lease(account_id, fan_id, holder="unsend_messages", token=lease_tok)
+            )
+
+
+async def _paid_since_sweep(account_id: str, target: dict) -> bool:
+    async with get_session() as s:
+        msg = await s.get(Message, (str(account_id), int(target["fan_id"]), int(target["message_id"])))
+        return msg is not None and await _paid_proof_in_session(s, msg) is not None
+
+
 @register("unsend_messages")
 async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     """Unsend targeted messages via the OF API and mirror the result locally.
 
-    Each target is unsent through the window-appropriate endpoint, then its
-    `messages.is_unsent` is flipped and an `actions` row recorded. One failing
-    target is logged and skipped — it never fails the whole run."""
+    Targeted `require_unpaid=True` unsends take a token-owned per-fan lease and
+    verify unpaid status locally + live before calling OF. Each target is unsent
+    through the window-appropriate endpoint, then its `messages.is_unsent` is
+    flipped and an `actions` row recorded. One failing target is logged and
+    skipped — it never fails the whole run."""
     payload = payload or {}
+    # Distinguish absent `targets` (policy sweep allowed) from explicit `targets`
+    # key (including `[]`, `None`, or invalid entries — NEVER falls into sweep).
+    explicit_targets = "targets" in payload
     targets = _norm_targets(payload.get("targets"))
     client = None              # built once, lazily, and reused by refresh + unsend
     mass_refresh_failed = False
@@ -601,7 +810,9 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
     # run is a sweep. It gates the copy re-apply, which is the one thing here that
     # costs work on a tick with nothing to do.
     wants_mass = any(t.get("kind") == "mass" for t in targets)
-    if not targets:
+    # Explicit `targets` key (even empty or all-invalid) must NEVER fall into a
+    # broad policy sweep.
+    if not explicit_targets and not targets:
         policy = payload.get("policy") or {}
         # The per-chat sweep and the MASS free-text sweep are independent. A rule
         # that asks ONLY for the mass cleanup (mass_text / mass_text_hours, with no
@@ -676,7 +887,10 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
 
     unsent = 0
     failed = 0
+    skipped_paid = 0
     rows_flipped = 0
+    retry: list[dict] = []
+    auto_unsend = payload.get("source") in _AUTO_UNSEND_SOURCES
     for t in targets:
         try:
             if t["kind"] == "mass":
@@ -726,13 +940,18 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 else:
                     flipped = 0
             else:
-                await asyncio.to_thread(
-                    client.unsend_message, t["message_id"], t["fan_id"]
+                if (auto_unsend or not explicit_targets) and await _paid_since_sweep(account_id, t):
+                    skipped_paid += 1
+                    continue
+                outcome, flipped = await _unsend_chat_target(
+                    account_id, client, t,
+                    require_unpaid=bool(t.get("require_unpaid") or payload.get("require_unpaid")),
                 )
-                flipped = await mark_unsent(
-                    account_id, t["message_id"], fan_id=t["fan_id"],
-                    reason=UNSENT_REASON,
-                )
+                if outcome != "unsent":
+                    failed += 1
+                    if outcome in ("busy", "unknown"):
+                        retry.append({k: v for k, v in t.items() if k != "kind"})
+                    continue
             await _write_action(account_id, t, flipped)
             unsent += 1
             rows_flipped += flipped
@@ -742,10 +961,20 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
                 "unsend_failed account=%s target=%r", account_id, t, exc_info=True
             )
 
+    tries = int(payload.get("_unsend_retry") or 0)
+    if retry and auto_unsend and tries < _AUTO_UNSEND_MAX_RETRIES:
+        async with get_session() as s:
+            s.add(ScheduledJob(
+                account_id=str(account_id), kind="unsend_messages", status="pending",
+                payload_json=json.dumps({**payload, "targets": retry, "_unsend_retry": tries + 1}),
+                run_at=datetime.utcnow() + timedelta(seconds=_AUTO_UNSEND_RETRY_S),
+            ))
+
     return {
         "targets": len(targets),
         "unsent": unsent,
         "failed": failed,
+        "skipped_paid": skipped_paid,
         "rows_flipped": rows_flipped,
         # Untagged poll/scrape copies of a canceled broadcast — the rows a
         # list-audience blast leaves behind, which `rows_flipped` can never see.

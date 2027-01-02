@@ -33,9 +33,17 @@ const CACHE = "chatterly-img-v3";
 // us because buildKeyRequest() strips the signature query.
 const TTL_MS = 7 * 24 * 3600 * 1000;
 const HARD_TTL_MS = 30 * 24 * 3600 * 1000;
+// Only rewrite cached bytes to bump x-cached-at after 6h so hot hits don't
+// copy and rewrite every image ArrayBuffer on each render.
+const TOUCH_INTERVAL_MS = 6 * 3600 * 1000;
+// Hard entry ceiling so Cache Storage stays bounded over multi-hour sessions.
+const MAX_ENTRIES = 3000;
 // Header we set on every cache write (including touch-on-read) so age
 // reflects last access rather than original fetch time.
 const CACHED_AT_HEADER = "x-cached-at";
+let pruneInFlight = false;
+// Start at 49 so the first put after an SW restart checks the cap.
+let putsSincePrune = 49;
 
 self.addEventListener("install", () => {
   // Activate immediately on first install; we don't have a previous
@@ -78,9 +86,11 @@ self.addEventListener("fetch", (event) => {
   } catch {
     return;
   }
-  // Same-origin only — only intercept our own /img endpoints.
+  // Same-origin only — only intercept our own /img and /admin/img/thumb endpoints.
   if (url.origin !== self.location.origin) return;
-  if (!url.pathname.startsWith("/img")) return;
+  const isImg = url.pathname.startsWith("/img");
+  const isThumb = url.pathname === "/admin/img/thumb";
+  if (!isImg && !isThumb) return;
   // /img/scrub returns per-frame storyboard jpgs, already disk-cached by
   // the relay (immutable Cache-Control). The browser's HTTP cache handles
   // it; trying to SW-cache it broke the per-frame keying and froze
@@ -97,9 +107,9 @@ async function handleImage(req, url) {
   if (cached) {
     const age = ageMs(cached);
     if (age != null && age < TTL_MS) {
-      // Fresh — return immediately and refresh the last-access stamp so
-      // a frequently-viewed asset never ages out.
-      touchCache(cache, keyReq, cached);
+      if (age >= TOUCH_INTERVAL_MS) {
+        touchCache(cache, keyReq, cached);
+      }
       return cached;
     }
     if (age != null && age < HARD_TTL_MS) {
@@ -162,6 +172,21 @@ async function touchCache(cache, keyReq, cached) {
   }
 }
 
+async function pruneCache(cache) {
+  if (pruneInFlight) return;
+  pruneInFlight = true;
+  try {
+    const keys = await cache.keys();
+    if (keys.length <= MAX_ENTRIES) return;
+    const excess = keys.length - MAX_ENTRIES;
+    await Promise.all(keys.slice(0, excess).map((k) => cache.delete(k)));
+  } catch {
+    /* swallow */
+  } finally {
+    pruneInFlight = false;
+  }
+}
+
 async function putWithStamp(cache, keyReq, resp) {
   const body = await resp.arrayBuffer();
   const headers = new Headers(resp.headers);
@@ -171,7 +196,11 @@ async function putWithStamp(cache, keyReq, resp) {
     statusText: resp.statusText,
     headers,
   });
-  return cache.put(keyReq, stamped);
+  await cache.put(keyReq, stamped);
+  if (++putsSincePrune >= 50) {
+    putsSincePrune = 0;
+    await pruneCache(cache);
+  }
 }
 
 /**
@@ -192,6 +221,13 @@ function buildKeyRequest(url) {
     const account = url.searchParams.get("account_id") || "_";
     const stable = stripQuery(inner).toLowerCase();
     key = `/img-cache-key/u/${stable}/${account}`;
+  } else if (url.pathname === "/admin/img/thumb") {
+    const inner = url.searchParams.get("u") || "";
+    const account = url.searchParams.get("account_id") || "_";
+    const w = url.searchParams.get("w") || "";
+    const fit = url.searchParams.get("fit") || "contain";
+    const stable = stripQuery(inner).toLowerCase();
+    key = `/img-cache-key/thumb/${stable}/${account}/${w}/${fit}`;
   } else {
     // /img/by-hash/<h>
     const h = url.pathname.replace(/^\/img\/by-hash\//, "");

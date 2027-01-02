@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * THE PREVIEW CAPTION MUST NOT NAME A BUBBLE THAT IS NOT THERE.
  *

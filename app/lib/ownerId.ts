@@ -1,24 +1,33 @@
 import type { QueryClient } from "@tanstack/react-query";
 
+type CachedAccount = { id?: string; platform?: string | null };
+
+function cachedAccountHits(qc: QueryClient, accountId: string): CachedAccount[] {
+  const hits: CachedAccount[] = [];
+  for (const q of qc.getQueryCache().findAll({ queryKey: ["accounts"] })) {
+    const data = q.state.data as { accounts?: CachedAccount[] } | undefined;
+    const hit = data?.accounts?.find((a) => a.id === accountId);
+    if (hit) hits.push(hit);
+  }
+  return hits;
+}
+
 /** Read the cached platform ("onlyfans" | "fansly") for an account without
- *  triggering any network fetch. Checks both owner and chatter account caches. */
+ *  triggering any network fetch. Only the owner ["accounts"] cache carries a
+ *  platform; chatters fall through to deriveNumericOwnerId's snowflake guard. */
 export function readAccountPlatform(
   qc: QueryClient,
   accountId: string,
 ): string | null {
-  for (const q of qc.getQueryCache().findAll({ queryKey: ["accounts"] })) {
-    const data = q.state.data as { accounts?: Array<{ id?: string; platform?: string | null }> } | undefined;
-    const hit = data?.accounts?.find((a) => a.id === accountId);
-    if (hit?.platform) return hit.platform;
-  }
-  const chatterList = qc.getQueryData<Array<{ account_id?: string; platform?: string | null }>>([
-    "chatter",
-    "self",
-    "accounts",
-  ]);
-  const cHit = chatterList?.find((a) => a.account_id === accountId);
-  if (cHit?.platform) return cHit.platform;
-  return null;
+  return cachedAccountHits(qc, accountId).find((a) => a.platform)?.platform ?? null;
+}
+
+/** A listed account without a platform predates the field and is OnlyFans.
+ *  Unlisted (chatter sessions): guess from the id shape. */
+export function isOnlyFansAccount(qc: QueryClient, accountId: string): boolean {
+  const hits = cachedAccountHits(qc, accountId);
+  if (hits.length > 0) return !hits.some((a) => a.platform === "fansly");
+  return deriveNumericOwnerId(accountId) != null;
 }
 
 /** OnlyFans account IDs are the creator's numeric user id; derive it

@@ -71,7 +71,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, NamedTuple
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import and_, or_, select, update
 
 import ownership
 import relay_cache
@@ -200,27 +200,21 @@ async def _flip_paid(account_id: str, fan_id: int, message_id: int) -> bool:
     `direction='out'` and `price_cents > 0`, and only matches rows still unpaid.
     A malformed parse therefore cannot mark an inbound or free message as
     bought, and a repeat of the same notification updates zero rows."""
+    cond = and_(Message.account_id == str(account_id),
+                Message.fan_id == int(fan_id),
+                Message.message_id == int(message_id),
+                Message.direction == "out",
+                Message.price_cents > 0,
+                or_(Message.is_paid.is_(False), Message.is_paid.is_(None)))
     async with get_session() as s:
         unpaid = (await s.execute(
-            select(Message.message_id)
-            .where(Message.account_id == str(account_id),
-                   Message.fan_id == int(fan_id),
-                   Message.message_id == int(message_id),
-                   Message.direction == "out",
-                   Message.price_cents > 0,
-                   or_(Message.is_paid.is_(False), Message.is_paid.is_(None)))
-            .limit(1)
+            select(Message.message_id).where(cond).limit(1)
         )).first()
         if unpaid is None:
             return False
         res = await s.execute(
             update(Message)
-            .where(Message.account_id == str(account_id),
-                   Message.fan_id == int(fan_id),
-                   Message.message_id == int(message_id),
-                   Message.direction == "out",
-                   Message.price_cents > 0,
-                   or_(Message.is_paid.is_(False), Message.is_paid.is_(None)))
+            .where(cond)
             .values(is_paid=True, purchased_at=datetime.utcnow())
         )
         await s.commit()
@@ -262,12 +256,18 @@ _NOTIF_MEMO_MAX = 4096
 # poll, so an ordinary gap or a slow tick still notifies.
 _ANNOUNCE_MAX_AGE_S = 2 * 60 * 60
 
-# Slow-retry policy for stale (>2h) chat-purchase notifications whose message
-# row has not landed in SQLite yet: retry every 5 min up to 48h (so a late-
-# scraped message with isOpened=false still gets flipped), then mark done.
+# Retry tiers for chat-purchase notifications whose message row has not landed
+# in SQLite yet: <2h every poll (scrape lag); 2h-48h every 5 min; >48h hourly.
+# Never given up, so a message scraped days late (isOpened=false) still gets
+# flipped; cost is one indexed SELECT per notif per tier interval, bounded by
+# _NOTIF_MEMO_MAX.
+_STALE_AFTER_S = 2 * 60 * 60
 _STALE_RETRY_S = 300.0
-_STALE_GIVEUP_S = 48 * 60 * 60
+_STALE_SLOW_AFTER_S = 48 * 60 * 60
+_STALE_SLOW_RETRY_S = 3600.0
 _STALE_NEXT_RETRY: dict[_NotifKey, float] = {}
+# Notifs already logged as entering the >48h tier (log once each).
+_STALE_SLOW_LOGGED: dict[_NotifKey, None] = {}
 
 
 def _remember(memo: dict[_NotifKey, None], key: _NotifKey) -> None:
@@ -403,7 +403,7 @@ async def _handle_items(account_id: str, client: Any, items: list,
     sighting. Fully-handled events are remembered so re-sightings stop
     costing queries; a fresh (<2h) missing chat row retries on every poll for
     scrape lag, a stale (2h–48h) missing row retries on a slow 5-min cadence
-    so late-scraped rows still flip, and a >48h missing row is marked done."""
+    and a >48h missing row hourly, so late-scraped rows still flip."""
     out = {"seen": 0, "flipped": 0, "posts": 0, "stamped": 0}
     for n in (items or []):
         parsed = parse_purchase(n)
@@ -423,8 +423,9 @@ async def _handle_items(account_id: str, client: Any, items: list,
                 continue
             age_s = _age_seconds(parsed["created_at"])
             now_mono = time.monotonic()
-            if (key.notif_id is not None
-                    and age_s is not None and age_s > _ANNOUNCE_MAX_AGE_S):
+            is_stale = (key.notif_id is not None
+                        and age_s is not None and age_s > _STALE_AFTER_S)
+            if is_stale:
                 next_at = _STALE_NEXT_RETRY.get(key)
                 if next_at is not None and now_mono < next_at:
                     continue
@@ -442,15 +443,25 @@ async def _handle_items(account_id: str, client: Any, items: list,
             out["stamped"] += stamped
             if key.notif_id is not None:
                 resolved = (
-                    flipped or stamped
+                    flipped
                     or await _message_paid(account_id, parsed["fan_id"],
                                            parsed["message_id"])
                 )
-                if resolved or (age_s is not None and age_s > _STALE_GIVEUP_S):
+                if resolved:
                     _STALE_NEXT_RETRY.pop(key, None)
+                    _STALE_SLOW_LOGGED.pop(key, None)
                     _remember(_DONE_NOTIFS, key)
-                elif age_s is not None and age_s > _ANNOUNCE_MAX_AGE_S:
-                    _schedule_stale_retry(key, now_mono + _STALE_RETRY_S)
+                elif is_stale:
+                    slow = age_s > _STALE_SLOW_AFTER_S
+                    if slow and key not in _STALE_SLOW_LOGGED:
+                        log.info(
+                            "purchase_notif_stale_slow account=%s fan=%s msg=%s "
+                            "notif=%s at=%s",
+                            account_id, parsed["fan_id"], parsed["message_id"],
+                            key.notif_id, parsed["created_at"])
+                        _remember(_STALE_SLOW_LOGGED, key)
+                    _schedule_stale_retry(
+                        key, now_mono + (_STALE_SLOW_RETRY_S if slow else _STALE_RETRY_S))
             continue
         post = parse_post_purchase(n)
         if post:

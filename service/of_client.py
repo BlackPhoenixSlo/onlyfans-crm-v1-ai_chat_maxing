@@ -15,10 +15,14 @@ wraps `requests.Session` with the headers OF expects on every signed call:
 """
 from __future__ import annotations
 
+import asyncio
+import contextvars
+import email.utils
 import json
 import logging
 import os
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor as _Pool
 from pathlib import Path
@@ -40,6 +44,10 @@ from of_signer import sign
 # Dedicated logger so proxy/upstream errors are filterable from the rest
 # of the relay log noise: `grep "of-client" /tmp/of-relay.log`.
 log_of = logging.getLogger("of-client")
+
+_disable_write_throttle_retry: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_disable_write_throttle_retry", default=False,
+)
 
 
 def _short_path(url: str) -> str:
@@ -204,11 +212,48 @@ SESSIONS_DIR = HERE / "sessions"
 
 # OnlyFans throttles some paths to about one call a second and says so:
 # `429 "Too many requests. Please allow 1 seconds."`, payload.retry=1. Waiting
-# only the asked second lands on the edge of its window, hence the margin. A
-# longer ask than the cap is handed to the caller instead of parking a thread.
+# only the asked second lands on the edge of its window, hence the margin. Asks
+# past the per-call total cap are handed to the caller instead of parking a
+# thread, and an event-loop thread never waits at all.
 _THROTTLE_TRIES = 4
 _THROTTLE_MARGIN_S = 0.5
 _THROTTLE_MAX_WAIT_S = 15.0
+_shutdown_lock = threading.Lock()
+_shutdown_stop = threading.Event()
+_shutdown_epoch: int = 0
+_REAL_TIME_SLEEP = time.sleep
+
+
+def shutdown_epoch() -> int:
+    """Monotonic generation bumped on every shutdown start so detached worker
+    threads started pre-shutdown still observe shutdown after flags reset."""
+    return _shutdown_epoch
+
+
+def was_shutdown_since(start_epoch: int) -> bool:
+    return _shutdown_stop.is_set() or _shutdown_epoch != start_epoch
+
+
+def _wait_unless_stopped(start_epoch: int, delay: float) -> bool:
+    if was_shutdown_since(start_epoch):
+        return True
+    if time.sleep is not _REAL_TIME_SLEEP:
+        time.sleep(delay)
+    else:
+        _shutdown_stop.wait(delay)
+    return was_shutdown_since(start_epoch)
+
+
+def set_shutting_down(shutting_down: bool) -> None:
+    """Stop in-flight 429/proxy retry loops from starting new attempts on shutdown."""
+    global _shutdown_epoch
+    with _shutdown_lock:
+        if shutting_down:
+            if not _shutdown_stop.is_set():
+                _shutdown_epoch += 1
+            _shutdown_stop.set()
+        else:
+            _shutdown_stop.clear()
 
 
 def throttle_wait_s(resp) -> float:
@@ -222,10 +267,15 @@ def throttle_wait_s(resp) -> float:
         payload = holder.get("payload") if isinstance(holder, dict) else None
         ask = payload.get("retry") if isinstance(payload, dict) else None
         if isinstance(ask, (int, float)) and not isinstance(ask, bool) and ask >= 0:
-            return float(ask)
-    ask = str((getattr(resp, "headers", None) or {}).get("retry-after") or "")
+            return float(min(ask, 1e9))
+    ask = str((getattr(resp, "headers", None) or {}).get("retry-after") or "").strip()
     if ask.isdigit():
         return float(ask)
+    if ask:
+        try:
+            return max(0.0, email.utils.parsedate_to_datetime(ask).timestamp() - time.time())
+        except (TypeError, ValueError):
+            pass
     m = re.search(r"allow (\d+) second", getattr(resp, "text", "") or "", re.I)
     return float(m.group(1)) if m else 1.0
 
@@ -233,9 +283,19 @@ def throttle_wait_s(resp) -> float:
 LIST_ADD_BATCH = 500
 
 
-def is_throttled(exc: BaseException) -> bool:
-    """Did OnlyFans refuse this call with a 429?"""
-    return getattr(getattr(exc, "response", None), "status_code", None) == 429
+def _on_event_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
+def _is_2xx(r: Any) -> bool:
+    sc = getattr(r, "status_code", None)
+    if isinstance(sc, int) and not isinstance(sc, bool):
+        return 200 <= sc < 300 and bool(getattr(r, "ok", True))
+    return bool(getattr(r, "ok", False))
 
 
 class OFAPIError(Exception):
@@ -243,6 +303,10 @@ class OFAPIError(Exception):
     def __init__(self, message: str, response=None):
         super().__init__(message)
         self.response = response
+
+
+class OFShutdownAbort(OFAPIError):
+    """Raised when an upstream call is aborted pre-dispatch due to shutdown."""
 
 
 def _wrap_text_as_p(text: str) -> str:
@@ -434,18 +498,29 @@ class OFClient:
         # as real OF calls, otherwise a single datacenter proxy blip fails the
         # whole tick/job before _http_call's _proxy_retry is ever reached (it
         # runs inside _signed_headers, ahead of the wrapped request).
-        r = self._proxy_retry(lambda: self.http.get(
-            f"{HASH_BASE}/?u={self.user_id}",
-            headers={
-                "Accept": "application/json, text/plain, */*",
-                "Referer": "https://onlyfans.com/",
-                "User-Agent": self.user_agent,
-            },
-            timeout=self.timeout_s,
-        ), what="x-hash")
-        r.raise_for_status()
-        self._x_hash = r.text.strip()
-        return self._x_hash
+        try:
+            r = self._proxy_retry(lambda: self.http.get(
+                f"{HASH_BASE}/?u={self.user_id}",
+                headers={
+                    "Accept": "application/json, text/plain, */*",
+                    "Referer": "https://onlyfans.com/",
+                    "User-Agent": self.user_agent,
+                },
+                timeout=self.timeout_s,
+            ), what="x-hash")
+            r.raise_for_status()
+            self._x_hash = r.text.strip()
+            return self._x_hash
+        except OFShutdownAbort:
+            raise
+        except Exception as exc:
+            # Warmup GET failed before the caller's actual OF request ever
+            # left the box; mark so executors know retry is safe.
+            try:
+                setattr(exc, "_of_pre_dispatch", True)
+            except Exception:
+                pass
+            raise
 
     # ── Core signed HTTP ────────────────────────────────────────
 
@@ -479,14 +554,16 @@ class OFClient:
             "Sec-Fetch-Site": "same-origin",
         }
 
-    def get(self, path_or_url: str, *, params: dict | None = None) -> requests.Response:
+    def get(self, path_or_url: str, *, params: dict | None = None,
+            allow_redirects: bool = False) -> requests.Response:
         """Signed GET. `path_or_url` may be a full URL or an /api2/v2/... path."""
         url = self._build_url(path_or_url, params)
-        return self._http_call("GET", url)
+        return self._http_call("GET", url, allow_redirects=allow_redirects)
 
     def _http_call(self, method: str, url: str, *,
                    json_body: dict | None = None,
-                   retry_throttled: bool = False) -> requests.Response:
+                   retry_throttled: bool = False,
+                   allow_redirects: bool = False) -> requests.Response:
         """All outbound OF calls funnel here so failures (proxy 403, TLS, DNS,
         timeout) get a single structured log line with the context we need to
         debug: which account, which proxy, which OF endpoint.
@@ -498,8 +575,14 @@ class OFClient:
         A 429 is waited out and retried for GETs, and for writes whose caller
         passes `retry_throttled` (list membership). Never for a message send:
         those have their own paced retry in automation_executor."""
+        what = f"{method} {_short_path(url)}"
+        start_epoch = shutdown_epoch()
+        if was_shutdown_since(start_epoch):
+            raise OFShutdownAbort(f"aborted {what} during shutdown")
         # The x-hash warmup runs its own _proxy_retry here, never nested in the one below.
         self._ensure_x_hash()
+        if was_shutdown_since(start_epoch):
+            raise OFShutdownAbort(f"aborted {what} during shutdown")
         try:
             # Datacenter providers (e.g. IPRoyal DC) sporadically 403 on CONNECT
             # under load; the same IP works again moments later. _proxy_retry()
@@ -511,23 +594,31 @@ class OFClient:
                 if json_body is not None:
                     headers["Content-Type"] = "application/json"
                 if method == "GET":
-                    return self.http.get(url, headers=headers, timeout=self.timeout_s)
+                    return self.http.get(url, headers=headers, timeout=self.timeout_s,
+                                         allow_redirects=allow_redirects)
                 return self.http.request(method, url, json=json_body,
-                                         headers=headers, timeout=self.timeout_s)
-            what = f"{method} {_short_path(url)}"
-            r = self._proxy_retry(_do, what=what)
-            if method == "GET" or retry_throttled:
+                                         headers=headers, timeout=self.timeout_s,
+                                         allow_redirects=allow_redirects)
+            r = self._proxy_retry(_do, what=what, start_epoch=start_epoch)
+            allow_throttle_retry = (
+                method == "GET"
+                or (retry_throttled and not _disable_write_throttle_retry.get())
+            )
+            if allow_throttle_retry and not _on_event_loop():
+                waited = 0.0
                 for attempt in range(1, _THROTTLE_TRIES):
-                    if r.status_code != 429:
+                    if r.status_code != 429 or was_shutdown_since(start_epoch):
                         break
                     wait = throttle_wait_s(r) + _THROTTLE_MARGIN_S
-                    if wait > _THROTTLE_MAX_WAIT_S:
+                    waited += wait
+                    if waited > _THROTTLE_MAX_WAIT_S:
                         break
                     log_of.info("throttled account=%s %s — waiting %.1fs (%d/%d)",
                                 self.account_id, what, wait, attempt,
                                 _THROTTLE_TRIES - 1)
-                    time.sleep(wait)
-                    r = self._proxy_retry(_do, what=what)
+                    if _wait_unless_stopped(start_epoch, wait):
+                        break
+                    r = self._proxy_retry(_do, what=what, start_epoch=start_epoch)
             # Opportunistic rev capture. OF echoes their current build in
             # `x-of-rev` on most /api2/v2/* responses; note() is a no-op
             # if the header's missing or unchanged so this is cheap on
@@ -576,7 +667,8 @@ class OFClient:
         except Exception:
             return "?"
 
-    def _proxy_retry(self, fn, *, tries: int = 5, pause_s: float = 0.4, what: str = ""):
+    def _proxy_retry(self, fn, *, tries: int = 5, pause_s: float = 0.4,
+                     what: str = "", start_epoch: int | None = None):
         """Run a raw curl_cffi call `fn`, retrying the transient datacenter
         CONNECT 403 (IPRoyal DC). These outages can outlast a few hundred ms
         (several concurrent calls have burned 3 x 0.4 s and failed together),
@@ -587,23 +679,35 @@ class OFClient:
         self.http.get/post/put calls (CDN media download, convert
         upload) funnel through it, so a proxy blip no longer hard-fails a
         request."""
+        epoch = shutdown_epoch() if start_epoch is None else start_epoch
         for attempt in range(tries):
+            if attempt > 0 and was_shutdown_since(epoch):
+                raise OFShutdownAbort(f"aborted {what} retry during shutdown")
             try:
                 return fn()
             except requests.exceptions.ProxyError as e:
                 if attempt < tries - 1:
+                    if was_shutdown_since(epoch):
+                        raise OFShutdownAbort(f"aborted {what} retry during shutdown") from e
                     log_of.info(
                         "proxy_error_retry account=%s proxy=%s(%s) attempt=%d/%d %s err=%s",
                         self.account_id, self.proxy_label or "—", self._proxy_ip(),
                         attempt + 1, tries, what, str(e)[:200],
                     )
-                    time.sleep(pause_s * 2 ** attempt)
+                    if _wait_unless_stopped(epoch, pause_s * 2 ** attempt):
+                        raise OFShutdownAbort(f"aborted {what} retry during shutdown") from e
                     continue
+                # Exhausted proxy CONNECT failures occur before the HTTPS request
+                # reaches OnlyFans, so retrying the caller's write is safe.
+                try:
+                    setattr(e, "_of_pre_dispatch", True)
+                except Exception:
+                    pass
                 raise
 
     def get_json(self, path_or_url: str, **kw) -> Any:
         r = self.get(path_or_url, **kw)
-        if not r.ok:
+        if not _is_2xx(r):
             raise OFAPIError(
                 f"{r.status_code} for {r.url}\n{r.text[:500]}",
                 response=r,
@@ -613,18 +717,20 @@ class OFClient:
     def request(self, method: str, path_or_url: str, *,
                 json_body: dict | None = None,
                 params: dict | None = None,
-                retry_throttled: bool = False) -> requests.Response:
+                retry_throttled: bool = False,
+                allow_redirects: bool = False) -> requests.Response:
         """Generic signed request. `method` in {GET, POST, PUT, PATCH, DELETE}.
         OF's sign algorithm is body-independent, so the same headers work for all methods."""
         url = self._build_url(path_or_url, params)
         return self._http_call(method.upper(), url, json_body=json_body,
-                               retry_throttled=retry_throttled)
+                               retry_throttled=retry_throttled,
+                               allow_redirects=allow_redirects)
 
     def request_json(self, method: str, path_or_url: str, **kw) -> Any:
         """request() + raise OFAPIError on non-2xx + .json() the success body.
         Treats 204 No Content as None (some OF writes return empty bodies)."""
         r = self.request(method, path_or_url, **kw)
-        if not r.ok:
+        if not _is_2xx(r):
             raise OFAPIError(f"{r.status_code} for {r.url}\n{r.text[:500]}", response=r)
         if r.status_code == 204 or not r.text:
             return None
@@ -840,10 +946,6 @@ class OFClient:
         """GET /api2/v2/users/hints — UI hints (banners, onboarding)."""
         return self.get_json(f"{API_BASE}/users/hints")
 
-    def stories_items(self) -> dict:
-        """GET /api2/v2/stories/items — items used in stories."""
-        return self.get_json(f"{API_BASE}/stories/items")
-
     def stories_map(self) -> dict:
         """GET /api2/v2/stories/map — story analytics map (geo)."""
         return self.get_json(f"{API_BASE}/stories/map")
@@ -1031,14 +1133,25 @@ class OFClient:
         while len(out) < max_fans:
             page = self.subscribers(type=type, limit=page_size, offset=offset, online=True)
             rows = page.get("list", page) if isinstance(page, dict) else page
-            if not rows:
+            if not isinstance(rows, list) or not rows:
                 break
             added = 0
             for f in rows:
-                fid = f.get("id")
-                if fid is None or int(fid) in seen:
+                if not isinstance(f, dict):
                     continue
-                seen.add(int(fid))
+                raw_fid = f.get("id")
+                if isinstance(raw_fid, bool):
+                    continue
+                if isinstance(raw_fid, int):
+                    fid = raw_fid if 0 < raw_fid <= (1 << 63) - 1 else None
+                elif isinstance(raw_fid, str) and raw_fid.isascii() and raw_fid.isdigit() and len(raw_fid) <= 20:
+                    iv = int(raw_fid)
+                    fid = iv if 0 < iv <= (1 << 63) - 1 else None
+                else:
+                    fid = None
+                if fid is None or fid in seen:
+                    continue
+                seen.add(fid)
                 out.append(f)
                 added += 1
             if added == 0:
@@ -1160,14 +1273,6 @@ class OFClient:
         which store bare media ids) back to thumbnails — the picker only ever
         returned full media for freshly-picked items, never the saved ids."""
         return self.get_json(f"{API_BASE}/vault/media/{int(media_id)}")
-
-    def vault_media_posts(self, media_id: int, **params: Any) -> dict:
-        """GET /api2/v2/vault/media/{id}/posts — posts this media is attached to.
-        Used as the pre-flight guard before hiding a duplicate: a copy that is
-        carrying a live post is not a safe thing to pull out of the vault."""
-        return self.get_json(
-            f"{API_BASE}/vault/media/{int(media_id)}/posts", params=params or None
-        )
 
     def hide_vault_media(self, media_ids: list[int]) -> dict:
         """PUT /api2/v2/vault/media/hidden — OF's own "Remove from vault".
@@ -1926,7 +2031,7 @@ class OFClient:
         items by a (user_id, story_id) map. This is the missing param that
         made our earlier probe 400. Captured live from OF's home page.
 
-        Example: stories_items({18251483: 116351527, 20353972: 116447253})"""
+        Example: stories_items({100000001: 1, 200000002: 2})"""
         from urllib.parse import urlencode
         qs = urlencode({f"map[{uid}]": sid for uid, sid in story_map.items()})
         return self.get_json(f"{API_BASE}/stories/items?{qs}")
@@ -2028,21 +2133,6 @@ class OFClient:
         notification channel settings."""
         return self.get_json(f"{API_BASE}/users/settings/notifications/transports")
 
-    # ── Per-user social / friends ──────────────────────────────
-
-    def user_friends(self, user_id: str | int, *, limit: int = 10, offset: int = 0) -> dict:
-        """GET /api2/v2/users/{user_id}/friends — user's friends list."""
-        return self.get_json(f"{API_BASE}/users/{user_id}/friends",
-                             params={"limit": limit, "offset": offset})
-
-    def user_friends_pinned(self, user_id: str | int) -> dict:
-        """GET /api2/v2/users/{user_id}/friends/pinned — pinned friends."""
-        return self.get_json(f"{API_BASE}/users/{user_id}/friends/pinned")
-
-    def user_spotify(self, user_id: str | int) -> dict:
-        """GET /api2/v2/users/{user_id}/social/spotify — Spotify integration data."""
-        return self.get_json(f"{API_BASE}/users/{user_id}/social/spotify")
-
     # ── GIF picker (OF proxies Giphy under /giphy/proxy/...) ───
     # Discovered live by clicking the chat-compose "Add GIF" icon.
 
@@ -2057,7 +2147,7 @@ class OFClient:
                              params={"q": query, "limit": limit, "offset": offset})
 
     # ── Message templates (welcome message + saved replies) ────
-    # Captured live via service/capture_settings_pages.py — the
+    # Captured live: the
     # /my/settings/messaging page fires GET /messages/templates which
     # returns saved replies + the welcome message (template name
     # "reply_on_subscribe"). Each entry has full media + price.
@@ -2585,7 +2675,35 @@ class OFClient:
         out = self.post_json(f"{API_BASE}/lists/users",
                              json_body={str(list_id): list(user_ids)}, retry_throttled=True)
         relay_cache.bust_for(self, relay_cache.invalidate_lists)
-        return {int(x) for x in out.get(str(list_id)) or []}
+        if not isinstance(out, dict):
+            raise ValueError(f"add_users_to_list expected dict response, got {type(out).__name__}")
+        if (
+            ("success" in out and out["success"] is not True)
+            or ("error" in out and out["error"] is not None)
+            or ("errors" in out and out["errors"] is not None)
+            or ("skipped" in out and out["skipped"] is not False and out["skipped"] is not None)
+        ):
+            raise ValueError(f"add_users_to_list error envelope: {out!r}")
+        raw = out.get(str(list_id))
+        if not isinstance(raw, list):
+            raise ValueError(f"add_users_to_list missing list {list_id} in response")
+        confirmed: set[int] = set()
+        for x in raw:
+            if isinstance(x, (bool, float)) or x is None:
+                raise ValueError(f"add_users_to_list invalid id: {x!r}")
+            if isinstance(x, str):
+                s = x.strip()
+                if not s.isdigit() or len(s) > 20:
+                    raise ValueError(f"add_users_to_list invalid id: {x!r}")
+                iv = int(s)
+            elif isinstance(x, int):
+                iv = x
+            else:
+                raise ValueError(f"add_users_to_list invalid id: {x!r}")
+            if iv <= 0:
+                raise ValueError(f"add_users_to_list invalid id: {x!r}")
+            confirmed.add(iv)
+        return confirmed
 
     def clear_list(self, list_id: int) -> Any:
         """DELETE /api2/v2/lists/{list_id}/users — drop every member, keep the list."""
@@ -2639,7 +2757,7 @@ class OFClient:
         return out
 
     # ── Media upload ───────────────────────────────────────────
-    # Captured live via Playwright on chat 3266586 (incogniton_fingerprint_test.png
+    # Captured live via Playwright on one chat (incogniton_fingerprint_test.png
     # resized to 407x1920). Three steps:
     #
     #   1) GET  /api2/v2/vault/media/hash?h={md5}&size={bytes}  → 404 = new,
@@ -2668,7 +2786,7 @@ class OFClient:
         r = self.get(url, params=params)
         if r.status_code == 404:
             return None
-        if not r.ok:
+        if not _is_2xx(r):
             raise OFAPIError(f"{r.status_code} for {r.url}\n{r.text[:500]}", response=r)
         return r.json()
 

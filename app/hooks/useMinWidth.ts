@@ -1,27 +1,23 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 
 /**
  * Viewport-width gate matching Tailwind's `md:` (768) / `lg:` (1024) breakpoints.
- * Returns false on SSR to avoid hydration mismatch; defaults to true in jsdom
- * where `window.matchMedia` is absent.
+ * False in the server snapshot (hydration-safe), the live value on a client
+ * mount (no desktop flash), true in jsdom where `window.matchMedia` is absent.
  */
 export function useMinWidth(px: number): boolean {
-  const [matches, setMatches] = useState(false);
-
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    if (typeof window.matchMedia !== "function") {
-      setMatches(true);
-      return;
-    }
-    const mq = window.matchMedia(`(min-width: ${px}px)`);
-    setMatches(mq.matches);
-    const onChange = (e: MediaQueryListEvent) => setMatches(e.matches);
+  const query = `(min-width: ${px}px)`;
+  const subscribe = useCallback((onChange: () => void) => {
+    if (typeof window.matchMedia !== "function") return () => {};
+    const mq = window.matchMedia(query);
     mq.addEventListener("change", onChange);
     return () => mq.removeEventListener("change", onChange);
-  }, [px]);
-
-  return matches;
+  }, [query]);
+  return useSyncExternalStore(
+    subscribe,
+    () => typeof window.matchMedia !== "function" || window.matchMedia(query).matches,
+    () => false,
+  );
 }

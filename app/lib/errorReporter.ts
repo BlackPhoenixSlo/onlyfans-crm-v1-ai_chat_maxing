@@ -19,6 +19,7 @@
  *      a single console.warn keeps the dev tab informed.
  */
 
+import { boundedMapSet } from "./boundedMap";
 import { relay } from "./relay";
 
 interface ReportPayload {
@@ -32,6 +33,7 @@ interface ReportPayload {
 }
 
 const DEDUPE_WINDOW_MS = 30_000;
+const MAX_RECENT_ERRORS = 200;
 
 // The relay files reports under an account and only shows a non-master the
 // rows of their own accounts, so send the model in scope (set by ScopeContext).
@@ -81,7 +83,12 @@ export function reportError(
   const now = Date.now();
   const prev = _recent.get(key);
   if (prev && now - prev < DEDUPE_WINDOW_MS) return;
-  _recent.set(key, now);
+  if (_recent.size >= MAX_RECENT_ERRORS) {
+    for (const [k, ts] of _recent) {
+      if (now - ts >= DEDUPE_WINDOW_MS) _recent.delete(k);
+    }
+  }
+  boundedMapSet(_recent, key, now, MAX_RECENT_ERRORS);
 
   // Fire-and-forget. Don't await — we don't want to slow the page down
   // on unrelated work, and we never want to surface the report's own

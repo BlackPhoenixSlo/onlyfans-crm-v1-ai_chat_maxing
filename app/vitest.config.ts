@@ -20,9 +20,6 @@ export default defineConfig({
     setupFiles: ["./vitest.setup.ts"],
     include: ["**/*.test.{ts,tsx}"],
     exclude: ["node_modules/**", ".next/**"],
-    // "0 tests = ok" until the first frontend tests land (T-TESTKIT). Without
-    // this, `vitest run` exits 1 on an empty suite and reddens run-tests.sh.
-    passWithNoTests: true,
   },
   resolve: {
     // Mirror tsconfig paths: "@/*" -> "./*"

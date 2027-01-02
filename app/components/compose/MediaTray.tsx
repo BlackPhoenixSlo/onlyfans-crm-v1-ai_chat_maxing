@@ -15,7 +15,7 @@ import { Library } from "lucide-react";
 
 import { useReorder } from "@/hooks/useReorder";
 import { type VaultMedia } from "@/lib/relay";
-import { proxyImage } from "@/lib/mediaUrl";
+import { canBeFreePreview, proxyImage } from "@/lib/mediaUrl";
 import { cn } from "@/lib/utils";
 
 export function MediaTray({
@@ -86,7 +86,7 @@ export function MediaTray({
               m.files?.preview?.url ||
               null;
             const thumb = proxyImage(rawThumb, accountId);
-            const isFreeTile = idx < effectivePreviewCount;
+            const isFreeTile = idx < effectivePreviewCount && canBeFreePreview(m);
             const isDragging = reorder.draggingIndex === idx;
             const isDragOver = reorder.dragOverIndex === idx && !isDragging;
             return (

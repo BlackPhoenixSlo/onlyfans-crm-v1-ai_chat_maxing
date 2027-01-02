@@ -12,8 +12,8 @@
  * right-pane MessageList.
  */
 
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useQueries, useQueryClient } from "@tanstack/react-query";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 
 import { useChatList, listPaintKey } from "@/hooks/useChatList";
 import { fetchAllVaultLists, prefetchVaultMediaDefault, vaultMediaKey } from "@/hooks/useVaultMedia";
@@ -42,8 +42,9 @@ import {
 } from "@/hooks/useChatFolders";
 import { useScope } from "@/contexts/ScopeContext";
 import { cn, decodeHtmlEntities, fmtRelTime, interpretSubStatus } from "@/lib/utils";
+import { boundedSetAdd } from "@/lib/boundedMap";
 import { describeLoadError, relay, type OFChatItem, type OFMessage, type OFMessagesResp, type OFUserMini } from "@/lib/relay";
-import { proxyImage } from "@/lib/mediaUrl";
+import { proxyImageThumb } from "@/lib/mediaUrl";
 import { type FanId, lastMessageFromFan, sameUserId } from "@/lib/fanId";
 
 /** Built-in OF chat filters — most are server-side filters supported
@@ -65,6 +66,11 @@ type ActiveChip =
 // Hard cap on background pagination. Search bypasses (otherwise typo'd
 // queries dead-end after 200 rows). "Load more" click extends by another step.
 const SCROLL_CAP_STEP = 200;
+const CHAT_WINDOW_THRESHOLD = 40;
+const CHAT_WINDOW_SIZE = 32;
+const CHAT_WINDOW_OVERSCAN = 8;
+const CHAT_WINDOW_HYSTERESIS = 6;
+const CHAT_ROW_EST_PX = 68;
 
 if (typeof window !== "undefined" && !(window as unknown as { __chatlistBuildLogged?: boolean }).__chatlistBuildLogged) {
   console.info("[ChatList] build chats-scroll-cap-v6 (rt-row-bubble) loaded");
@@ -92,6 +98,18 @@ export function ChatList({
   const qc = useQueryClient();
   const [active, setActive] = useState<ActiveChip>({ kind: "builtin", key: "all" });
   const [query, setQuery] = useState("");
+  // Debounce server-side search so rapid keystrokes fire 0 network calls per key
+  // while visible input echo + local filtering stay synchronous.
+  const [serverQuery, setServerQuery] = useState("");
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!trimmed) {
+      setServerQuery("");
+      return;
+    }
+    const t = window.setTimeout(() => setServerQuery(trimmed), 300);
+    return () => window.clearTimeout(t);
+  }, [query]);
   const [markingAll, setMarkingAll] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -197,7 +215,7 @@ export function ChatList({
   const q = useChatList({
     filter: serverFilter,
     listId: serverListId,
-    query: query || null,
+    query: serverQuery || null,
   });
 
   // useChatList returns a fresh object literal (with a fresh `loadMore`
@@ -272,11 +290,11 @@ export function ChatList({
   // OF's round-trip. `fromSeed` keeps the two populations separable.
   useEffect(() => {
     if (displayRows.length === 0) return;
-    perfPaintOnce(listPaintKey(scope, serverFilter, serverListId, query || null), "chat.list", {
+    perfPaintOnce(listPaintKey(scope, serverFilter, serverListId, serverQuery || null), "chat.list", {
       count: displayRows.length,
       fromSeed: isFromSeed,
     });
-  }, [displayRows, isFromSeed, scope, serverFilter, serverListId, query]);
+  }, [displayRows, isFromSeed, scope, serverFilter, serverListId, serverQuery]);
 
   // Chip counts — derived from already-cached data, zero new fetches.
   // useChatList re-renders ChatList whenever SSE patches the chats cache
@@ -289,8 +307,8 @@ export function ChatList({
       : accounts.map((a) => a.id).sort().join(",");
   // 25 = useChatList's PAGE_SIZE default; mirror it so the cache key matches.
   const allFilterKey = useMemo(
-    () => ["chats", scope.kind, accountKey, null, null, query || null, 25] as const,
-    [scope.kind, accountKey, query],
+    () => ["chats", scope.kind, accountKey, null, null, serverQuery || null, 25] as const,
+    [scope.kind, accountKey, serverQuery],
   );
   const allChipBase = useMemo<OFChatItem[]>(() => {
     // When the All filter is the active query, the live rows ARE the all set.
@@ -419,36 +437,33 @@ export function ChatList({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [displayRows, sortMode, sortKey, spendForRow, isUnresponded]);
 
-  // Per-fan profile cache observer. `enrichWithUsers` writes each fan's
-  // {name, username, avatar, customNickname} to ["of-user", aid, fid];
-  // here we subscribe to those entries without triggering fetches. The
-  // chats cache only carries the slim ids/lastMessage shape — names come
-  // from this side cache, so refetches / SSE patches on the chats cache
-  // can't make the row revert to "fan {id}". Stable keys per fan.
-  const profileQueries = useQueries({
-    queries: rows.map((r) => ({
-      queryKey: ["of-user", r.__accountId, r.withUser.id] as const,
-      queryFn: (): Promise<OFUserMini> =>
-        Promise.reject(new Error("observe-only")),
-      enabled: false,
-      staleTime: Infinity,
-    })),
-  });
-  const profileVersion = profileQueries.map((q) => q.dataUpdatedAt).join("|");
-  // Row-identity signature: profileQueries[i] is index-aligned with rows[i],
-  // so if rows reorder or swap a slot for a fan with the same dataUpdatedAt
-  // the memo would otherwise miss the change and serve the old map.
-  const rowSig = rows.map((r) => `${r.__accountId ?? ""}:${r.withUser.id}`).join("|");
+  // Single cache subscription for per-fan profiles written by enrichWithUsers,
+  // replacing N per-row useQueries observers (scales O(1) and attaches no
+  // observer options, so useOFUser's refetch on invalidation is never hijacked).
+  const [profileTick, setProfileTick] = useState(0);
+  useEffect(() => {
+    let queued = false;
+    return qc.getQueryCache().subscribe((event) => {
+      if (event.type !== "updated" && event.type !== "added") return;
+      const k = event.query.queryKey;
+      if (!Array.isArray(k) || k[0] !== "of-user") return;
+      if (queued) return;
+      queued = true;
+      queueMicrotask(() => {
+        queued = false;
+        setProfileTick((t) => t + 1);
+      });
+    });
+  }, [qc]);
   const profileMap = useMemo(() => {
     const m = new Map<string, OFUserMini>();
-    profileQueries.forEach((q, i) => {
-      const r = rows[i];
-      if (!r || !q.data) return;
-      m.set(`${r.__accountId ?? ""}:${r.withUser.id}`, q.data as OFUserMini);
-    });
+    for (const r of rows) {
+      const data = qc.getQueryData<OFUserMini>(["of-user", r.__accountId, r.withUser.id]);
+      if (data) m.set(`${r.__accountId ?? ""}:${r.withUser.id}`, data);
+    }
     return m;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [profileVersion, rowSig]);
+  }, [rows, qc, profileTick]);
 
   // Per-success optimistic patch: clear the unread badge on this fan's row
   // across every cached ["chats"] view so the UI only shows "read" for chats
@@ -514,7 +529,7 @@ export function ChatList({
   // folder, scope, or search). A fresh list should get a fresh 200-row budget.
   useEffect(() => {
     setCapRows(SCROLL_CAP_STEP);
-  }, [active, query, scope.kind, scope.kind === "model" ? scope.accountId : null]);
+  }, [active, serverQuery, scope.kind, scope.kind === "model" ? scope.accountId : null]);
 
   // Pre-warm the SW image cache for the top rows so the OF signed-URL
   // refresh round-trip happens once per fan-session rather than each time
@@ -532,9 +547,9 @@ export function ChatList({
       ]);
       const raw = c.withUser.avatar || cached?.avatar || null;
       if (!raw) continue;
-      const url = proxyImage(raw, aid);
+      const url = proxyImageThumb(raw, aid, 36, { fit: "cover" });
       if (!url || preWarmedRef.current.has(url)) continue;
-      preWarmedRef.current.add(url);
+      boundedSetAdd(preWarmedRef.current, url, 300);
       const img = new Image();
       img.src = url;
     }
@@ -544,7 +559,7 @@ export function ChatList({
   // budget is measured against the RAW scanned set (allRows), not the
   // filter view — owe-reply only displays a handful of matches but each
   // page still costs a roundtrip, so the cap has to bite either way.
-  const capped = !query && allRows.length >= capRows;
+  const capped = !serverQuery && allRows.length >= capRows;
 
   // Owe-reply: keep loading more pages until we either fill the target
   // (5–8 filtered rows on screen) or scan-cap hits (100 raw rows). OF
@@ -594,7 +609,7 @@ export function ChatList({
   // fresh list doesn't inherit the prior scroll permission.
   useEffect(() => {
     setUserScrolled(false);
-  }, [active, query, scope.kind, scope.kind === "model" ? scope.accountId : null]);
+  }, [active, serverQuery, scope.kind, scope.kind === "model" ? scope.accountId : null]);
 
   useEffect(() => {
     const el = sentinelRef.current;
@@ -609,7 +624,7 @@ export function ChatList({
         // — typing a name implies "keep scanning for matches." Default
         // mode requires an explicit scroll signal before chaining pages.
         if (oweReplyExhausted) return;
-        if (!oweReplyActive && !query && !userScrolled) return;
+        if (!oweReplyActive && !serverQuery && !userScrolled) return;
         loadMore();
       },
       // rootMargin: 0 means "only fire when the sentinel is actually in
@@ -619,13 +634,13 @@ export function ChatList({
     );
     io.observe(el);
     return () => io.disconnect();
-  }, [loadMore, capped, oweReplyExhausted, oweReplyActive, userScrolled, query]);
+  }, [loadMore, capped, oweReplyExhausted, oweReplyActive, userScrolled, serverQuery]);
 
   // Reset the auto-fill burst counter when the query context changes so a
   // fresh list (new scope, filter, folder, or search) gets a fresh budget.
   useEffect(() => {
     autofillBurstRef.current = 0;
-  }, [accountKey, serverFilter, serverListId, query]);
+  }, [accountKey, serverFilter, serverListId, serverQuery]);
 
   // Auto-fill until the panel overflows. Pairs with the userScrolled gate
   // on the IO observer: once content is taller than the viewport, scroll
@@ -656,15 +671,161 @@ export function ChatList({
   }, [rows.length, q.hasMore, q.isFetchingMore, q.isSuccess, isFromSeed, capped, oweReplyExhausted, loadMore]);
 
   const scopeAccountId = scope.kind === "model" ? scope.accountId : "";
-  const rowEntries = useMemo(
+  // Recompute relative time / expiry labels at most once per minute so rapid
+  // search keystrokes keep row models referentially stable while clock advances
+  // still refresh "5m ago" / midnight labels on re-render.
+  const minuteBucket = Math.floor(Date.now() / 60_000);
+  const rowModels = useMemo(
     () =>
-      sortedDisplayRows.map((chat) => {
-        const accountId = chat.__accountId ?? scopeAccountId;
-        return { rowKey: `${accountId}:${chat.withUser.id}`, accountId, chat };
+      sortedDisplayRows.map((c) => {
+        const accountId = c.__accountId ?? scopeAccountId;
+        const rowKey = `${accountId}:${c.withUser.id}`;
+        const acc = accountById.get(accountId);
+        const profile = profileMap.get(rowKey);
+        const fanName = decodeHtmlEntities(
+          profile?.displayName ||
+          c.withUser.displayName ||
+          profile?.customNickname ||
+          c.withUser.customNickname ||
+          profile?.name ||
+          c.withUser.name ||
+          profile?.username ||
+          c.withUser.username ||
+          `fan ${c.withUser.id}`,
+        );
+        const avatarUrl = proxyImageThumb(c.withUser.avatar || profile?.avatar || null, accountId, 36, { fit: "cover" });
+        const spend = spendMap.get(rowKey);
+        const lastPurchase = lastPurchaseMap.get(rowKey) ?? null;
+        const recentSpend = recentSpendMap.get(rowKey) ?? 0;
+        const displaySpendCents = Math.max(spend?.spend_cents ?? 0, recentSpend);
+        const lastMsgTimeLabel = fmtTime(c.lastMessage?.createdAt);
+        const lastPurchaseLabel = lastPurchase ? fmtRelTime(lastPurchase) : null;
+        const subStatus = spend?.subscription_status ?? null;
+        const subExpiredAt = spend?.expired_at ?? null;
+        const status = subStatus || subExpiredAt ? interpretSubStatus(subStatus, subExpiredAt) : null;
+        const subToneClass =
+          status?.tone === "err" ? "text-err"
+          : status?.tone === "warn" ? "text-warn"
+          : "text-fg-dim";
+        const subLabel = status && status.short !== "—"
+          ? (status.short === "Active" && subExpiredAt
+              ? `renews ${fmtRelTime(subExpiredAt)}`
+              : status.short === "Won't renew" && subExpiredAt
+                ? `ends ${fmtRelTime(subExpiredAt)}`
+                : status.short)
+          : null;
+        const searchHaystack = `${fanName} ${profile?.username ?? c.withUser.username ?? ""} ${c.withUser.id}`.toLowerCase();
+        return {
+          rowKey,
+          accountId,
+          chat: c,
+          accountColor: acc?.color,
+          accountNickname: acc?.nickname,
+          fanName,
+          avatarUrl,
+          displaySpendCents,
+          lastMsgTimeLabel,
+          lastPurchase,
+          lastPurchaseLabel,
+          hasSubStatus: Boolean(subStatus),
+          subLabel,
+          subToneClass,
+          subExpiredAt,
+          searchHaystack,
+        };
       }),
-    [sortedDisplayRows, scopeAccountId],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [sortedDisplayRows, scopeAccountId, accountById, profileMap, spendMap, lastPurchaseMap, recentSpendMap, minuteBucket],
   );
-  const rowByKey = useMemo(() => new Map(rowEntries.map((e) => [e.rowKey, e])), [rowEntries]);
+  const trimmedQuery = query.trim();
+  const isSearchPending =
+    !!trimmedQuery &&
+    (trimmedQuery.toLowerCase() !== serverQuery.toLowerCase() || q.isPlaceholderData || q.isFetching);
+  const visibleRowModels = useMemo(() => {
+    const trimmed = trimmedQuery.toLowerCase();
+    if (!trimmed || (trimmed === serverQuery.toLowerCase() && !q.isPlaceholderData)) {
+      return rowModels;
+    }
+    return rowModels.filter((r) => r.searchHaystack.includes(trimmed));
+  }, [rowModels, trimmedQuery, serverQuery, q.isPlaceholderData]);
+  const listScrollRef = useRef<HTMLDivElement | null>(null);
+  const [chatWin, setChatWin] = useState<[number, number]>([0, CHAT_WINDOW_SIZE]);
+  const chatWinRef = useRef(chatWin);
+  chatWinRef.current = chatWin;
+  const visibleLenRef = useRef(visibleRowModels.length);
+  visibleLenRef.current = visibleRowModels.length;
+
+  const syncChatWindow = useCallback((force = false) => {
+    const el = listScrollRef.current;
+    const len = visibleLenRef.current;
+    const scrollTop = el ? el.scrollTop : 0;
+    const idx = len > 0 ? Math.max(0, Math.min(len - 1, Math.floor(scrollTop / CHAT_ROW_EST_PX))) : 0;
+    const nextStart = len > CHAT_WINDOW_THRESHOLD
+      ? Math.max(0, Math.min(idx - CHAT_WINDOW_OVERSCAN, len - CHAT_WINDOW_SIZE))
+      : 0;
+    const nextEnd = len > CHAT_WINDOW_THRESHOLD
+      ? Math.min(len, CHAT_WINDOW_OVERSCAN + Math.max(
+          nextStart + CHAT_WINDOW_SIZE,
+          Math.ceil((scrollTop + (el?.clientHeight ?? 0)) / CHAT_ROW_EST_PX),
+        ))
+      : Math.max(len, CHAT_WINDOW_SIZE);
+    const [curStart, curEnd] = chatWinRef.current;
+    if (
+      force ||
+      Math.abs(nextStart - curStart) >= CHAT_WINDOW_HYSTERESIS ||
+      Math.abs(nextEnd - curEnd) >= CHAT_WINDOW_HYSTERESIS ||
+      (nextStart === 0 && curStart !== 0) ||
+      (nextEnd === len && curEnd !== len)
+    ) {
+      if (nextStart !== curStart || nextEnd !== curEnd) {
+        setChatWin([nextStart, nextEnd]);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    const el = listScrollRef.current;
+    if (!el) return;
+    let rafId: number | null = null;
+    let scheduled = false;
+    const onScroll = () => {
+      if (scheduled) return;
+      scheduled = true;
+      rafId = requestAnimationFrame(() => {
+        scheduled = false;
+        rafId = null;
+        syncChatWindow(false);
+      });
+    };
+    el.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("resize", onScroll);
+    return () => {
+      scheduled = false;
+      if (rafId != null) cancelAnimationFrame(rafId);
+      el.removeEventListener("scroll", onScroll);
+      window.removeEventListener("resize", onScroll);
+    };
+  }, [syncChatWindow]);
+
+  useLayoutEffect(() => {
+    syncChatWindow(true);
+  }, [visibleRowModels.length, query, serverQuery, serverFilter, serverListId, active, scopeAccountId, syncChatWindow]);
+
+  const isChatWindowed = visibleRowModels.length > CHAT_WINDOW_THRESHOLD;
+  const [chatWinStart, chatWinEnd] = isChatWindowed
+    ? [
+        Math.max(0, Math.min(chatWin[0], Math.max(0, visibleRowModels.length - CHAT_WINDOW_SIZE))),
+        Math.min(visibleRowModels.length, Math.max(chatWin[1], CHAT_WINDOW_SIZE)),
+      ]
+    : [0, visibleRowModels.length];
+  const renderedRowModels = isChatWindowed
+    ? visibleRowModels.slice(chatWinStart, chatWinEnd)
+    : visibleRowModels;
+  const chatTopSpacerPx = isChatWindowed ? chatWinStart * CHAT_ROW_EST_PX : 0;
+  const chatBottomSpacerPx = isChatWindowed
+    ? Math.max(0, visibleRowModels.length - chatWinEnd) * CHAT_ROW_EST_PX
+    : 0;
+  const rowByKey = useMemo(() => new Map(rowModels.map((e) => [e.rowKey, e])), [rowModels]);
 
   const resolveDelegatedRow = useCallback(
     (target: EventTarget | null) => {
@@ -953,12 +1114,14 @@ export function ChatList({
       )}
 
       <div
+        ref={listScrollRef}
         onClick={handleListClick}
         onPointerDown={handleListPointerDown}
         onPointerOver={handleListDwell}
         onFocus={handleListDwell}
         onBlur={clearHoverPrefetch}
         onPointerLeave={clearHoverPrefetch}
+        style={{ contain: "strict" }}
         className={cn(
           "flex-1 min-h-0 overflow-y-auto transition-opacity",
           q.isFetching && q.isPlaceholderData && "opacity-60",
@@ -969,7 +1132,7 @@ export function ChatList({
             {describeLoadError(q.error as Error)}
           </div>
         )}
-        {!q.isError && rows.length === 0 && q.isFetched && (
+        {!q.isError && rows.length === 0 && q.isFetched && !isSearchPending && (
           <div className="p-6 flex flex-col items-center gap-3 text-xs text-fg-dim">
             <span>No chats.</span>
             <button
@@ -1001,73 +1164,40 @@ export function ChatList({
             </div>
           ))
         )}
-        {rowEntries.map(({ rowKey, accountId, chat: c }) => {
-          const acc = accountById.get(accountId);
+        {!q.isError && visibleRowModels.length === 0 && isSearchPending && (
+          <div className="p-6 text-center text-xs text-fg-dim">Searching…</div>
+        )}
+        {chatTopSpacerPx > 0 && <div style={{ height: chatTopSpacerPx, overflowAnchor: "none" }} aria-hidden />}
+        {renderedRowModels.map((r) => {
           const isSelected =
-            selected?.accountId === accountId && selected?.fanId === c.withUser.id;
-          // Name priority: side profile cache (displayName → customNickname →
-          // name → username) before chat row so slim /chats refetches never
-          // revert to "fan {id}".
-          const profile = profileMap.get(rowKey);
-          const fanName = decodeHtmlEntities(
-            profile?.displayName ||
-            c.withUser.displayName ||
-            profile?.customNickname ||
-            c.withUser.customNickname ||
-            profile?.name ||
-            c.withUser.name ||
-            profile?.username ||
-            c.withUser.username ||
-            `fan ${c.withUser.id}`,
-          );
-          const avatarUrl = proxyImage(c.withUser.avatar || profile?.avatar || null, accountId);
-          const spend = spendMap.get(rowKey);
-          const lastPurchase = lastPurchaseMap.get(rowKey) ?? null;
-          const recentSpend = recentSpendMap.get(rowKey) ?? 0;
-          // Fall back to windowed transaction sum so OF cache lag doesn't show
-          // a phantom $0 next to a populated last-buy timestamp.
-          const displaySpendCents = Math.max(spend?.spend_cents ?? 0, recentSpend);
-          const lastMsgTimeLabel = fmtTime(c.lastMessage?.createdAt);
-          const lastPurchaseLabel = lastPurchase ? fmtRelTime(lastPurchase) : null;
-          const subStatus = spend?.subscription_status ?? null;
-          const subExpiredAt = spend?.expired_at ?? null;
-          const status = subStatus || subExpiredAt ? interpretSubStatus(subStatus, subExpiredAt) : null;
-          const subToneClass =
-            status?.tone === "err" ? "text-err"
-            : status?.tone === "warn" ? "text-warn"
-            : "text-fg-dim";
-          const subLabel = status && status.short !== "—"
-            ? (status.short === "Active" && subExpiredAt
-                ? `renews ${fmtRelTime(subExpiredAt)}`
-                : status.short === "Won't renew" && subExpiredAt
-                  ? `ends ${fmtRelTime(subExpiredAt)}`
-                  : status.short)
-            : null;
+            selected?.accountId === r.accountId && selected?.fanId === r.chat.withUser.id;
           return (
             <ChatListRow
-              key={rowKey}
-              rowKey={rowKey}
-              chat={c}
-              accountId={accountId}
+              key={r.rowKey}
+              rowKey={r.rowKey}
+              chat={r.chat}
+              accountId={r.accountId}
               showAccountBadge={scope.kind === "all"}
-              accountColor={acc?.color}
-              accountNickname={acc?.nickname}
+              accountColor={r.accountColor}
+              accountNickname={r.accountNickname}
               isSelected={isSelected}
-              fanName={fanName}
-              avatarUrl={avatarUrl}
-              displaySpendCents={displaySpendCents}
-              lastMsgTimeLabel={lastMsgTimeLabel}
-              lastPurchase={lastPurchase}
-              lastPurchaseLabel={lastPurchaseLabel}
-              hasSubStatus={Boolean(subStatus)}
-              subLabel={subLabel}
-              subToneClass={subToneClass}
-              subExpiredAt={subExpiredAt}
+              fanName={r.fanName}
+              avatarUrl={r.avatarUrl}
+              displaySpendCents={r.displaySpendCents}
+              lastMsgTimeLabel={r.lastMsgTimeLabel}
+              lastPurchase={r.lastPurchase}
+              lastPurchaseLabel={r.lastPurchaseLabel}
+              hasSubStatus={r.hasSubStatus}
+              subLabel={r.subLabel}
+              subToneClass={r.subToneClass}
+              subExpiredAt={r.subExpiredAt}
             />
           );
         })}
+        {chatBottomSpacerPx > 0 && <div style={{ height: chatBottomSpacerPx, overflowAnchor: "none" }} aria-hidden />}
         <div
           ref={sentinelRef}
+          style={{ overflowAnchor: "none" }}
           className="h-10 flex items-center justify-center text-[11px] text-fg-dim px-2 text-center"
         >
           {oweReplyActive
@@ -1335,6 +1465,7 @@ const ChatListRow = memo(function ChatListRow({
     <button
       type="button"
       data-chat-row={rowKey}
+      style={{ contentVisibility: "auto", containIntrinsicSize: "0 68px" }}
       className={cn(
         "w-full text-left px-3 py-2.5 border-b border-border/40",
         "flex items-start gap-2.5 hover:bg-bg-elev-1 transition-colors",

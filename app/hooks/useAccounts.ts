@@ -85,6 +85,7 @@ export function useAccounts() {
       id: r.account_id,
       nickname: r.nickname,
       color: r.color,
+      platform: r.platform ?? "onlyfans",
       has_session: true,
       // Carry the pause through: has_session=true above is an assumption, so
       // without these two the chatter picker would render a model whose

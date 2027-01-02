@@ -14,9 +14,9 @@ fresh:
     EXISTING mass-broadcast path (`send_mass_message.run`), which already applies
     the MASSdmEXCLUDE opt-out list + the per-fan contact guard; the reminder's own
     `per_fan_cooldown_hours` rides in as `exclude_replied_hours` (the fatigue guard,
-    #11). `vault_daily_usage` is recorded ONLY after the send SUCCEEDS
-    (select-then-record — mirrors `tip_reward.pick_hot_teaser` / `record_hot_teaser`),
-    so a rejected/failed/stale proposal never burns a media out of the pool.
+    #11). `applied` + `vault_daily_usage` are claimed atomically BEFORE the wire so
+    a post-send DB error can never double-broadcast on the next tick, and reverted
+    only when the send skips or fails before OF accepts.
 
   • PPV solo assemble/export (feat 7/9) — an APPROVED `kind="ppv"` draft is exported
     to the PPV Library as a **DISABLED draft** (`enabled=false`, `feed_enabled=false`,
@@ -50,15 +50,17 @@ rotation without touching OnlyFans.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import random
 from datetime import date, datetime, timedelta
 from typing import Any, Awaitable, Callable
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
+import automation_executor as ax
 from automation_registry import register
 from automations._vault_pool import denied_ids
 from db.engine import get_session
@@ -332,10 +334,11 @@ async def consume_reminders(
     today: date | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Apply every APPROVED reminder card: re-check staleness, send via the
-    mass-broadcast path, then record `vault_daily_usage` + flip `applied` ONLY on a
-    successful send (select-then-record). A stale item is refused (left approved,
-    never sent). Returns counts + the ids acted on."""
+    """Apply every APPROVED reminder card: re-check staleness, claim `applied` +
+    `vault_daily_usage` atomically before sending via the mass-broadcast path,
+    and revert only if the send skips or provably never reached OF. A send with an
+    unknown outcome keeps its claim and counts as `uncertain`. A stale item
+    is refused (left approved, never sent). Returns counts + the ids acted on."""
     sender = sender or _default_sender
     now = now or datetime.utcnow()
     today = today or now.date()
@@ -348,6 +351,7 @@ async def consume_reminders(
     sent: list[int] = []
     stale: list[int] = []
     skipped: list[int] = []
+    uncertain: list[int] = []
 
     async with get_session() as s:
         rows = list((await s.execute(
@@ -372,6 +376,62 @@ async def consume_reminders(
             skipped.append(int(row.id))
             continue
 
+        # Claim BEFORE the wire: commit status='applied' + usage atomically
+        # first so no post-wire DB error (or next tick) can broadcast twice.
+        # Revert back to 'approved' (and remove inserted usage) only if the
+        # send was skipped or failed before OF accepted.
+        async with get_session() as s:
+            item = await s.get(VaultAiReviewItem, int(row.id))
+            if item is None or item.status != "approved":
+                continue
+            existing_usage = set((await s.execute(
+                select(VaultDailyUsage.media_id).where(
+                    VaultDailyUsage.account_id == str(account_id),
+                    VaultDailyUsage.sent_on == today,
+                    VaultDailyUsage.media_id.in_(media_ids),
+                )
+            )).scalars().all())
+            inserted_media_ids = list(dict.fromkeys(
+                mid for mid in media_ids if mid not in existing_usage
+            ))
+            for mid in inserted_media_ids:
+                await s.execute(
+                    sqlite_insert(VaultDailyUsage)
+                    .values(account_id=str(account_id), media_id=int(mid),
+                            sent_on=today, created_at=now)
+                    .on_conflict_do_nothing(
+                        index_elements=["account_id", "media_id", "sent_on"])
+                )
+            item.status = "applied"
+            item.resolved_at = now
+            await s.commit()
+
+        async def _revert_claim() -> None:
+            async def _do_revert() -> None:
+                async with get_session() as s:
+                    item = await s.get(VaultAiReviewItem, int(row.id))
+                    if item is not None and item.status == "applied":
+                        item.status = "approved"
+                        item.resolved_at = None
+                    if inserted_media_ids:
+                        await s.execute(
+                            delete(VaultDailyUsage).where(
+                                VaultDailyUsage.account_id == str(account_id),
+                                VaultDailyUsage.sent_on == today,
+                                VaultDailyUsage.media_id.in_(inserted_media_ids),
+                            )
+                        )
+                    await s.commit()
+
+            await ax.retry_post_wire(
+                _do_revert,
+                label=(
+                    f"vault_daily_reminder: revert claim item={row.id} "
+                    f"account={account_id} media_ids={inserted_media_ids}"
+                ),
+                logger=log,
+            )
+
         # The EXISTING mass-broadcast path: broadcast to all fans, minus the
         # MASSdmEXCLUDE opt-out list (send_mass_message applies it for an unpriced
         # send) minus the per-fan contact guard. The reminder's own fatigue
@@ -385,39 +445,41 @@ async def consume_reminders(
             "automation_kind": "vault_daily_reminder",
             "exclude_replied_hours": cooldown_h,
         }
-        try:
-            result = await sender(account_id, send_payload, run_id=run_id)
-        except Exception:  # noqa: BLE001 — a failed send must NOT burn the pool
-            log.warning("vault_daily_reminder: send failed item=%s account=%s",
-                        row.id, account_id, exc_info=True)
-            skipped.append(int(row.id))
-            continue
+        with ax.own_dispatch_flag() as dispatched:
+            try:
+                result = await sender(account_id, send_payload, run_id=run_id)
+            except asyncio.CancelledError as e:
+                if isinstance(e, ax._PreDispatchAbort) or (dispatched and not dispatched[0]):
+                    await asyncio.shield(_revert_claim())
+                    raise
+                log.warning(
+                    "vault_daily_reminder: cancelled during send item=%s account=%s — "
+                    "send state unknown, card left applied",
+                    row.id, account_id,
+                )
+                raise
+            except Exception as e:  # noqa: BLE001 — a failed send must NOT burn the pool
+                if ax.is_uncertain_send(e):
+                    log.warning("vault_daily_reminder: send outcome unknown item=%s account=%s — "
+                                "card left applied", row.id, account_id, exc_info=True)
+                    uncertain.append(int(row.id))
+                    continue
+                log.warning("vault_daily_reminder: send failed item=%s account=%s",
+                            row.id, account_id, exc_info=True)
+                await _revert_claim()
+                skipped.append(int(row.id))
+                continue
 
         if not _send_succeeded(result):
             log.info("vault_daily_reminder: send no-op item=%s result=%s",
                      row.id, result)
+            await _revert_claim()
             skipped.append(int(row.id))
             continue
 
-        # SUCCESS → NOW record usage (one row/media/day, idempotent) + flip applied,
-        # in one transaction. Never before the send confirms (record-after-success).
-        async with get_session() as s:
-            for mid in media_ids:
-                await s.execute(
-                    sqlite_insert(VaultDailyUsage)
-                    .values(account_id=str(account_id), media_id=int(mid),
-                            sent_on=today, created_at=now)
-                    .on_conflict_do_nothing(
-                        index_elements=["account_id", "media_id", "sent_on"])
-                )
-            item = await s.get(VaultAiReviewItem, int(row.id))
-            if item is not None:
-                item.status = "applied"
-                item.resolved_at = now
-            await s.commit()
         sent.append(int(row.id))
 
-    return {"sent": sent, "stale": stale, "skipped": skipped}
+    return {"sent": sent, "stale": stale, "skipped": skipped, "uncertain": uncertain}
 
 
 # ── PPV export: disabled draft into the PPV Library (feat 7/9) ─────────
@@ -619,7 +681,11 @@ async def run(account_id: str, payload: dict, *, run_id: int) -> dict:
         return {"status": "skipped", "reason": "daily_reminder_off"}
     consumed = await consume_reminders(account_id, cfg, run_id=run_id)
     produced = await produce_reminder_card(account_id, cfg)
-    return {"consumed": consumed, "produced_card_id": produced}
+    out = {"consumed": consumed, "produced_card_id": produced}
+    if consumed["uncertain"]:
+        out["status"] = "partial" if consumed["sent"] else "error"
+        out["reason"] = "send_uncertain"
+    return out
 
 
 @register("vault_ai_consume")

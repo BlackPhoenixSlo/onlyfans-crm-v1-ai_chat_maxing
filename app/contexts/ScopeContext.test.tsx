@@ -12,6 +12,8 @@ const who = vi.hoisted(() => ({
 }));
 vi.mock("@/contexts/UserContext", () => ({ useUser: () => ({ user: who.user }) }));
 vi.mock("@/contexts/ChatterContext", () => ({ useChatter: () => ({ chatter: who.chatter }) }));
+const route = vi.hoisted(() => ({ pathname: "/" }));
+vi.mock("next/navigation", () => ({ usePathname: () => route.pathname }));
 
 import { ScopeProvider } from "@/contexts/ScopeContext";
 
@@ -83,5 +85,27 @@ it("a different principal never inherits the previous one's model scope", () => 
   expect(open()).toEqual([expect.stringContaining("scope=all")]);
   const urls = FakeEventSource.all.map((e) => decodeURIComponent(e.url));
   expect(urls.filter((u) => u.includes("model:A1"))).toHaveLength(1);
+  window.localStorage.clear();
+});
+
+it("a popout or /group for a model outside the persisted model scope streams all, without persisting it", () => {
+  who.user = { user_id: "u1" };
+  who.chatter = null;
+  FakeEventSource.all = [];
+  window.localStorage.setItem("chatterly:scope:user:u1", "model:B1");
+  const view = render(<ScopeProvider><i /></ScopeProvider>);
+  const openAt = (pathname: string) => {
+    route.pathname = pathname;
+    view.rerender(<ScopeProvider><i /></ScopeProvider>);
+    act(() => { vi.advanceTimersByTime(100); });
+    return FakeEventSource.all.filter((e) => !e.closed).map((e) => decodeURIComponent(e.url));
+  };
+
+  expect(openAt("/chat/A1/123")).toEqual([expect.stringContaining("scope=all")]);
+  expect(openAt("/chat/B1/123")).toEqual([expect.stringContaining("scope=model:B1")]);
+  expect(openAt("/group")).toEqual([expect.stringContaining("scope=all")]);
+  expect(openAt("/inbox")).toEqual([expect.stringContaining("scope=model:B1")]);
+  expect(window.localStorage.getItem("chatterly:scope:user:u1")).toBe("model:B1");
+  route.pathname = "/";
   window.localStorage.clear();
 });

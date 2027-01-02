@@ -21,6 +21,7 @@ import { Images, Play, Trash2 } from "lucide-react";
 
 import { Button, Card, Input } from "@/components/ui/primitives";
 import { EditRuleJsonButton } from "@/components/automations/EditRuleJsonModal";
+import { RulesGateNote } from "@/components/automations/RulesGateNote";
 import { VaultPicker } from "@/components/chat/VaultPicker";
 import { useActiveAccounts } from "@/hooks/useAccounts";
 import { useVaultLists } from "@/hooks/useVaultMedia";
@@ -33,6 +34,7 @@ import {
   type AutomationRule,
 } from "@/hooks/useAutomations";
 import { boolKnob } from "@/lib/boolKnob";
+import { fanIdFromParam, isValidFanId, type FanId } from "@/lib/fanId";
 import { cn } from "@/lib/utils";
 
 type Mode = "clock" | "interval";
@@ -42,8 +44,8 @@ const SELECT_CLS =
   "w-full bg-bg border border-border rounded-lg px-3 py-2 text-base md:text-sm focus:outline-none focus:border-accent";
 
 interface FormState {
-  folderId: number | null;
-  mediaIds: number[];       // explicit image pool — combines with the folder
+  folderId: FanId | null;
+  mediaIds: FanId[];       // explicit image pool — combines with the folder
   mode: Mode;
   times: string[];          // ["09:00", …] for clock mode
   everyHours: number;       // interval mode
@@ -77,9 +79,9 @@ function ruleToForm(rule: AutomationRule): FormState {
   const p = rule.payload ?? {};
   const clock = Array.isArray(t.daily_at) && t.daily_at.length > 0;
   return {
-    folderId: typeof p.folder_id === "number" ? p.folder_id : null,
+    folderId: isValidFanId(p.folder_id) ? p.folder_id : null,
     mediaIds: Array.isArray(p.media_files)
-      ? (p.media_files as unknown[]).filter((x): x is number => typeof x === "number")
+      ? (p.media_files as unknown[]).filter(isValidFanId)
       : [],
     mode: clock ? "clock" : "interval",
     times: clock ? (t.daily_at as string[]) : ["09:00"],
@@ -104,11 +106,49 @@ export default function AutoStoriesTab() {
     if (!accountId && accounts.length > 0) setAccountId(accounts[0].id);
   }, [accounts, accountId]);
 
+  return (
+    <div className="space-y-5 max-w-2xl">
+      <header className="flex items-start gap-2">
+        <Images className="size-5 text-accent" />
+        <div>
+          <h2 className="text-lg font-semibold">Auto stories</h2>
+          <p className="text-sm text-fg-dim">
+            Post random photos from a vault folder as stories on a schedule, each
+            auto-deleting after a set number of hours.
+          </p>
+        </div>
+        <div className="ml-auto shrink-0">
+          <EditRuleJsonButton accountId={accountId} kind="auto_stories" />
+        </div>
+      </header>
+
+      {/* Account selector (only when more than one) */}
+      {accounts.length > 1 && (
+        <Field label="Account">
+          <select
+            className={SELECT_CLS}
+            value={accountId ?? ""}
+            onChange={(e) => setAccountId(e.target.value)}
+          >
+            {accounts.map((a) => (
+              <option key={a.id} value={a.id}>{a.nickname || a.id}</option>
+            ))}
+          </select>
+        </Field>
+      )}
+
+      <AutoStoriesBody key={accountId ?? "none"} accountId={accountId} />
+    </div>
+  );
+}
+
+function AutoStoriesBody({ accountId }: { accountId: string | null }) {
   const rulesQ = useAutomationRules(accountId);
   const rule = useMemo(
     () => (rulesQ.data ?? []).find((r) => r.kind === "auto_stories") ?? null,
     [rulesQ.data],
   );
+  const canSave = !!accountId && rulesQ.data !== undefined;
 
   const foldersQ = useVaultLists(accountId);
   // Only folders that actually hold photos are postable as stories.
@@ -121,7 +161,7 @@ export default function AutoStoriesTab() {
   const set = <K extends keyof FormState>(k: K, v: FormState[K]) =>
     setForm((f) => ({ ...f, [k]: v }));
 
-  // Load the existing rule into the form whenever it (re)loads.
+  // Load the existing rule into the form whenever the rule changes.
   useEffect(() => {
     if (rule) setForm(ruleToForm(rule));
     else setForm(DEFAULT_FORM);
@@ -178,7 +218,7 @@ export default function AutoStoriesTab() {
 
   async function save() {
     setErr(null);
-    if (!accountId) return;
+    if (!accountId || !canSave) return;
     if (!form.folderId && form.mediaIds.length === 0) {
       setErr("Pick a vault folder or an image pool first."); return;
     }
@@ -206,37 +246,9 @@ export default function AutoStoriesTab() {
   const last = rule?.last_run;
 
   return (
-    <div className="space-y-5 max-w-2xl">
-      <header className="flex items-start gap-2">
-        <Images className="size-5 text-accent" />
-        <div>
-          <h2 className="text-lg font-semibold">Auto stories</h2>
-          <p className="text-sm text-fg-dim">
-            Post random photos from a vault folder as stories on a schedule, each
-            auto-deleting after a set number of hours.
-          </p>
-        </div>
-        <div className="ml-auto shrink-0">
-          <EditRuleJsonButton accountId={accountId} kind="auto_stories" />
-        </div>
-      </header>
-
-      {/* Account selector (only when more than one) */}
-      {accounts.length > 1 && (
-        <Field label="Account">
-          <select
-            className={SELECT_CLS}
-            value={accountId ?? ""}
-            onChange={(e) => setAccountId(e.target.value)}
-          >
-            {accounts.map((a) => (
-              <option key={a.id} value={a.id}>{a.nickname || a.id}</option>
-            ))}
-          </select>
-        </Field>
-      )}
-
-      <Card className="p-4 space-y-4">
+    <>
+      <Card className="p-4">
+        <fieldset disabled={busy} className="space-y-4 min-w-0">
         {/* Folder */}
         <Field label="Vault folder">
           {foldersQ.isLoading ? (
@@ -249,7 +261,7 @@ export default function AutoStoriesTab() {
             <select
               className={SELECT_CLS}
               value={form.folderId ?? ""}
-              onChange={(e) => set("folderId", e.target.value ? Number(e.target.value) : null)}
+              onChange={(e) => set("folderId", fanIdFromParam(e.target.value))}
             >
               <option value="">— pick a folder —</option>
               {folders.map((f) => (
@@ -385,9 +397,10 @@ export default function AutoStoriesTab() {
         </label>
 
         {err && <div className="text-sm text-err">{err}</div>}
+        <RulesGateNote rulesQ={rulesQ} />
 
         <div className="flex items-center gap-2 pt-1 flex-wrap md:flex-nowrap">
-          <Button onClick={save} disabled={busy || !accountId}>
+          <Button onClick={save} disabled={busy || !canSave}>
             {rule ? "Save changes" : "Create automation"}
           </Button>
           {rule && (
@@ -432,6 +445,7 @@ export default function AutoStoriesTab() {
             )}
           </div>
         )}
+        </fieldset>
       </Card>
 
       <VaultPicker
@@ -445,7 +459,7 @@ export default function AutoStoriesTab() {
           setPickerOpen(false);
         }}
       />
-    </div>
+    </>
   );
 }
 

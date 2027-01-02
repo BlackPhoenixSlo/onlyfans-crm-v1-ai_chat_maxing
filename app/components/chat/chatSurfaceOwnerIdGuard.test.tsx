@@ -148,14 +148,14 @@ describe("ChatSurface & GroupPane /users/me guard", () => {
     });
     render(<ChatSurface accountId="777001" fanId={100001} chat={CHAT} />, { wrapper: Wrap });
     await waitFor(() =>
-      expect(relayGet).toHaveBeenCalledWith("/api/of/v2/users/me", { accountId: "777001" }),
+      expect(relayGet).toHaveBeenCalledWith("/api/of/v2/users/me", { accountId: "777001", priority: "background" }),
     );
 
     // Non-numeric alias also falls back to /users/me
     cleanup();
     render(<ChatSurface accountId="fansly_abc" fanId={100001} chat={CHAT} />, { wrapper: Wrap });
     await waitFor(() =>
-      expect(relayGet).toHaveBeenCalledWith("/api/of/v2/users/me", { accountId: "fansly_abc" }),
+      expect(relayGet).toHaveBeenCalledWith("/api/of/v2/users/me", { accountId: "fansly_abc", priority: "background" }),
     );
   });
 

@@ -16,33 +16,23 @@
  * paid PPV lives in a later funnel step).
  */
 
-import { useEffect, useMemo, useState } from "react";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useState } from "react";
+import { useMutation } from "@tanstack/react-query";
 import { Megaphone, X } from "lucide-react";
 
+import {
+  MASS_EXCLUDE_LIST_NAME,
+  pickableLists,
+  StandingExcludeNote,
+  SYSTEM_AUDIENCES,
+  useStandingExclude,
+} from "@/components/audience/fanLists";
 import { Button, Card, Input } from "@/components/ui/primitives";
 import { relay } from "@/lib/relay";
 import { useEmployee } from "@/contexts/EmployeeContext";
 import { useActiveAccounts } from "@/hooks/useAccounts";
 import type { FunnelSummary } from "@/hooks/useFunnels";
 
-interface FanList {
-  id: string | number;
-  name: string;
-  type?: string;
-}
-type ListsResp = { list?: FanList[] } | FanList[];
-
-// OF virtual audiences (not returned by /lists) — same two we expose elsewhere.
-const SYSTEM_AUDIENCES: Array<{ id: string; label: string }> = [
-  { id: "fans", label: "All fans" },
-  { id: "following", label: "Following" },
-];
-
-// The standing "never mass PPV" exclude list, kept per account with this exact
-// name. Auto-selected in the Exclude set on open so every funnel start skips it
-// by default; the operator can untick it for a one-off. Matched case-insensitively.
-export const MASS_EXCLUDE_LIST_NAME = "MASSPPVEXCLUDE";
 // Default auto-unsend window for a funnel opener (hours). Pre-fills the field.
 const DEFAULT_UNSEND_HOURS = "4";
 
@@ -67,34 +57,10 @@ export function FunnelLaunchPanel({
   // enrolling NEW repliers off this mass (the walker keeps going until a buy).
   // Pre-filled with the default; blank → no per-send auto-unsend.
   const [unsendHours, setUnsendHours] = useState(DEFAULT_UNSEND_HOURS);
-  const [excludesSeeded, setExcludesSeeded] = useState(false);
   const [done, setDone] = useState<string | null>(null);
 
-  const listsQ = useQuery<FanList[]>({
-    queryKey: ["fan-lists", accountId ?? ""],
-    enabled: !!accountId,
-    staleTime: 5 * 60_000,
-    queryFn: async () => {
-      const r = await relay.get<ListsResp>("/api/of/v2/lists?limit=50", { accountId: accountId! });
-      return Array.isArray(r) ? r : (r?.list ?? []);
-    },
-  });
-  const customLists = useMemo(
-    () => (listsQ.data ?? []).filter((l) => l.type !== "build-in" && l.type !== "built-in"),
-    [listsQ.data],
-  );
-
-  // Default the standing MASSPPVEXCLUDE list into the exclude set once the
-  // account's lists load (only if it exists; operator can untick it). Seeded
-  // once per open so a manual untick isn't re-added on the next render.
-  useEffect(() => {
-    if (excludesSeeded || !listsQ.data) return;
-    const match = (listsQ.data ?? []).find(
-      (l) => String(l.name ?? "").trim().toUpperCase() === MASS_EXCLUDE_LIST_NAME,
-    );
-    if (match) setExcludes((prev) => new Set(prev).add(String(match.id)));
-    setExcludesSeeded(true);
-  }, [excludesSeeded, listsQ.data]);
+  const standing = useStandingExclude(accountId, (id) =>
+    setExcludes((prev) => new Set(prev).add(id)));
 
   // Toggle `id` in `set`. When adding it, drop it from the opposite set so an
   // audience can't be both included and excluded (a contradictory queue body).
@@ -159,6 +125,7 @@ export function FunnelLaunchPanel({
   });
 
   function confirmAndSend() {
+    if (!standing.ready) return;
     setDone(null);
     const who = onlineOnly ? "ONLINE fans in" : "fans in";
     const ok = window.confirm(
@@ -198,14 +165,11 @@ export function FunnelLaunchPanel({
     </div>
   );
 
-  // OF sometimes tags the built-in "fans"/"following" lists with a type the
-  // filter above misses, so they leak through and collide with SYSTEM_AUDIENCES
-  // (duplicate React keys + duplicate chips). Drop any list whose id already
-  // names a system audience.
-  const systemIds = new Set(SYSTEM_AUDIENCES.map((a) => a.id));
-  const listItems = customLists
-    .map((l) => ({ id: String(l.id), label: l.name }))
-    .filter((it) => !systemIds.has(it.id));
+  const listItems = (selected: Set<string>) =>
+    (standing.ready ? pickableLists(standing.customLists, selected) : [])
+      .map((l) => ({ id: String(l.id), label: l.name || `List #${l.id}` }));
+  const includeItems = listItems(includes);
+  const excludeItems = listItems(excludes);
 
   return (
     <Card className="p-4 space-y-4 border-accent/40">
@@ -234,15 +198,21 @@ export function FunnelLaunchPanel({
       <div className="space-y-1.5">
         <div className="text-xs text-fg-dim">Send to (include)</div>
         <ChipRow items={SYSTEM_AUDIENCES} set={includes} setter={setIncludes} other={excludes} otherSetter={setExcludes} />
-        {listItems.length > 0 && (
-          <ChipRow items={listItems} set={includes} setter={setIncludes} other={excludes} otherSetter={setExcludes} />
+        {includeItems.length > 0 && (
+          <ChipRow items={includeItems} set={includes} setter={setIncludes} other={excludes} otherSetter={setExcludes} />
         )}
       </div>
 
-      {/* Exclude */}
+      {/* Exclude (custom lists only — OF ignores system names in excludedLists) */}
       <div className="space-y-1.5">
         <div className="text-xs text-fg-dim">Exclude</div>
-        <ChipRow items={[...SYSTEM_AUDIENCES, ...listItems]} set={excludes} setter={setExcludes} other={includes} otherSetter={setIncludes} />
+        {excludeItems.length > 0 ? (
+          <ChipRow items={excludeItems} set={excludes} setter={setExcludes} other={includes} otherSetter={setIncludes} />
+        ) : standing.failed || standing.waiting ? (
+          <StandingExcludeNote gate={standing} />
+        ) : (
+          <div className="text-[11px] text-fg-dim">No custom lists.</div>
+        )}
       </div>
 
       {/* Online + skip-recent */}
@@ -287,7 +257,7 @@ export function FunnelLaunchPanel({
       </p>
 
       <div className="flex items-center gap-3 pt-1">
-        <Button variant="primary" onClick={confirmAndSend} disabled={send.isPending || !accountId}>
+        <Button variant="primary" onClick={confirmAndSend} disabled={send.isPending || !standing.ready}>
           {send.isPending ? "Sending…" : "▶ Start funnel"}
         </Button>
         {done && <span className="text-xs text-emerald-500">{done}</span>}

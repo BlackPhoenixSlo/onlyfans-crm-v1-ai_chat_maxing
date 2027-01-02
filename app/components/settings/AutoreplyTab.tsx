@@ -16,7 +16,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { MessageCircle, Sparkles } from "lucide-react";
 
-import { Button, Card } from "@/components/ui/primitives";
+import { Card } from "@/components/ui/primitives";
 import { EditRawJsonButton } from "./JsonConfigModal";
 import {
   useAutoreplyConfig,
@@ -59,7 +59,11 @@ function StyleSection({ accountId }: { accountId: string | null }) {
   useEffect(() => setForm(eff), [eff]);
 
   if (cfgQ.isLoading) return null;
-  const set = (patch: Partial<StyleConfig>) => setForm((f) => ({ ...f, ...patch }));
+  const set = (patch: Partial<StyleConfig>) => {
+    if (saveM.isSuccess || saveM.isError) saveM.reset();
+    setForm((f) => ({ ...f, ...patch }));
+  };
+  const gateNote = loadGateNote(cfgQ);
 
   return (
     <Card className="p-4 space-y-4 max-w-2xl">
@@ -242,20 +246,21 @@ function StyleSection({ accountId }: { accountId: string | null }) {
           );
         })}
       </div>
-      <div className="flex items-center gap-3 pt-1">
-        <Button onClick={() => saveM.mutate(form)} disabled={saveM.isPending}>
-          {saveM.isPending ? "Saving…" : "Save"}
-        </Button>
-        {saveM.isSuccess && !saveM.isPending && (
-          <span className="text-xs text-emerald-500">Saved ✓</span>
-        )}
-        {saveM.isError && (
-          <span className="text-xs text-red-500">{saveM.error?.message || "Save failed"}</span>
-        )}
+      <SaveRow
+        onSave={() => saveM.mutate(form)}
+        saving={saveM.isPending}
+        canSave={!!cfgQ.data}
+        gateNote={gateNote}
+        saved={saveM.isSuccess && !saveM.isPending}
+        error={saveM.isError ? (saveM.error?.message || "Save failed") : null}
+        label="Save"
+        className="pt-1"
+      >
+        {gateNote ? <RetryLoad q={cfgQ} /> : null}
         <div className="ml-auto">
           <EditRawJsonButton surface="style-config" accountId={accountId} />
         </div>
-      </div>
+      </SaveRow>
     </Card>
   );
 }
